@@ -1,0 +1,50 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 构建产物
+build/
+dist/
+
+# 设备库网页：敏感配置与运行数据（严禁提交）
+设备库网页/config.json
+设备库网页/data/
+设备库网页/uploads/
+设备库网页/previews/
+设备库网页/avatars/
+设备库网页/logs/
+设备库网页/backups/
+设备库网页/certs/
+设备库网页/设备库网页.zip
+
+# 证书与密钥
+*.crt
+*.key
+*.pem
+*.pfx
+*.p12
+
+# 测试临时文件 / 备份
+_tmp_*/
+*.tmp
+*.bak
+*.bak_*
+smoke_out.txt
+.screenshots/.tmp/
+
+# 日志
+*.log
+logs/
+
+# 本地环境与编辑器配置
+.env
+.env.*
+.vscode/
+.trae/mcp.json

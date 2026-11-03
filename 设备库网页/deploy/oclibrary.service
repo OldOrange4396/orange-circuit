@@ -1,0 +1,23 @@
+[Unit]
+Description=OrangeCircuit device library sharing server
+Documentation=https://example.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 建议用专用低权限账号运行：useradd -r -s /usr/sbin/nologin oclibrary
+User=oclibrary
+Group=oclibrary
+WorkingDirectory=/opt/oclibrary
+ExecStart=/usr/bin/python3 /opt/oclibrary/server.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+# 只允许写数据目录（按实际路径调整）
+ReadWritePaths=/opt/oclibrary/data /opt/oclibrary/uploads /opt/oclibrary/backups /opt/oclibrary/logs
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

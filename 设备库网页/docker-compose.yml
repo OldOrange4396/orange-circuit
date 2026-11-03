@@ -1,0 +1,28 @@
+services:
+  oclibrary:
+    build: .
+    container_name: oclibrary
+    restart: always
+    ports:
+      - "8765:8765"
+    environment:
+      # 端口 / 监听地址
+      LIB_PORT: "8765"
+      LIB_HOST: "0.0.0.0"
+      # 首次启动自动创建 admin；这里固定初始密码，避免日志里找随机密码
+      LIB_ADMIN_PASS: "改成你的强密码"
+      # 发信邮箱（推荐 163/企业邮箱的 SMTP 授权码）；不填则只能管理员建号
+      LIB_SMTP_HOST: "smtp.163.com"
+      LIB_SMTP_PORT: "465"
+      LIB_SMTP_USER: "你的邮箱@163.com"
+      LIB_SMTP_PASS: "邮箱授权码"
+      LIB_SMTP_FROM: "你的邮箱@163.com"
+      # 证书存在时自动启用 HTTPS；不存在则用 HTTP
+      LIB_CERT: "/app/certs/server.crt"
+      LIB_KEY: "/app/certs/server.key"
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+      - ./certs:/app/certs:ro
