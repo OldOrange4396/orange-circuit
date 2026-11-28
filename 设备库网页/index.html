@@ -145,7 +145,7 @@
   }
   .nav-inner{
     max-width:1120px;margin:0 auto;padding:0 22px;
-    height:66px;display:flex;align-items:center;gap:26px;
+    height:66px;display:flex;align-items:center;gap:18px;
   }
   .brand{display:flex;align-items:center;gap:11px;text-decoration:none;flex:0 0 auto}
   .brand-logo{
@@ -160,7 +160,7 @@
   .nav-links{display:flex;gap:2px;margin-left:8px}
   .nav-links a{
     text-decoration:none;color:var(--ink-2);font-size:13.5px;font-weight:600;
-    padding:8px 12px;border-radius:8px;transition:.15s;white-space:nowrap;
+    padding:8px 8px;border-radius:8px;transition:.15s;white-space:nowrap;
   }
   .nav-links a:hover{color:var(--ink);background:var(--hover)}
   .nav-dl{
@@ -199,8 +199,7 @@
   .eyebrow::before{content:"";width:22px;height:2px;background:var(--brand);border-radius:2px}
   .hero h1{
     margin:16px 0 14px;font-size:clamp(28px,3.9vw,50px);line-height:1.16;
-    letter-spacing:-.6px;font-weight:800;white-space:nowrap;
-    overflow-wrap:normal;word-break:keep-all;
+    letter-spacing:-.6px;font-weight:800;overflow-wrap:anywhere;
   }
   .hero-sub{
     margin:0 0 14px;font-size:clamp(17px,2.1vw,23px);line-height:1.45;
@@ -209,6 +208,10 @@
   .lead{
     margin:0 0 26px;font-size:15px;line-height:1.85;color:var(--ink-2);max-width:560px;
   }
+  .hero-points{list-style:none;padding:0;display:grid;gap:9px}
+  .hero-points li{position:relative;padding-left:16px}
+  .hero-points li::before{content:"";position:absolute;left:0;top:.74em;width:6px;height:6px;
+    border-radius:50%;background:var(--brand)}
   .cta{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
   .btn-primary,.btn-ghost{
     display:inline-flex;align-items:center;gap:8px;text-decoration:none;
@@ -267,7 +270,7 @@
   /* 后台多段文本：pre-line 按回车分段，且不破坏自动折行；长串连续字符强制折行，避免撑破卡片 */
   .lead,.hero-sub,.sec-head p,.feed h3,.feed p,.tl-card h3,.tl-points li,
   .issue-main h3,.issue-main p,.plan-main h3,.plan-main p,
-  .feature-grid li b,.feature-grid li span{
+  .feature-grid h3,.feature-grid p,.shot figcaption{
     white-space:pre-line;
     overflow-wrap:anywhere;
     word-break:break-word;
@@ -283,7 +286,18 @@
     aspect-ratio:16/10;display:grid;place-items:center;overflow:hidden;
     background:var(--card-2);border-bottom:1px solid var(--line-soft);
   }
-  .shot-img img{width:100%;height:100%;object-fit:cover;display:block}
+  .shot-img img{width:100%;height:100%;min-height:0;object-fit:contain;display:block}
+  .shot-open{width:100%;text-decoration:none;cursor:zoom-in}
+  .shot-open:focus-visible{outline:2px solid var(--brand);outline-offset:-3px}
+  .shot-dialog{width:min(1120px,calc(100% - 28px));max-height:calc(100% - 28px);
+    padding:0;border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink)}
+  .shot-dialog::backdrop{background:#111827b8}
+  .shot-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px;
+    padding:10px 14px;border-bottom:1px solid var(--line)}
+  .shot-dialog h2{margin:0;font-size:16px;overflow-wrap:anywhere}
+  .shot-dialog button{padding:6px 12px;border:1px solid var(--line);border-radius:8px;
+    color:var(--ink);background:var(--card-2);cursor:pointer}
+  .shot-dialog img{width:100%;max-height:calc(100dvh - 105px);display:block;object-fit:contain}
   .shot-empty{font-size:12px;color:var(--ink-3);letter-spacing:.4px}
   .shot figcaption{padding:11px 14px;font-size:13.5px;font-weight:600;color:var(--ink)}
   @media (max-width:900px){.showcase-grid{grid-template-columns:repeat(2,1fr)}}
@@ -357,7 +371,7 @@
     background:var(--brand-soft);border:1px solid var(--brand-line);
     border-radius:99px;padding:2px 8px;margin-left:auto;white-space:nowrap;
   }
-  .tl-card h3{margin:0 0 8px;font-size:15.5px;letter-spacing:.1px}
+  .tl-card h3{margin:0;font-size:15.5px;letter-spacing:.1px}
   .tl-points{list-style:none;margin:0;padding:0;display:grid;gap:4px}
   .tl-points li{
     position:relative;padding-left:14px;font-size:12.8px;line-height:1.7;color:var(--ink-2);
@@ -419,19 +433,23 @@
   .pri.p-mid{color:var(--ink-2)}
 
   /* ================= 功能一览 ================= */
-  .chips{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:9px}
-  .feature-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
-  .feature-grid li{display:flex;flex-direction:column;align-items:flex-start;gap:3px;
-    padding:11px 14px;border-radius:11px;line-height:1.5}
-  .feature-grid li b{font-size:13px;font-weight:700}
-  .feature-grid li span{font-size:12px;color:var(--ink-3);font-weight:500}
-  .chips li{
-    font-size:12.8px;font-weight:600;color:var(--ink-2);
-    background:var(--card);border:1px solid var(--line);border-radius:99px;
-    padding:7px 13px;box-shadow:0 1px 2px rgba(16,24,40,.03);transition:.15s;
+  .feature-grid{
+    list-style:none;margin:0;padding:0;display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;
   }
-  .chips li:hover{color:var(--brand);border-color:var(--brand-line);background:var(--brand-soft)}
-  .chips li.hot{color:var(--brand);border-color:var(--brand-line);background:var(--brand-soft)}
+  .feature-grid li{
+    min-width:0;min-height:172px;padding:22px 24px;border:1px solid var(--line);
+    border-radius:14px;background:var(--card);box-shadow:var(--shadow);
+  }
+  .feature-grid h3{margin:0 0 10px;font-size:17px;line-height:1.45;color:var(--ink)}
+  .feature-grid h3::before{content:"";display:block;width:24px;height:3px;
+    margin-bottom:13px;border-radius:3px;background:var(--brand)}
+  .feature-grid p{margin:0;font-size:14px;line-height:1.8;color:var(--ink-2)}
+  @media (max-width:900px){.feature-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:620px){
+    .feature-grid{grid-template-columns:1fr;gap:12px}
+    .feature-grid li{min-height:0;padding:18px 20px}
+  }
 
   /* ================= 页脚 ================= */
   .foot{
@@ -443,7 +461,12 @@
     font-size:12.2px;color:var(--ink-3);
   }
   .foot-inner .sp{margin-left:auto}
+  .foot-inner .sp + .sp{margin-left:12px}
   .foot-inner .icp{padding:4px 9px;border:1px dashed var(--line);border-radius:7px}
+  .gongan-beian{display:inline-flex;align-items:center;gap:5px;color:var(--ink-2);text-decoration:none;font-size:12.5px}
+  .gongan-beian:hover{color:var(--brand)}
+  .gongan-beian .gb-icon{width:14px;height:14px;flex:0 0 auto}
+  .gongan:empty{display:none}
   .foot-brand{display:flex;align-items:center;gap:8px;color:var(--ink-2);font-weight:600}
   .foot-brand .mini{
     width:20px;height:20px;border-radius:6px;overflow:hidden;
@@ -451,11 +474,13 @@
   }
   .foot-brand .mini img{width:100%;height:100%;object-fit:contain;display:block}
 
-  @media (max-width:980px){
+  @media (max-width:1080px){
     .nav-inner{height:auto;flex-wrap:wrap;padding-top:10px;padding-bottom:8px}
     .nav{position:relative}
     .nav-links{order:1;flex:1 0 100%;min-width:0;margin-left:0;flex-wrap:wrap}
     .nav-links a{flex-shrink:0;white-space:nowrap}
+  }
+  @media (max-width:980px){
     .hero-inner{grid-template-columns:1fr;gap:34px}
     .hero-art{max-width:600px;margin:0 auto;width:100%}
     .now-wrap{grid-template-columns:1fr}
@@ -507,6 +532,8 @@
       <span class="brand-txt"><b>{{SITE}}</b><i>{{SITE_EN}}</i></span>
     </a>
     <nav class="nav-links" aria-label="页面导航">
+      <a href="#showcase">功能展示</a>
+      <a href="#features">功能一览</a>
       <a href="#latest">最新进展</a>
       <a href="#timeline">版本时间线</a>
       <a href="#issues">已知问题</a>
@@ -514,9 +541,9 @@
       <a href="/manual">使用说明</a>
       <a href="/browse">设备库浏览</a>
       <a href="/gallery">共享图库（在线）</a>
-      {{DOWNLOAD_NAV}}
     </nav>
     <div class="nav-right">
+      {{DOWNLOAD_NAV}}
       <button class="icon-btn" id="themeBtn" type="button" aria-label="切换深色模式" title="切换深色模式">
         <svg id="iconSun" width="17" height="17" viewBox="0 0 24 24" fill="none">
           <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="2"/>
@@ -538,7 +565,7 @@
         <span class="eyebrow">{{SITE_EN}}</span>
         <h1>{{HERO_TITLE}}</h1>
         <p class="hero-sub">{{TAGLINE}}</p>
-        <p class="lead">{{INTRO}}</p>
+        {{INTRO}}
         <div class="cta">
           {{HERO_LINKS}}
           <a class="btn-ghost" href="#timeline">查看版本时间线</a>
@@ -637,6 +664,17 @@
     </div>
   </section>
 
+  <section id="features" class="section">
+    <div class="container">
+      <div class="sec-head">
+        <span class="sec-tag">功能一览</span>
+        <h2>{{FEATURE_TITLE}}</h2>
+        <p>{{FEATURE_INTRO}}</p>
+      </div>
+      <ul class="feature-grid">{{FEATURES_HTML}}</ul>
+    </div>
+  </section>
+
   <!-- ================= 最新进展 ================= -->
   <section id="latest" class="section">
     <div class="container">
@@ -672,7 +710,7 @@
     <div class="container">
       <div class="sec-head">
         <span class="sec-tag">版本时间线</span>
-        <h2>2026 年 10 月到 11 月</h2>
+        <h2>版本变化</h2>
         <p>从点位编辑到共享库管理，每个版本解决一个具体问题。</p>
       </div>
 
@@ -708,18 +746,15 @@
     </div>
   </section>
 
-  <!-- ================= 功能一览 ================= -->
-  <section id="features" class="section">
-    <div class="container">
-      <div class="sec-head">
-        <span class="sec-tag">功能一览</span>
-        <h2>{{FEATURE_TITLE}}</h2>
-        <p>{{FEATURE_INTRO}}</p>
-      </div>
-      <ul class="chips feature-grid">{{FEATURES_HTML}}</ul>
-    </div>
-  </section>
 </main>
+
+<dialog class="shot-dialog" id="shotDialog" aria-labelledby="shotTitle">
+  <header>
+    <h2 id="shotTitle">软件截图</h2>
+    <form method="dialog"><button type="submit">关闭</button></form>
+  </header>
+  <img id="shotPreview" alt="">
+</dialog>
 
 <footer class="foot">
   <div class="foot-inner">
@@ -729,6 +764,7 @@
     </div>
     <div>制作人 {{AUTHOR}}</div>
     <div class="sp icp">{{ICP}}</div>
+    <div class="sp gongan">{{GONGAN_BEIAN}}</div>
   </div>
 </footer>
 
@@ -767,6 +803,21 @@
     try{ localStorage.setItem(THEME_KEY, next); }catch(e){}
     syncThemeIcon();
   });
+
+  var preview = document.getElementById('shotDialog');
+  var previewImage = document.getElementById('shotPreview');
+  document.querySelector('.showcase-grid').addEventListener('click', function(event){
+    var link = event.target.closest('.shot-open');
+    if (!link || !preview.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    var title = link.closest('figure').querySelector('figcaption').textContent;
+    document.getElementById('shotTitle').textContent = title;
+    previewImage.alt = title;
+    previewImage.src = link.href;
+    preview.showModal();
+  });
+  preview.addEventListener('click', function(event){ if (event.target === preview) preview.close(); });
+  preview.addEventListener('close', function(){ previewImage.removeAttribute('src'); });
 })();
 </script>
 </body>

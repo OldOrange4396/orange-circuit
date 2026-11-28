@@ -297,6 +297,7 @@ DEFAULT_CONTENT = {
               "图纸怎么导出，以及哪些地方还没做好。没有发布会，只有一行行更新和一个个被补上的漏洞。"),
     "author": "老橘",
     "icp": "备案号待补充",
+    "gongan_beian": "",
     "gitee_url": "",
     "github_url": "",
     "video_tutorial_url": "",
@@ -831,10 +832,36 @@ ADMIN_HTML = """<!DOCTYPE html>
   .shot-hero{display:grid;grid-template-columns:280px 1fr;gap:12px;border:1px solid var(--line);
              border-radius:9px;padding:9px;background:#fbfcfd}
   .shot-hero .shot-fields{display:flex;flex-direction:column;gap:8px}
+  body{line-height:1.55}
+  header{position:sticky;top:0;z-index:10;padding:14px max(20px,calc((100% - 1160px) / 2));
+         box-shadow:0 2px 12px #1f29370a}
+  header h1{font-size:18px;font-weight:700}
+  header a:hover,.admin-jump a:hover{color:var(--brand);border-color:#f7c7a4;background:#fff6ef}
+  .admin-jump{display:flex;flex-wrap:wrap;gap:7px;margin:0 0 18px}
+  .admin-jump a{padding:5px 10px;border:1px solid var(--line);border-radius:8px;
+                background:var(--card);color:var(--ink-2);text-decoration:none;font-size:13px}
+  section{padding:22px;scroll-margin-top:85px;box-shadow:0 4px 18px #1f293709}
+  section h2{font-size:17px;color:var(--ink);margin-bottom:16px}
+  .edit-head{margin-top:24px;padding-top:13px;border-top:1px solid var(--line)}
+  .edit-head h3{font-size:14px;color:var(--ink)}
+  .form label{font-size:13px}
+  .form input,.form textarea,.edit-row input,.edit-row textarea,.edit-row select{padding:9px 10px}
+  :where(input,textarea,select,button,a):focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+  #listFeatures{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  #listFeatures .edit-row{min-width:0;padding:12px}
+  #listFeatures .rowline{grid-template-columns:minmax(0,1fr)}
+  #listFeatures textarea{min-height:104px}
+  #listFeatures .rowacts{flex-wrap:wrap}
+  #listDownloads{display:grid;gap:8px}
+  #listDownloads .rowline{grid-template-columns:minmax(0,1fr) minmax(0,2fr)}
+  #saveContent,#saveDisplay{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:650}
+  #saveContent:hover,#saveDisplay:hover{background:#c64c12}
   @media (max-width:760px){
-    .form,.edit-row .rowline,.edit-row .rowline.two{grid-template-columns:1fr}
+    .form,.edit-row .rowline,.edit-row .rowline.two,#listFeatures,#listDownloads .rowline{grid-template-columns:1fr}
     .shot-grid,.shot-hero{grid-template-columns:1fr}
-    main{padding:12px} section{padding:12px}
+    header{position:static;padding:12px}
+    header h1{flex-basis:100%}
+    main{padding:12px} section{padding:14px;scroll-margin-top:12px}
     th:nth-child(3),td:nth-child(3),th:nth-child(5),td:nth-child(5){display:none}
   }
 </style>
@@ -849,6 +876,14 @@ ADMIN_HTML = """<!DOCTYPE html>
   <a href="/logout">退出登录</a>
 </header>
 <main>
+  <nav class="admin-jump" aria-label="管理分区">
+    <a href="#contentSec">网站内容</a>
+    <a href="#featuresEdit">功能一览</a>
+    <a href="#siteShowcaseSec">首页截图</a>
+    <a href="#accountSec">账号管理</a>
+    <a href="#siteSettingsSec">站点设置</a>
+    <a href="#libReviewSec">设备库审核</a>
+  </nav>
   <div class="msg" id="msg"></div>
   <section id="reviewEntrySec">
     <h2>审核入口</h2>
@@ -877,6 +912,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       <label class="full">首屏简介<textarea id="cIntro" maxlength="600" rows="3"></textarea></label>
       <label>关于 / 制作人<input id="cAuthor" maxlength="40"></label>
       <label>页脚备案号<input id="cIcp" maxlength="80"></label>
+      <label>公安备案号<input id="cGonganBeian" maxlength="80" placeholder="如 京公网安备 11010802000000号"></label>
     </div>
 
     <div class="edit-head"><h3>下载链接（显示在右上角下载菜单）</h3>
@@ -910,7 +946,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       <button data-add="plan">添加一条</button></div>
     <div class="edit-list" id="listPlan"></div>
 
-    <div class="edit-head"><h3>功能一览</h3>
+    <div class="edit-head" id="featuresEdit" style="scroll-margin-top:85px"><h3>功能一览</h3>
       <button data-add="features">添加一条</button></div>
     <div class="form">
       <label>区块标题<input id="cFeatureTitle" maxlength="80"></label>
@@ -935,7 +971,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       不支持 SVG；文件名自动去重，不会覆盖别人的图。文字与图片保存后首页立即生效，
       不需要改 config.json，也不需要重启服务。
     </p>
-    <div class="edit-head"><h3>功能展示位（首页「最新进展」上方 6 格，可调顺序）</h3></div>
+    <div class="edit-head"><h3>软件界面与功能截图（位于首页「功能一览」上方）</h3></div>
     <div class="shot-grid" id="shotList"></div>
     <div class="edit-head"><h3>首屏大图（橘子电气原理图开发记录右侧）</h3></div>
     <div id="heroBox"></div>
@@ -1168,6 +1204,7 @@ ADMIN_HTML = """<!DOCTYPE html>
                       tagline:'cTagline', gitee_url:'cGitee', github_url:'cGithub',
                       video_tutorial_url:'cVideoTutorial',
                       intro:'cIntro', author:'cAuthor', icp:'cIcp',
+                      gongan_beian:'cGonganBeian',
                       now_version:'cNowVersion', now_tag:'cNowTag',
                       now_date:'cNowDate', now_note:'cNowNote',
                       now_commits:'cNowCommits', now_fixed:'cNowFixed',
@@ -1228,14 +1265,12 @@ ADMIN_HTML = """<!DOCTYPE html>
     }
     h += '</div>';
     if (kind === 'progress') h += area('text', it.text, '进展说明');
-    if (kind === 'timeline') h += area('points', (it.points || []).join('\\n'),
-                                       '要点，每行一条', 3);
     if (kind === 'issues'){
       h += area('text', it.text, '问题描述');
       h += area('impact', it.impact, '影响说明（可留空）', 1);
     }
     if (kind === 'plan') h += area('text', it.text, '计划说明');
-    if (kind === 'features') h += area('text', it.text, '功能说明');
+    if (kind === 'features') h += area('text', it.text, '功能说明（最多 600 字）', 4);
     if (kind === 'manual') h += area('body', it.body, '正文：支持 # 标题、- 列表、**粗体**', 5);
     h += '<div class="rowacts">' +
          '<button data-move="-1" data-kind="' + kind + '" data-idx="' + i + '"' +
@@ -1266,10 +1301,6 @@ ADMIN_HTML = """<!DOCTYPE html>
       const f = node.getAttribute('data-f');
       out[f] = node.value;
     });
-    if (kind === 'timeline'){
-      out.points = String(out.points || '').split('\\n')
-        .map(function(s){ return s.trim(); }).filter(Boolean);
-    }
     return out;
   }
 
@@ -2421,6 +2452,7 @@ def normalize_site_content(data):
     out = {}
     for key, limit in (("site_name", 40), ("site_name_en", 40), ("tagline", 120),
                        ("intro", 600), ("author", 40), ("icp", 80),
+                       ("gongan_beian", 80),
                        ("gitee_url", 300), ("github_url", 300),
                        ("video_tutorial_url", 300),
                        ("now_version", 24),
@@ -2485,10 +2517,10 @@ def normalize_site_content(data):
                 "text": clean_multiline(item.get("text"), 300)}
 
     def feature_item(item):
-        title = clean_text(item.get("title"), 40)
+        title = clean_text(item.get("title"), 80)
         if not title:
             return None
-        return {"title": title, "text": clean_multiline(item.get("text"), 160)}
+        return {"title": title, "text": clean_multiline(item.get("text"), 600)}
 
     def manual_item(item):
         title = clean_text(item.get("title"), 80)
@@ -2580,21 +2612,36 @@ def render_progress_html(items):
            _e(it.get("text"))) for it in items)
 
 
+def render_gongan_beian_html(value):
+    """渲染页脚公安备案：带盾牌图标，点击跳转到公安备案查询页。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    digits = "".join(ch for ch in text if ch.isdigit())
+    href = ("https://www.beian.gov.cn/portal/registerSystemInfo?recordcode=%s"
+            % digits) if digits else "https://www.beian.gov.cn/"
+    icon = ('<svg class="gb-icon" viewBox="0 0 20 20" aria-hidden="true">'
+            '<path fill="currentColor" d="M10 1.5l7 2.6v5.2c0 3.8-2.7 7.3-7 8.4'
+            '-4.3-1.1-7-4.6-7-8.4V4.1l7-2.6z"/>'
+            '<path fill="#fff" d="M8.8 12.3L6.5 10l-.9.9 3.2 3.2 4.8-4.8-.9-.9z"/></svg>')
+    return ('<a class="gongan-beian" href="%s" target="_blank" '
+            'rel="noopener noreferrer">%s<span>%s</span></a>'
+            % (_e(href), icon, _e(text)))
+
+
 def render_timeline_html(items):
     if not items:
         return '<li class="tl-item"><article class="tl-card"><h3>暂无版本记录</h3></article></li>'
     out = []
     for i, it in enumerate(items):
         badge = '<span class="tl-badge">最新</span>' if i == 0 else ""
-        points = "".join("<li>%s</li>" % _e(p) for p in it.get("points") or [])
-        points_html = '<ul class="tl-points">%s</ul>' % points if points else ""
         out.append(
             '<li class="tl-item%s"><article class="tl-card"><div class="tl-head">'
             '<span class="tl-ver">%s</span><time datetime="%s">%s</time>%s</div>'
-            '<h3>%s</h3>%s</article></li>'
+            '<h3>%s</h3></article></li>'
             % (" is-new" if i == 0 else "", _e(it.get("version")),
                _e(it.get("date")), _e(it.get("date")), badge,
-               _e(it.get("title")), points_html))
+               _e(it.get("title"))))
     return "\n".join(out)
 
 
@@ -2632,11 +2679,10 @@ def render_plan_html(items):
 
 def render_features_html(items):
     if not items:
-        return '<li><b>暂无功能记录</b></li>'
+        return '<li><p>暂无功能记录</p></li>'
     return "\n".join(
-        '<li class="%s"><b>%s</b><span>%s</span></li>'
-        % ("hot" if i == 0 else "", _e(it.get("title")), _e(it.get("text")))
-        for i, it in enumerate(items))
+        '<li><h3>%s</h3><p>%s</p></li>' % (_e(it.get("title")), _e(it.get("text")))
+        for it in items)
 
 
 def render_manual_body(text):
@@ -2810,11 +2856,12 @@ def render_showcase_html():
         title = str(item.get("title") or "").strip() or "功能展示 %d" % (i + 1)
         src = media_src(item.get("image"))
         if src:
-            media = ('<img src="%s" alt="%s" loading="lazy" decoding="async">'
-                     % (_e(src), _e(title)))
+            media = ('<a class="shot-img shot-open" href="%s" target="_blank" rel="noopener" '
+                     'aria-label="查看截图：%s"><img src="%s" alt="%s" loading="lazy" '
+                     'decoding="async"></a>' % (_e(src), _e(title), _e(src), _e(title)))
         else:
-            media = '<span class="shot-empty">截图待补充</span>'
-        out.append('<figure class="shot"><div class="shot-img">%s</div>'
+            media = '<div class="shot-img"><span class="shot-empty">截图待补充</span></div>'
+        out.append('<figure class="shot">%s'
                    '<figcaption>%s</figcaption></figure>' % (media, _e(title)))
     return "\n".join(out)
 
@@ -2844,6 +2891,13 @@ def render_site_content():
     hero = hero if isinstance(hero, dict) else {}
     hero_title = str(hero.get("title") or "").strip() or (c["site_name"] + "原理图开发记录")
     hero_src = media_src(hero.get("image"))
+    intro = c["intro"]
+    lines = [line.strip() for line in intro.splitlines() if line.strip()]
+    if lines and all(line.startswith("⊙") for line in lines):
+        intro_html = '<ul class="lead hero-points">%s</ul>' % "".join(
+            "<li>%s</li>" % _e(line[1:].strip()) for line in lines)
+    else:
+        intro_html = '<p class="lead">%s</p>' % _e(intro)
     return {
         "HERO_TITLE": _e(hero_title),
         "HERO_ART_CLASS": " has-image" if hero_src else "",
@@ -2853,9 +2907,10 @@ def render_site_content():
         "CONTACTS_HTML": render_contacts_html(),
         "SITE_ONLINE_EN": _e(c["site_name_en"]),
         "TAGLINE": _e(c["tagline"]),
-        "INTRO": _e(c["intro"]),
+        "INTRO": intro_html,
         "AUTHOR": _e(c["author"]),
         "ICP": _e(c["icp"]),
+        "GONGAN_BEIAN": render_gongan_beian_html(c["gongan_beian"]),
         "NOW_VERSION": _e(c["now_version"]),
         "NOW_TAG": _e(c["now_tag"]),
         "NOW_DATE": _e(c["now_date"]),
