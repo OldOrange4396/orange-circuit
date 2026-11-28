@@ -46,6 +46,10 @@ EN_MAP = {
     "新增一份线束图并切换到该线束": "Add a harness diagram and switch to it",
     "柜外零部件 / 柜子插头\n拖动插头到右侧图中":
         "Field parts / cabinet connectors\nDrag a connector into the drawing on the right",
+    "全部零部件\n拖动插头到右侧图中":
+        "All parts\nDrag a connector into the drawing on the right",
+    "全部零部件": "All parts",
+    "（无零部件）": "(No parts)",
     "线号（点击高亮线束）": "Wire no. (click to highlight the bundle)",
     "柜子插头": "Cabinet connectors",
     "（无柜外零部件）": "(No field parts)",
@@ -183,6 +187,8 @@ EN_MAP = {
         "Delete the cabinet “{name}”?\n\nIts cabinet/field parts, cabinet body reference, "
         "dividers and same-named drawing folder will also be deleted.",
     "编辑柜内/柜外分界线": "Edit Cabinet/Field Divider",
+    "删除该分界线": "Delete This Divider",
+    "确定删除当前分界线？": "Delete the current divider?",
     "如：上进 / 下出": "e.g. top in / bottom out",
     "柜内方向": "Cabinet side",
     "分界线以上为柜内": "Above the divider is cabinet side",

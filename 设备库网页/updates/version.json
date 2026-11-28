@@ -1,0 +1,8 @@
+{
+  "version": "0.1",
+  "release_date": "2026-11-11",
+  "notes": "首个在线更新清单。发布新版本时请修改 version、release_date、notes、url、size、sha256，并把安装包放在同一目录。",
+  "url": "",
+  "size": 0,
+  "sha256": ""
+}

@@ -1,16 +1,40 @@
 """项目零部件、柜子与图纸分界线对话框。"""
 import os
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSize, QSettings, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+                               QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-                               QPlainTextEdit, QPushButton, QRadioButton, QSpinBox,
-                               QTreeWidget, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter,
+                               QTabBar, QTreeWidget, QVBoxLayout, QWidget)
 
-from . import i18n
-from .db import MOUNT_NAMES, CATEGORIES
-from .device_dialog import NewDeviceDialog, fill_device_tree
+from . import category_icons, i18n, theme
+from .canvas import DEFAULT_DIVIDER_COLOR, color_to_str, pick_color_alpha
+from .db import (MOUNT_NAMES, CATEGORIES, decode_point_remarks, point_remark_key,
+                 supports_point_remarks, terminal_pin_label, terminal_sequence)
+from .device_dialog import (NewDeviceDialog, fill_device_tree, last_device_scope,
+                            remember_device_scope)
+from .layout_state import remember_splitter
+from .pin_grid import PinPointGrid
+
+
+class _ScopeTabs(QTabBar):
+    """设备库归属选择：直接点标签页，不使用下拉框。"""
+
+    def __init__(self, scope="project", parent=None):
+        super().__init__(parent)
+        self.setExpanding(False)
+        self.setUsesScrollButtons(False)
+        self.addTab(i18n.tr("通用设备库"))
+        self.addTab(i18n.tr("项目设备库"))
+        self.set_scope(scope)
+
+    def scope(self):
+        return "global" if self.currentIndex() == 0 else "project"
+
+    def set_scope(self, scope):
+        self.setCurrentIndex(0 if str(scope or "") == "global" else 1)
 
 
 def project_mode_key(db):
@@ -49,24 +73,192 @@ def save_project_mode(db, mode):
 
 
 def _try_select_category_root(tree, category_key):
-    """设备树顶层节点的文本形如 "继电器（3）"，遍历匹配 category_key 后选中其第一个子设备。"""
+    """设备树顶层节点的文本形如 "继电器（3）"，遍历匹配 category_key 后选中其第一个子设备。
+
+    两级类型下顶层节点下先挂子类型分组，再挂设备；这里递归下探到第一个设备叶子。
+    """
     category_key = (category_key or "").strip().lower()
     if not category_key:
         return
-    # 先在 CATEGORIES 里找到该 key 对应的中文标签
-    target_zh = None
-    for en, zh in CATEGORIES:
-        if en.lower() == category_key or zh.lower() == category_key:
-            target_zh = zh
-            break
-    if target_zh is None:
-        return
+    target = next((key for key, label in CATEGORIES
+                   if category_key in (key.lower(), label.lower())), category_key)
+
+    def first_device(node):
+        if isinstance(node.data(0, Qt.ItemDataRole.UserRole), int):
+            return node
+        for j in range(node.childCount()):
+            got = first_device(node.child(j))
+            if got is not None:
+                return got
+        return None
+
     for i in range(tree.topLevelItemCount()):
         node = tree.topLevelItem(i)
-        if target_zh in node.text(0) and node.childCount() > 0:
-            tree.setCurrentItem(node.child(0))
+        data = node.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict) and data.get("category") == target and node.childCount():
+            leaf = first_device(node)
+            if leaf is not None:
+                tree.setCurrentItem(leaf)
             tree.expandItem(node)
             return
+
+
+class _RemarkPointGrid(PinPointGrid):
+    def __init__(self, points, clicked):
+        super().__init__(points, clicked=clicked)
+        if self.chips:
+            width = max(max(chip.width(), chip.fontMetrics().horizontalAdvance(chip.text()) + 8)
+                        for chip in self.chips)
+            for chip in self.chips:
+                chip.setFixedWidth(width)
+            self.setMinimumWidth(self.minimum_grid_width())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setMinimumHeight(self.fit_width(event.size().width()))
+
+
+class _PartTextColor(QWidget):
+    def __init__(self, color="", *, default_label="默认（沿用零部件）",
+                 default_color="", title="文字颜色"):
+        super().__init__()
+        self._color = QColor(color or "")
+        self._default_color = default_color
+        self._title = title
+        self.mode = QComboBox()
+        self.mode.addItem(i18n.tr(default_label))
+        self.mode.addItem(i18n.tr("自定义颜色"))
+        self.mode.setCurrentIndex(1 if self._color.isValid() else 0)
+        self.choose = QPushButton(i18n.tr("选择颜色…"))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.mode, 1)
+        layout.addWidget(self.choose)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.choose.clicked.connect(self._choose_color)
+        self._sync_button()
+
+    def _mode_changed(self, index):
+        if index == 1 and not self._color.isValid():
+            self._choose_color()
+        else:
+            self._sync_button()
+
+    def _choose_color(self):
+        chosen = pick_color_alpha(self, color_to_str(self._color) or self._default_color,
+                                  self._title)
+        if chosen.isValid():
+            self._color = chosen
+        elif not self._color.isValid():
+            self.mode.setCurrentIndex(0)
+        self._sync_button()
+
+    def _sync_button(self):
+        custom = self.mode.currentIndex() == 1 and self._color.isValid()
+        self.choose.setEnabled(custom)
+        icon = QIcon()
+        if custom:
+            swatch = QPixmap(16, 16)
+            swatch.fill(self._color)
+            icon = QIcon(swatch)
+        self.choose.setIcon(icon)
+
+    def value(self):
+        return color_to_str(self._color) if self.mode.currentIndex() == 1 else ""
+
+
+class _PointRemarkEditor(QFrame):
+    def __init__(self, part=None):
+        super().__init__()
+        self.setObjectName("pointRemarkPanel")
+        self.setStyleSheet(
+            "QFrame#pointRemarkPanel{border:1px solid palette(mid);border-radius:4px;}")
+        part = part or {}
+        self._drafts = {part.get("device_id"): decode_point_remarks(part.get("pin_remarks"))}
+        self._device_id = None
+        self._choices = []
+        self._selection = {}
+        self._key = None
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(False)
+        self.tabs.setUsesScrollButtons(True)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFixedHeight(92)
+        self.text = QPlainTextEdit()
+        self.text.setFixedHeight(64)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setColumnStretch(1, 1)
+        label_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        grid.addWidget(self.tabs, 0, 1)
+        grid.addWidget(QLabel(i18n.tr("点位:")), 1, 0, label_align)
+        grid.addWidget(self.scroll, 1, 1)
+        remark_label = QLabel(i18n.tr("点位备注:"))
+        remark_label.setBuddy(self.text)
+        grid.addWidget(remark_label, 2, 0, label_align)
+        grid.addWidget(self.text, 2, 1)
+        self.tabs.currentChanged.connect(self._show_points)
+        self.text.textChanged.connect(self._save_remark)
+
+    def set_device(self, device_id, device):
+        previous = self.tabs.tabData(self.tabs.currentIndex()) if device_id == self._device_id else None
+        self._device_id = device_id
+        self._choices = []
+        device = device or {}
+        supported = supports_point_remarks(device)
+        current = 0
+        with QSignalBlocker(self.tabs):
+            while self.tabs.count():
+                self.tabs.removeTab(self.tabs.count() - 1)
+            if supported:
+                for index, conn in enumerate(device.get("connectors") or (), 1):
+                    term = device.get("category") == "terminal"
+                    group = (terminal_sequence(conn, index) if term else
+                             conn.get("plug_no") or conn.get("model") or str(index))
+                    tab = self.tabs.addTab(str(group))
+                    self.tabs.setTabData(tab, conn["id"])
+                    if conn["id"] == previous:
+                        current = tab
+                    points = []
+                    for ordinal, pin in enumerate(conn.get("pins") or (), 1):
+                        label = (terminal_pin_label(group, pin) if term else
+                                 str(pin.get("number") or ordinal))
+                        points.append({"text": label,
+                                       "payload": point_remark_key(conn["id"], pin["id"]),
+                                       "tooltip": pin.get("description") or label})
+                    self._choices.append(points)
+            self.tabs.setCurrentIndex(current)
+        self.setVisible(supported and bool(self._choices))
+        self._show_points(self.tabs.currentIndex())
+
+    def _show_points(self, index):
+        points = self._choices[index] if 0 <= index < len(self._choices) else []
+        grid = _RemarkPointGrid(points, self._pick_point)
+        self.scroll.setWidget(grid)
+        remembered = self._selection.get((self._device_id, self.tabs.tabData(index)))
+        chip_index = next((i for i, point in enumerate(points) if point["payload"] == remembered), 0)
+        self._pick_point(points[chip_index]["payload"] if points else None,
+                         grid.chips[chip_index] if points else None)
+
+    def _pick_point(self, key, chip):
+        self._key = key
+        for other in self.scroll.widget().chips:
+            other.set_armed(other is chip)
+        connector = self.tabs.tabData(self.tabs.currentIndex())
+        self._selection[(self._device_id, connector)] = key
+        self.text.setEnabled(key is not None)
+        with QSignalBlocker(self.text):
+            self.text.setPlainText(self._drafts.get(self._device_id, {}).get(key, ""))
+
+    def _save_remark(self):
+        if self._key is not None:
+            self._drafts.setdefault(self._device_id, {})[self._key] = self.text.toPlainText()
+
+    def values(self):
+        active_keys = {point["payload"] for points in self._choices for point in points}
+        return {key: text for key, text in self._drafts.get(self._device_id, {}).items()
+                if key in active_keys and text.strip()}
 
 
 class PartDialog(QDialog):
@@ -77,21 +269,16 @@ class PartDialog(QDialog):
     """
 
     def __init__(self, db, part=None, default_cabinet_id=None, default_mounting="cabinet",
-                 preset_device_id=None, suggest_category=None, scope=None, parent=None,
+                 preset_device_id=None, suggest_category=None, parent=None,
                  default_folder_id=None, no_cabinet=False):
         super().__init__(parent)
         self.db = db
         self.part = part
-        self.setWindowTitle(i18n.tr("编辑零部件" if part else "新建零部件"))
-        self.resize(680, 720)
+        self.setWindowTitle(i18n.tr("编辑元件" if part else "新建元件"))
+        self.resize(930, 590)
         # 无柜子模式（或工程本身没有任何柜子）：不区分柜内/柜外
         self._no_cabinet = bool(no_cabinet or db.get_none_cabinet_id() is not None
                                 or not db.list_cabinets())
-        # scope: "inner" = 柜内（默认 device，type combo 禁用），"outer" = 柜外（type combo 正常）
-        # None 时根据 default_mounting 推断
-        self._scope = scope
-        if self._scope is None:
-            self._scope = "inner" if default_mounting == "cabinet" else "outer"
         self._suggest_category = suggest_category
         self._default_folder_id = default_folder_id
 
@@ -110,9 +297,6 @@ class PartDialog(QDialog):
         else:
             self.sp_qty.setVisible(False)
             self.lbl_qty.setVisible(False)
-        self.cb_kind = QComboBox()
-        self.cb_kind.addItem(i18n.tr("设备零部件（关联设备库型号）"), "device")
-        self.cb_kind.addItem(i18n.tr("柜子引用（把另一个柜子当零部件）"), "cabinet")
         self.cb_cabinet = QComboBox()
         self._fill_cabinets(part.get("cabinet_id") if part else default_cabinet_id)
         self.cb_mount = QComboBox()
@@ -123,54 +307,54 @@ class PartDialog(QDialog):
         # 文件夹：把同一类型的物料归类（按柜子 + 柜内/柜外区分）
         self.cb_folder = QComboBox()
         self.b_new_folder = QPushButton(i18n.tr("新建…"))
-        self.b_new_folder.setToolTip(i18n.tr("在当前柜子/柜内柜外下新建零部件文件夹"))
+        self.b_new_folder.setToolTip(i18n.tr("在当前位置新建元件文件夹"))
+        self.b_new_folder.setIcon(theme.folder_icon(16))
+        self.b_new_folder.setIconSize(QSize(16, 16))
+        row_h = self.cb_folder.sizeHint().height()
+        self.cb_folder.setFixedHeight(row_h)
+        self.b_new_folder.setFixedHeight(row_h)
         self.b_new_folder.clicked.connect(self._new_folder)
         folder_row = QHBoxLayout()
-        folder_row.addWidget(self.cb_folder, 1)
-        folder_row.addWidget(self.b_new_folder)
+        folder_row.setContentsMargins(0, 0, 0, 0)
+        folder_row.setSpacing(6)
+        folder_row.addWidget(self.cb_folder, 1, Qt.AlignmentFlag.AlignVCenter)
+        folder_row.addWidget(self.b_new_folder, 0, Qt.AlignmentFlag.AlignVCenter)
         folder_w = QWidget()
         folder_w.setLayout(folder_row)
+        self.lbl_folder = QLabel("文件夹:")
+        self.lbl_folder.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._refresh_folders(part.get("part_folder_id") if part else default_folder_id)
-        self.cb_link = QComboBox()
-        self._fill_link_cabinets(part.get("link_cabinet_id") if part else None)
         self.ed_remark = QPlainTextEdit(part.get("remark", "") if part else "")
         self.ed_remark.setFixedHeight(56)
 
         form.addRow("名称:", self.ed_name)
         form.addRow(self.lbl_qty, self.sp_qty)
-        form.addRow("类型:", self.cb_kind)
         form.addRow("所属柜子:", self.cb_cabinet)
         self.lbl_mount = QLabel("位置:")
         form.addRow(self.lbl_mount, self.cb_mount)
-        form.addRow("文件夹:", folder_w)
-        form.addRow("引用柜子:", self.cb_link)
-        form.addRow("备注:", self.ed_remark)
+        form.addRow(self.lbl_folder, folder_w)
+        form.addRow(i18n.tr("元件备注:"), self.ed_remark)
+        self.text_color = _PartTextColor(part.get("text_color") if part else "")
+        form.addRow(i18n.tr("文字颜色:"), self.text_color)
+        self.point_remarks = _PointRemarkEditor(part)
+        form.addRow(self.point_remarks)
         # 无柜子模式：不区分柜内/柜外，隐藏位置行
         if self._no_cabinet:
             self.lbl_mount.setVisible(False)
             self.cb_mount.setVisible(False)
 
-        self.lbl_dev = QLabel("关联设备库（双击选择具体型号，设备库本身不分柜内柜外；"
-                              "选定后其插头自动生成，可在元件列表中单独拖入图纸）:")
         self.b_new_dev = QPushButton(i18n.tr("新建设备…"))
         self.b_new_dev.setToolTip(i18n.tr("新建设备时可选择添加到通用设备库（跨项目共享）或当前项目设备库"))
         self.b_new_dev.clicked.connect(self._new_device)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
-        devices = db.list_devices("")
-        if part is None:
-            # 端子类设备只用于“新建端子排”，不能作为普通零部件关联；
-            # 编辑已有零部件时保留完整列表，避免历史端子引用无法打开
-            devices = [d for d in devices if d.get("category") != "terminal"]
+        # 来源库：通过标签页选择通用 / 项目设备库。
         sel = part.get("device_id") if part else preset_device_id
-        fill_device_tree(self.tree, devices, sel)
+        init_scope = self.db.device_scope(sel) if sel else last_device_scope("project")
+        self.scope_tabs = _ScopeTabs(init_scope)
+        self._reload_devices(sel)
         self.lbl_dev_cat = QLabel("")
-
-        # scope == "inner" 时柜内新建不允许柜子引用，默认锁定为 device
-        if part is None and self._scope == "inner":
-            self.cb_kind.setCurrentIndex(0)
-            self.cb_kind.setEnabled(False)
-            self.cb_kind.setToolTip(i18n.tr("柜内零部件无需区分类型，柜子类型仅在柜外新建或柜本体使用。"))
 
         # suggest_category：在设备树里自动选中该类别的第一个设备
         if sel is None and suggest_category:
@@ -181,23 +365,39 @@ class PartDialog(QDialog):
         btns.accepted.connect(self._on_ok)
         btns.rejected.connect(self.reject)
 
-        dev_head = QHBoxLayout()
-        dev_head.addWidget(self.lbl_dev, 1)
-        dev_head.addWidget(self.b_new_dev)
+        dev_row = QHBoxLayout()
+        dev_row.setContentsMargins(0, 0, 0, 0)
+        dev_row.setSpacing(8)
+        dev_row.addWidget(self.scope_tabs, 1)
+        dev_row.addWidget(self.b_new_dev)
+
+        info = QGroupBox(i18n.tr("元件信息"))
+        info_layout = QVBoxLayout(info)
+        info_layout.addLayout(form)
+        info_layout.addStretch(1)
+
+        source = QGroupBox(i18n.tr("元件来源库"))
+        source_layout = QVBoxLayout(source)
+        source_layout.addLayout(dev_row)
+        source_layout.addWidget(self.tree, 1)
+        source_layout.addWidget(self.lbl_dev_cat)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(info)
+        split.addWidget(source)
+        split.setStretchFactor(1, 1)
+        split.setSizes([350, 550])
+        remember_splitter(split, "ui/part_dialog_split")
+
         v = QVBoxLayout(self)
-        v.addLayout(form)
-        v.addLayout(dev_head)
-        v.addWidget(self.tree, 1)
-        v.addWidget(self.lbl_dev_cat)
+        v.addWidget(split, 1)
         v.addWidget(btns)
 
-        self.cb_kind.currentIndexChanged.connect(self._sync_kind)
         self.cb_cabinet.currentIndexChanged.connect(lambda *_: self._refresh_folders())
         self.cb_mount.currentIndexChanged.connect(lambda *_: self._refresh_folders())
+        self.scope_tabs.currentChanged.connect(self._on_scope_changed)
         self.tree.itemSelectionChanged.connect(self._sync_preview)
-        if part is not None:
-            self.cb_kind.setCurrentIndex(1 if part.get("kind") == "cabinet" else 0)
-        self._sync_kind()
         self._sync_preview()
 
     def _fill_cabinets(self, select_id):
@@ -228,7 +428,7 @@ class PartDialog(QDialog):
         self.cb_folder.addItem(i18n.tr("（未分类）"), None)
         if cab_id is not None:
             for f in self.db.list_part_folders(cab_id, mounting):
-                self.cb_folder.addItem(f["name"], f["id"])
+                self.cb_folder.addItem(f["path"], f["id"])
         idx = self.cb_folder.findData(select_id) if select_id is not None else 0
         self.cb_folder.setCurrentIndex(max(0, idx))
         self.cb_folder.blockSignals(False)
@@ -245,51 +445,67 @@ class PartDialog(QDialog):
                                          mounting=self.cb_mount.currentData())
         self._refresh_folders(fid)
 
-    def _fill_link_cabinets(self, select_id):
-        self.cb_link.clear()
-        for c in self.db.list_cabinets():
-            text = c["name"] + (f"（{c['code']}）" if c.get("code") else "")
-            self.cb_link.addItem(text, c["id"])
-        idx = self.cb_link.findData(select_id) if select_id is not None else 0
-        self.cb_link.setCurrentIndex(max(0, idx))
+    def _reload_devices(self, select_id=None):
+        """按“来源库”重新填充设备树（项目库/通用库分开列出）。"""
+        if not hasattr(self, "scope_tabs"):
+            return
+        scope = self.scope_tabs.scope()
+        devices = self.db.list_devices("", scope=scope)
+        if self.part is None:
+            # 端子类设备只用于“新建端子排”，不能作为普通零部件关联；
+            # 编辑已有零部件时保留完整列表，避免历史端子引用无法打开
+            devices = [d for d in devices if d.get("category") != "terminal"]
+        if select_id is None and self.tree.currentItem() is not None:
+            cur = self.tree.currentItem().data(0, Qt.ItemDataRole.UserRole)
+            if any(d.get("id") == cur for d in devices):
+                select_id = cur
+        if select_id is None and self.part is not None:
+            pid = self.part.get("device_id")
+            if any(d.get("id") == pid for d in devices):
+                select_id = pid
+        fill_device_tree(self.tree, devices, select_id, scope=scope)
 
-    def _sync_kind(self):
-        is_cabinet = self.cb_kind.currentData() == "cabinet"
-        self.lbl_dev.setVisible(not is_cabinet)
-        self.tree.setVisible(not is_cabinet)
-        self.cb_link.setEnabled(is_cabinet)
-        if is_cabinet:
-            self.lbl_dev_cat.setText(i18n.tr("类型为柜子引用，无需选择设备型号。"))
-        else:
-            self._sync_preview()
+    def _on_scope_changed(self, *_):
+        """切换来源库：记住这次选择（下次新建默认沿用），并重新列出该库型号。"""
+        remember_device_scope(self.scope_tabs.scope())
+        self._reload_devices()
+        self._sync_preview()
+        if (self.part is None and self._suggest_category
+                and self.selected_device_id() is None):
+            _try_select_category_root(self.tree, self._suggest_category)
 
     def _sync_preview(self):
         did = self.selected_device_id()
-        if did is None:
+        dev = self.db.get_device_full(did) if did is not None else None
+        self.point_remarks.set_device(did, self.db.expand_terminal_block(self.part, dev))
+        if not dev:
             self.lbl_dev_cat.setText("")
             return
-        dev = self.db.get_device_full(did)
-        if dev:
-            conns = dev.get("connectors") or []
-            pins_n = sum(len(c.get("pins", [])) for c in conns)
-            self.lbl_dev_cat.setText(
-                i18n.trf("已关联设备：{name}  {pn}    插头 {conns} 个 / 点位 {pins} 个（自动生成）",
-                         name=dev['name'], pn=dev['part_number'],
-                         conns=len(conns), pins=pins_n))
+        conns = dev.get("connectors") or []
+        pins_n = sum(len(c.get("pins", [])) for c in conns)
+        self.lbl_dev_cat.setText(
+            i18n.trf("已关联设备：{name}  {pn}    插头 {conns} 个 / 点位 {pins} 个（自动生成）",
+                     name=dev['name'], pn=dev['part_number'],
+                     conns=len(conns), pins=pins_n))
 
     def _new_device(self):
         """新建设备型号：选择归属库，点击“添加至设备库”后立即刷新设备树。"""
         dlg = NewDeviceDialog(self.db, self)
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.created_device_id is None:
             return
-        fill_device_tree(self.tree, self.db.list_devices(""), dlg.created_device_id)
+        # 新建设备可能落在通用库或项目库：切到对应来源库并选中新设备
+        cid = dlg.created_device_id
+        scope = self.db.device_scope(cid) or "project"
+        self.scope_tabs.set_scope(scope)
+        self._reload_devices(cid)
         self._sync_preview()
 
     def selected_device_id(self):
         item = self.tree.currentItem()
         if item is None:
             return None
-        return item.data(0, Qt.ItemDataRole.UserRole)
+        did = item.data(0, Qt.ItemDataRole.UserRole)
+        return did if isinstance(did, int) else None
 
     def _on_ok(self):
         if not self.ed_name.text().strip():
@@ -297,14 +513,20 @@ class PartDialog(QDialog):
                                 i18n.tr("请填写该零部件在本项目中的名称。"))
             return
         # 零部件可以不分配柜子（无柜子项目 / “未分配柜子”分组）
-        if self.cb_kind.currentData() == "device" and self.selected_device_id() is None:
+        if self.selected_device_id() is None:
             QMessageBox.warning(self, i18n.tr("未关联设备"),
                                 i18n.tr("请选择设备库中的具体型号。"))
             return
-        if self.cb_kind.currentData() == "cabinet" and self.cb_link.currentData() is None:
-            QMessageBox.warning(self, i18n.tr("未引用柜子"),
-                                i18n.tr("请选择要作为零部件引用的柜子。"))
-            return
+        # 元件重名拦截：与工程内已有标识重复时直接拒绝保存（批量新建自动编号除外）
+        name = self.ed_name.text().strip()
+        if self.result_quantity() == 1:
+            exclude_id = self.part.get("id") if self.part else None
+            if self.db.project_part_name_exists(name, exclude_id=exclude_id) is not None:
+                QMessageBox.warning(
+                    self, i18n.tr("元件重名"),
+                    i18n.trf("工程中已存在元件标识“{name}”，请更换名称。", name=name))
+                return
+        remember_device_scope(self.scope_tabs.scope())
         self.accept()
 
     def result_quantity(self):
@@ -314,17 +536,22 @@ class PartDialog(QDialog):
         return max(1, int(self.sp_qty.value()))
 
     def result_fields(self):
-        """返回写入 project_parts 的字段。"""
-        kind = self.cb_kind.currentData()
+        """返回写入 project_parts 的字段。
+
+        「类型」与「引用柜子」两行已从对话框移除：数据库字段保留，
+        这里统一写入默认值（普通设备零部件、无柜子引用）。
+        """
         return {
             "name": self.ed_name.text().strip(),
-            "kind": kind,
+            "kind": "device",
             "cabinet_id": (self.db.get_none_cabinet_id() if self._no_cabinet
                            else self.cb_cabinet.currentData()),
             "mounting": "cabinet" if self._no_cabinet else self.cb_mount.currentData(),
-            "device_id": self.selected_device_id() if kind == "device" else None,
-            "link_cabinet_id": self.cb_link.currentData() if kind == "cabinet" else None,
+            "device_id": self.selected_device_id(),
+            "link_cabinet_id": None,
             "remark": self.ed_remark.toPlainText(),
+            "pin_remarks": self.point_remarks.values(),
+            "text_color": self.text_color.value(),
             "connector_id": None,
             "part_folder_id": self.cb_folder.currentData(),
         }
@@ -376,10 +603,17 @@ class TerminalPartDialog(QDialog):
         self.cb_mount.setCurrentIndex(max(0, midx))
         self.cb_folder = QComboBox()
         self.b_new_folder = QPushButton(i18n.tr("新建…"))
+        self.b_new_folder.setIcon(theme.folder_icon(16))
+        self.b_new_folder.setIconSize(QSize(16, 16))
+        row_h = self.cb_folder.sizeHint().height()
+        self.cb_folder.setFixedHeight(row_h)
+        self.b_new_folder.setFixedHeight(row_h)
         self.b_new_folder.clicked.connect(self._new_folder)
         folder_row = QHBoxLayout()
-        folder_row.addWidget(self.cb_folder, 1)
-        folder_row.addWidget(self.b_new_folder)
+        folder_row.setContentsMargins(0, 0, 0, 0)
+        folder_row.setSpacing(6)
+        folder_row.addWidget(self.cb_folder, 1, Qt.AlignmentFlag.AlignVCenter)
+        folder_row.addWidget(self.b_new_folder, 0, Qt.AlignmentFlag.AlignVCenter)
         folder_w = QWidget()
         folder_w.setLayout(folder_row)
 
@@ -389,8 +623,20 @@ class TerminalPartDialog(QDialog):
         form.addRow("端子数量:", self.sp_count)
         form.addRow("所属柜子:", self.cb_cabinet)
         self.lbl_mount = QLabel("位置:")
+        self.lbl_mount.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_folder = QLabel("文件夹:")
+        self.lbl_folder.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         form.addRow(self.lbl_mount, self.cb_mount)
-        form.addRow("文件夹:", folder_w)
+        form.addRow(self.lbl_folder, folder_w)
+        self.ed_remark = QPlainTextEdit()
+        self.ed_remark.setFixedHeight(56)
+        form.addRow(i18n.tr("元件备注:"), self.ed_remark)
+        self.text_color = _PartTextColor()
+        form.addRow(i18n.tr("文字颜色:"), self.text_color)
+        self.point_remarks = _PointRemarkEditor()
+        form.addRow(self.point_remarks)
         # 无柜子项目不需要区分柜内/柜外：隐藏位置行
         if self._no_cabinet:
             self.lbl_mount.setVisible(False)
@@ -403,6 +649,7 @@ class TerminalPartDialog(QDialog):
         form.addRow(btns)
 
         self.cb_device.currentIndexChanged.connect(self._sync_layers)
+        self.sp_count.valueChanged.connect(self._sync_layers)
         self.cb_cabinet.currentIndexChanged.connect(lambda *_: self._refresh_folders())
         self.cb_mount.currentIndexChanged.connect(lambda *_: self._refresh_folders())
         self._sync_layers()
@@ -424,23 +671,19 @@ class TerminalPartDialog(QDialog):
                      else i18n.tr("（未定义点位）"))
             self.cb_device.addItem(text, d["id"])
 
-    def _conn_count(self):
-        did = self.cb_device.currentData()
-        if did is None:
-            return 0
-        full = self.db.get_device_full(did) or {}
-        return len(full.get("connectors") or [])
-
     def _sync_layers(self):
         did = self.cb_device.currentData()
         full = (self.db.get_device_full(did) or {}) if did is not None else {}
-        pins = sum(len(c.get("pins") or []) for c in (full.get("connectors") or []))
+        connectors = full.get("connectors") or []
+        pins = sum(len(c.get("pins") or []) for c in connectors)
+        self.point_remarks.set_device(
+            did, self.db.expand_terminal_block({"quantity": self.sp_count.value()}, full))
         if not full:
             self.lbl_layers.setText(i18n.tr("该型号还没有插头与引脚，请先在设备库中定义。"))
-        elif self._conn_count() != 1:
+        elif len(connectors) != 1:
             self.lbl_layers.setText(
                 i18n.trf("该型号含 {n} 个端子序号（多层端子）：每片端子会复制全部端子序号。",
-                         n=self._conn_count()))
+                         n=len(connectors)))
         else:
             self.lbl_layers.setText(
                 i18n.trf("1 片端子 = 1 个端子序号，含 {pins} 个引脚。", pins=pins)
@@ -456,7 +699,7 @@ class TerminalPartDialog(QDialog):
         self.cb_folder.addItem(i18n.tr("（未分类）"), None)
         if cab_id is not None:
             for f in self.db.list_part_folders(cab_id, self.cb_mount.currentData()):
-                self.cb_folder.addItem(f["name"], f["id"])
+                self.cb_folder.addItem(f["path"], f["id"])
         idx = self.cb_folder.findData(select_id) if select_id is not None else 0
         self.cb_folder.setCurrentIndex(max(0, idx))
         self.cb_folder.blockSignals(False)
@@ -487,6 +730,9 @@ class TerminalPartDialog(QDialog):
     def result_fields(self):
         return {
             "base_device_id": self.cb_device.currentData(),
+            "remark": self.ed_remark.toPlainText(),
+            "pin_remarks": self.point_remarks.values(),
+            "text_color": self.text_color.value(),
             "count": self.sp_count.value(),
             "name": self.ed_name.text().strip(),
             "cabinet_id": (self.db.get_none_cabinet_id() if self._no_cabinet
@@ -497,130 +743,112 @@ class TerminalPartDialog(QDialog):
 
 
 class CabinetDialog(QDialog):
-    """柜子属性：名称/编号/备注/属性，以及图形化柜体符号。
-
-    compact=True 用于元件列表中的“导入柜子”：只保留名称、备注、属性与柜体设备，
-    不显示柜号与图形化柜体符号（图形直接用柜体设备在设备库里定义的符号）。
-    """
+    """编辑项目柜子的名称、柜体设备和备注。"""
 
     library_changed = Signal()
 
-    def __init__(self, db, cabinet=None, parent=None, compact=False):
+    def __init__(self, db, cabinet=None, parent=None):
         super().__init__(parent)
         self.db = db
         self.cabinet = cabinet
-        self.compact = bool(compact) and cabinet is None
-        self._symbol = cabinet.get("symbol") if cabinet else ""
+        self._body = db.get_cabinet_body_part(cabinet["id"]) if cabinet else None
         self.setWindowTitle(i18n.tr("编辑柜子" if cabinet else "新建柜子"))
         self.setMinimumWidth(480)
         form = QFormLayout(self)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.ed_name = QLineEdit(cabinet["name"] if cabinet else "B 柜")
-        self.ed_code = QLineEdit(cabinet.get("code", "") if cabinet else "")
-        self.ed_code.setPlaceholderText("如：+AP1")
-        self.ed_remark = QLineEdit(cabinet.get("remark", "") if cabinet else "")
-        self.ed_attrs = QPlainTextEdit(cabinet.get("attrs", "") if cabinet else "")
-        self.ed_attrs.setPlaceholderText("每行一条，如：\n防护等级=IP54\n尺寸=2000×800×600\n插件=风机插件\n定义=现场操作箱")
-        self.ed_attrs.setFixedHeight(110)
-        form.addRow("柜子名称:", self.ed_name)
-        if not self.compact:
-            form.addRow("柜号:", self.ed_code)
-        form.addRow("备注:", self.ed_remark)
-        form.addRow("属性 / 插件 / 定义:", self.ed_attrs)
-        # 柜体设备选型：柜子必须关联设备库中的柜体设备，重载/多针插头在该设备上定义
-        dev_row = QHBoxLayout()
-        self.cb_device = QComboBox()
-        dev_row.addWidget(self.cb_device, 1)
-        b_lib = QPushButton("设备库…")
-        b_lib.clicked.connect(self._open_library)
-        dev_row.addWidget(b_lib)
+        self.ed_remark = QPlainTextEdit(cabinet.get("remark", "") if cabinet else "")
+        self.ed_remark.setFixedHeight(56)
+        form.addRow(i18n.tr("柜子名称:"), self.ed_name)
+        form.addRow(i18n.tr("元件备注:"), self.ed_remark)
+        self.text_color = _PartTextColor((self._body or {}).get("text_color"))
+        form.addRow(i18n.tr("文字颜色:"), self.text_color)
+
+        self.cb_scope = QComboBox()
+        self.cb_scope.addItem(i18n.tr("通用设备库"), "global")
+        self.cb_scope.addItem(i18n.tr("项目设备库"), "project")
+        cur_dev = (self._body or {}).get("device_id")
+        init_scope = self.db.device_scope(cur_dev) if cur_dev else last_device_scope("project")
+        self.cb_scope.setCurrentIndex(max(0, self.cb_scope.findData(init_scope)))
+        form.addRow(i18n.tr("来源库:"), self.cb_scope)
+
         dev_w = QWidget()
-        dev_w.setLayout(dev_row)
-        form.addRow("柜体设备（设备库）:", dev_w)
-        self._fill_devices()
-        # “当前符号状态”不显示（符号与点位不需要显示当前状态）
-        self.lbl_sym = QLabel()
-        self.lbl_sym.setVisible(False)
-        if not self.compact:
-            form.addRow("柜体符号:", self._sym_widget())
-        form.addRow(QLabel("柜子的重载/多针插头在柜体设备上定义（设备库 → 柜子分类），"
-                           "与零部件的插头点位机制相同。"))
+        dev_row = QHBoxLayout(dev_w)
+        dev_row.setContentsMargins(0, 0, 0, 0)
+        self.cb_device = QComboBox()
+        self.cb_device.setIconSize(QSize(16, 16))
+        dev_row.addWidget(self.cb_device, 1, Qt.AlignmentFlag.AlignVCenter)
+        b_lib = QPushButton(i18n.tr("设备库…"))
+        b_lib.clicked.connect(self._open_library)
+        dev_row.addWidget(b_lib, 0, Qt.AlignmentFlag.AlignVCenter)
+        form.addRow(i18n.tr("柜体设备（设备库）:"), dev_w)
+        label = form.labelForField(dev_w)
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.point_remarks = _PointRemarkEditor(self._body)
+        form.addRow(self.point_remarks)
+
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self._on_ok)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
-        self._refresh_sym_label()
+        self._fill_devices()
+        self.cb_scope.activated.connect(self._on_scope_changed)
+        self.cb_device.currentIndexChanged.connect(self._sync_cabinet_points)
 
-    def _fill_devices(self):
-        """列出设备库中 category='cabinet' 的柜体设备，显示插头数；编辑时回显当前关联。"""
-        self.cb_device.clear()
-        cur_id = None
-        if self.cabinet is not None:
-            row = self.db.conn.execute(
-                "SELECT device_id FROM project_parts WHERE kind='cabinet' "
-                "AND cabinet_id=? AND link_cabinet_id=? LIMIT 1",
-                (self.cabinet["id"], self.cabinet["id"])).fetchone()
-            cur_id = row["device_id"] if row else None
-        for dev in self.db.list_devices(""):
-            if dev.get("category") != "cabinet":
-                continue
-            full = self.db.get_device_full(dev["id"])
-            n_conn = len(full.get("connectors", [])) if full else 0
-            self.cb_device.addItem(
-                i18n.trf("{name}（{n} 个插头）", name=dev['name'], n=n_conn), dev["id"])
-        idx = self.cb_device.findData(cur_id) if cur_id else -1
-        self.cb_device.setCurrentIndex(idx if idx >= 0 else 0)
+    def _on_scope_changed(self, *_):
+        """切换来源库：记住选择，并只列出该库里的柜体设备。"""
+        keep = self.cb_device.currentData()
+        remember_device_scope(self.cb_scope.currentData() or "project")
+        self._fill_devices(keep)
+
+    def _fill_devices(self, preferred=None):
+        """列出所选设备库中 category='cabinet' 的柜体设备，显示插头数。
+
+        编辑时优先回显当前关联；切换来源库时优先保留原选择（若该库中存在）。
+        """
+        cur_id = (self._body or {}).get("device_id")
+        scope = str(self.cb_scope.currentData() or "project")
+        icon = category_icons.category_icon("cabinet")
+        with QSignalBlocker(self.cb_device):
+            self.cb_device.clear()
+            for dev in self.db.list_devices("", scope=scope):
+                if dev.get("category") != "cabinet":
+                    continue
+                full = self.db.get_device_full(dev["id"])
+                n_conn = len(full.get("connectors", [])) if full else 0
+                self.cb_device.addItem(
+                    icon, i18n.trf("{name}（{n} 个插头）", name=dev["name"], n=n_conn), dev["id"])
+            target = preferred if preferred is not None else cur_id
+            index = self.cb_device.findData(target) if target is not None else -1
+            self.cb_device.setCurrentIndex(max(0, index))
+        self._sync_cabinet_points()
+
+    def _sync_cabinet_points(self, *_):
+        did = self.cb_device.currentData()
+        device = self.db.get_device_full(did) if did is not None else None
+        self.point_remarks.set_device(did, device)
 
     def _open_library(self):
-        """打开设备库管理，方便现场新建柜体设备（含重载/多针插头）。"""
+        """打开设备库管理，方便现场新建柜体设备（含重载/多针插头）。
+
+        设备库内部的新建入口（NewDeviceDialog）自带「保存到通用/项目设备库」选择，
+        与柜子对话框共用同一记忆键；关闭后按当前设备所属库刷新柜体设备列表。
+        """
         from .device_dialog import DeviceLibraryDialog
         dlg = DeviceLibraryDialog(self.db, self)
         # 柜体设备的插头/点位改动需实时同步到主窗口元件列表
         dlg.library_changed.connect(self.library_changed.emit)
         dlg.exec()
         keep = self.cb_device.currentData()
-        self._fill_devices()
-        idx = self.cb_device.findData(keep) if keep else -1
-        if idx >= 0:
-            self.cb_device.setCurrentIndex(idx)
-
-    def _sym_widget(self):
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 0, 0, 0)
-        self.b_sym = QPushButton("图形化柜体符号…")
-        self.b_sym.clicked.connect(self._edit_symbol)
-        h.addWidget(self.b_sym)
-        h.addStretch(1)
-        return w
-
-    def _refresh_sym_label(self):
-        from .symbol_editor import decode_symbol
-        if not hasattr(self, "lbl_sym"):
-            return
-        sym = decode_symbol(self._symbol)
-        if sym and "shapes" in sym:
-            self.lbl_sym.setText(
-                i18n.trf("当前：{shapes} 形状 · {pins} 引脚 · {w}×{h}px",
-                         shapes=len(sym.get('shapes', [])),
-                         pins=len(sym.get('pins', [])),
-                         w=f"{float(sym.get('w', 0)):.0f}",
-                         h=f"{float(sym.get('h', 0)):.0f}"))
-        else:
-            self.lbl_sym.setText(i18n.tr("当前：默认柜体矩形（未图形化）"))
-
-    def _edit_symbol(self):
-        from .symbol_editor import SymbolEditorDialog, decode_symbol
-        cur = decode_symbol(self._symbol)
-        if not cur:
-            cur = {"w": 260, "h": 150,
-                   "shapes": [{"type": "rect", "x": -130, "y": -75, "w": 260, "h": 150,
-                               "stroke": "#212121", "fill": "#f5f5f5"}], "pins": []}
-        dlg = SymbolEditorDialog(cur, float(cur.get("w", 260)), float(cur.get("h", 150)), self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._symbol = dlg.result_json()
-        self._refresh_sym_label()
+        if keep is not None:
+            scope = self.db.device_scope(keep)
+            idx = self.cb_scope.findData(scope)
+            if idx >= 0 and idx != self.cb_scope.currentIndex():
+                self.cb_scope.blockSignals(True)
+                self.cb_scope.setCurrentIndex(idx)
+                self.cb_scope.blockSignals(False)
+        self._fill_devices(keep)
 
     def _on_ok(self):
         name = self.ed_name.text().strip()
@@ -640,15 +868,15 @@ class CabinetDialog(QDialog):
                 i18n.tr("柜子必须从零件库中调用柜体设备（柜子分类）。\n"
                         "请点击右侧“设备库…”按钮，先在设备库中新建柜子类型设备并定义其插头。"))
             return
+        remember_device_scope(self.cb_scope.currentData() or "project")
         self.accept()
 
     def result_fields(self):
         return {
             "name": self.ed_name.text().strip(),
-            "code": "" if self.compact else self.ed_code.text().strip(),
-            "remark": self.ed_remark.text().strip(),
-            "attrs": self.ed_attrs.toPlainText().strip(),
-            "symbol": "" if self.compact else self._symbol,
+            "remark": self.ed_remark.toPlainText(),
+            "pin_remarks": self.point_remarks.values(),
+            "text_color": self.text_color.value(),
             "device_id": self.cb_device.currentData(),
         }
 
@@ -684,7 +912,7 @@ class CabinetManagerDialog(QDialog):
         v.addWidget(self.listw, 1)
         btns = QHBoxLayout()
         self.b_new = QPushButton("新建柜子")
-        self.b_edit = QPushButton("属性 / 插件 / 定义…")
+        self.b_edit = QPushButton(i18n.tr("柜子属性…"))
         self.b_del = QPushButton("删除")
         btns.addWidget(self.b_new)
         btns.addWidget(self.b_edit)
@@ -740,10 +968,7 @@ class CabinetManagerDialog(QDialog):
         current = self._current_id()
         self.listw.clear()
         for c in self.db.list_cabinets():
-            text = c["name"]
-            if c.get("code"):
-                text += f"    {c['code']}"
-            item = QListWidgetItem(text)
+            item = QListWidgetItem(c["name"])
             item.setData(Qt.ItemDataRole.UserRole, c["id"])
             self.listw.addItem(item)
             if c["id"] == current:
@@ -802,10 +1027,12 @@ class CabinetManagerDialog(QDialog):
 
 
 class DividerDialog(QDialog):
-    """图纸右键添加/编辑柜内柜外分界线：可选柜子、位置，以及柜内在上还是在下。"""
+    """添加或编辑柜内外分界线。"""
 
-    def __init__(self, db, default_pct=50.0, default_cabinet_id=None, divider=None,
-                 parent=None):
+    DELETE = 2
+
+    def __init__(self, db, default_pct=65.0, default_cabinet_id=None, divider=None,
+                 parent=None, *, default_color=DEFAULT_DIVIDER_COLOR):
         super().__init__(parent)
         self.db = db
         self.divider = divider
@@ -835,18 +1062,27 @@ class DividerDialog(QDialog):
         sh = QHBoxLayout(side_box)
         self.rb_top = QRadioButton("分界线以上为柜内")
         self.rb_bottom = QRadioButton("分界线以下为柜内")
-        self.rb_bottom.setChecked(True)
+        self.rb_top.setChecked(True)
         sh.addWidget(self.rb_top)
         sh.addWidget(self.rb_bottom)
 
         form.addRow("归属柜子:", self.cb_cabinet)
         form.addRow("标注:", self.ed_label)
         form.addRow("位置（距图框顶部）:", self.sp_pct)
+        self.line_color = _PartTextColor((divider or {}).get("color"),
+                                         default_label="沿用设置中的颜色",
+                                         default_color=default_color,
+                                         title="柜内外分界线颜色")
+        form.addRow(i18n.tr("柜内外分界线颜色"), self.line_color)
         form.addRow(side_box)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
+        if divider:
+            delete = btns.addButton(i18n.tr("删除该分界线"),
+                                    QDialogButtonBox.ButtonRole.DestructiveRole)
+            delete.clicked.connect(self._confirm_delete)
         form.addRow(btns)
 
         if divider:
@@ -856,8 +1092,17 @@ class DividerDialog(QDialog):
             else:
                 self.rb_bottom.setChecked(True)
 
+    def _confirm_delete(self):
+        if QMessageBox.question(
+            self, i18n.tr("删除该分界线"), i18n.tr("确定删除当前分界线？"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self.done(self.DELETE)
+
     def result_fields(self):
         return {"cabinet_id": self.cb_cabinet.currentData(),
                 "label": self.ed_label.text().strip(),
                 "y_pct": self.sp_pct.value(),
+                "color": self.line_color.value(),
                 "inside_side": "top" if self.rb_top.isChecked() else "bottom"}

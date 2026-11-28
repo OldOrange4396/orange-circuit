@@ -5,11 +5,12 @@
 import copy
 import json
 
-from PySide6.QtCore import QBuffer, QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtCore import QBuffer, QByteArray, QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QGraphicsScene
 
 from .canvas import DeviceItem
+from .db import resolve_variant
 
 # 单张预览体积上限（服务端同样按 400KB 校验）
 _MAX_IMAGE_BYTES = 400 * 1024
@@ -169,10 +170,15 @@ def _preview_target(device):
     sym = _symbol_dict(dev) or {}
     conns = dev.get("connectors") or []
     cat = dev.get("category")
+    if resolve_variant(cat, dev.get("symbol_variant")) == "split":
+        return None, None
     has_pin_template = isinstance(sym.get("pin_template"), dict)
     if cat == "terminal":
-        if conns:
-            return _target_for_connector(dev, conns[0])
+        for conn in conns:
+            pins = [p for p in (conn.get("pins") or []) if isinstance(p, dict)]
+            if pins:
+                _normalize_symbol_pin_ids(dev, conn)
+                return conn.get("id"), [pins[0].get("pin_id")]
         return None, None
     if cat == "controller":
         if has_pin_template and conns:
@@ -185,8 +191,94 @@ def _preview_target(device):
     return None, None
 
 
+def _render_multipage_box(device, max_w, max_h):
+    """分页符号预览只画一个方框，并在框内写零部件名称。"""
+    width = max(80, min(int(max_w), 180))
+    height = max(56, min(int(max_h), 132))
+    image = QImage(QSize(width, height), QImage.Format.Format_ARGB32)
+    if image.isNull():
+        return None
+    image.fill(QColor("#ffffff"))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    rect = QRectF(8, 8, width - 16, height - 16)
+    painter.setPen(QPen(QColor("#37474f"), 1.4))
+    painter.setBrush(QColor("#ffffff"))
+    painter.drawRect(rect)
+    font = QFont()
+    font.setPointSizeF(max(7.0, min(13.0, height / 10.0)))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#263238"))
+    painter.drawText(
+        rect.adjusted(7, 7, -7, -7),
+        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+        str(device.get("name") or "未命名零部件"))
+    painter.end()
+    return image
+
+
+def _split_preview_connectors(device):
+    """分离符号参与预览的插头：按原顺序最多 3 个。"""
+    result = []
+    for conn in (device or {}).get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        result.append(conn)
+        if len(result) >= 3:
+            break
+    return result
+
+
+def _render_split_image(device, max_w, max_h):
+    """把最多 3 个分离插头横向合成到一张预览图。"""
+    prepared = _prepare_device(device)
+    connectors = _split_preview_connectors(prepared)
+    if not connectors:
+        return None
+    count = len(connectors)
+    gap = 10 if count > 1 else 0
+    cell_w = max(24, (int(max_w) - gap * (count - 1)) // count)
+    cell_h = max(24, int(max_h))
+    images = []
+    connector_device = copy.deepcopy(prepared)
+    # 插头在合成图中各画一次；设备级保持 simple，避免每个插头内部又画一套分离符号。
+    connector_device["symbol_variant"] = "simple"
+    for conn in connectors:
+        cid = conn.get("id") or conn.get("connector_id")
+        if cid is None:
+            continue
+        image = render_device_image(connector_device, cell_w, cell_h, cid, None)
+        if image is not None and not image.isNull():
+            images.append(image)
+    if not images:
+        return None
+    width = max(1, sum(image.width() for image in images) + gap * (len(images) - 1))
+    height = max(1, max(image.height() for image in images))
+    out = QImage(QSize(width, height), QImage.Format.Format_ARGB32)
+    if out.isNull():
+        return None
+    out.fill(QColor("#ffffff"))
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    x = 0
+    for image in images:
+        painter.drawImage(QPointF(x, (height - image.height()) / 2.0), image)
+        x += image.width() + gap
+    painter.end()
+    return out
+
+
 def render_device_image(device, max_w, max_h, connector_id=None, pins_shown=None):
     """把设备渲染成等比缩放的 QImage（白底、抗锯齿），失败返回 None。"""
+    category = str((device or {}).get("category") or "")
+    variant = resolve_variant(category, (device or {}).get("symbol_variant"))
+    if variant == "multipage" and category != "terminal" and pins_shown is None:
+        return _render_multipage_box(device or {}, max_w, max_h)
+    if variant == "split" and connector_id is None:
+        split = _render_split_image(device or {}, max_w, max_h)
+        if split is not None:
+            return split
     dev = _prepare_device(device)
     part = {
         "name": device.get("name") or "",
@@ -196,17 +288,19 @@ def render_device_image(device, max_w, max_h, connector_id=None, pins_shown=None
     if connector_id is not None:
         part["connector_id"] = connector_id
     element = {"x": 0, "y": 0, "rotation": 0}
+    connector_symbol = None
     if connector_id is not None:
         element["connector_id"] = connector_id
         conn = next((c for c in dev.get("connectors") or []
                      if c.get("id") == connector_id), None)
         if conn is not None:
             _normalize_symbol_pin_ids(dev, conn)
+            connector_symbol = conn.get("symbol")
     if pins_shown:
         element["pins_shown"] = json.dumps(list(pins_shown))
 
     scene = QGraphicsScene()
-    item = DeviceItem(part, dev, element)
+    item = DeviceItem(part, dev, element, connector_symbol=connector_symbol)
     scene.addItem(item)
     painter = None
     try:

@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__SITE__ · __SITE_EN__｜共享图库（在线）</title>
+<meta name="description" content="__SITE__（__SITE_EN__）共享图库（在线）：浏览、搜索、下载已公开的图片 / DXF / STP / 图库包，账号与共享设备库共用。">
+<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+  :root{
+    --bg:#fbfaf8;--card:#ffffff;--card-2:#fbfcfd;--line:#e5e7eb;--line-soft:#f0f2f5;
+    --ink:#111827;--ink-2:#4b5563;--ink-3:#8b95a3;--brand:#f97316;--brand-soft:#fff3e9;
+    --brand-line:#f7c7a4;--radius:14px;--shadow:0 1px 2px rgba(16,24,40,.04),0 10px 30px -16px rgba(16,24,40,.22);
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f1115;--card:#161b23;--card-2:#141922;--line:#262d38;--line-soft:#1e242d;
+      --ink:#e8edf4;--ink-2:#a8b2c0;--ink-3:#78838f;--brand:#fb923c;--brand-soft:#2b1a0e;
+      --brand-line:#7c4419;--shadow:0 1px 2px rgba(0,0,0,.3),0 14px 34px -18px rgba(0,0,0,.7);
+      color-scheme:dark;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  a{color:inherit}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 22px}
+  .hidden{display:none !important}
+  .nav{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line)}
+  .nav-inner{height:62px;display:flex;align-items:center;justify-content:flex-start;gap:16px}
+  .brand{display:flex;align-items:center;gap:10px;text-decoration:none}
+  .brand .logo{width:34px;height:34px;border-radius:9px;overflow:hidden;display:grid;place-items:center;background:var(--card)}
+  .brand .logo img{width:100%;height:100%;object-fit:contain}
+  .brand b{display:block;font-size:16px}
+  .brand i{font-style:normal;font-size:10px;letter-spacing:1.2px;color:var(--ink-3);text-transform:uppercase}
+  .links{display:flex;align-items:center;gap:18px;font-size:13.5px;color:var(--ink-2);margin-left:auto}
+  .links a{text-decoration:none}
+  .links a:hover{color:var(--brand)}
+  .hero{padding:34px 0 10px}
+  .tag{display:inline-block;font-size:11.5px;letter-spacing:.6px;color:var(--brand);
+    background:var(--brand-soft);border:1px solid var(--brand-line);border-radius:99px;padding:3px 10px}
+  .hero h1{margin:12px 0 8px;font-size:30px;letter-spacing:-.4px}
+  .hero p{margin:0;color:var(--ink-2);font-size:14px;line-height:1.75;max-width:760px}
+  .stats{display:flex;gap:18px;margin-top:14px;font-size:12.5px;color:var(--ink-3)}
+  .stats b{color:var(--ink);font-size:16px;margin-right:4px}
+  .panel{margin:20px 0;background:var(--card);border:1px solid var(--line);
+    border-radius:var(--radius);box-shadow:var(--shadow);padding:16px}
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+  .toolbar input,.toolbar select{height:38px;border:1px solid var(--line);border-radius:10px;
+    background:var(--card-2);color:var(--ink);font-size:13.5px;padding:0 12px;outline:none}
+  .toolbar input{flex:1 1 260px;min-width:180px}
+  .toolbar button{height:38px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card-2);color:var(--ink);font-size:13.5px;padding:0 14px;cursor:pointer}
+  .toolbar button:hover{border-color:var(--brand-line)}
+  .toolbar button.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .toolbar input:focus,.toolbar select:focus{border-color:var(--brand-line)}
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+  .card{border:1px solid var(--line);border-radius:12px;background:var(--card-2);overflow:hidden;
+    display:flex;flex-direction:column;min-width:0}
+  .card:hover{border-color:var(--brand-line)}
+  .cover{aspect-ratio:16/10;background:var(--card);display:grid;place-items:center;overflow:hidden;
+    border-bottom:1px solid var(--line-soft)}
+  .cover img{width:100%;height:100%;object-fit:contain}
+  .cover span{font-size:12px;color:var(--ink-3)}
+  .body{padding:10px 12px 12px;min-width:0}
+  .body b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .body small{display:block;margin-top:4px;font-size:11.5px;color:var(--ink-3);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .body .row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:9px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--brand-soft);
+    border:1px solid var(--brand-line);color:var(--brand);white-space:nowrap}
+  .dl{font-size:12px;color:var(--brand);text-decoration:none;font-weight:600;white-space:nowrap}
+  .dl:hover{text-decoration:underline}
+  .detail-body{display:flex;gap:16px;align-items:flex-start}
+  .type-list{flex:0 0 150px;display:flex;flex-direction:column;gap:8px;position:sticky;top:76px}
+  .type-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;
+    border:1px solid var(--line);background:var(--card-2);color:var(--ink-2);
+    border-radius:10px;padding:9px 12px;font-size:13.5px;cursor:pointer}
+  .type-btn b{font-size:12px;color:var(--ink-3);font-weight:600}
+  .type-btn.active{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand)}
+  .type-btn.active b{color:var(--brand)}
+  .type-btn.child{margin-left:18px;background:transparent}
+  .type-btn.child.child-2{margin-left:34px}
+  .type-btn.child.child-3{margin-left:50px}
+  .preview-grid{flex:1;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px;min-width:0}
+  .preview-grid .card{cursor:pointer}
+  .preview-grid .cover{aspect-ratio:4/3}
+
+  .empty{padding:26px 8px;text-align:center;color:var(--ink-3);font-size:13px}
+  .owner{cursor:pointer}
+  .owner:hover{border-color:var(--brand-line);transform:translateY(-1px)}
+  .owner .cover{aspect-ratio:1/1;position:relative}
+  /* 审核状态边框：用 2px 实线 + !important，避免被 .card / :hover 的 border 覆盖 */
+  .card.owner.st-pending{border:2px solid #16a34a !important;
+    box-shadow:0 0 0 3px rgba(34,197,94,.22) !important}
+  .card.owner.st-rejected{border:2px solid #dc2626 !important;
+    box-shadow:0 0 0 3px rgba(239,68,68,.22) !important}
+  .card.owner.st-pending .body b{color:#15803d}
+  .card.owner.st-rejected .body b{color:#b91c1c}
+  .card.owner.st-pending .badge{border-color:#86efac;background:#dcfce7;color:#15803d}
+  .card.owner.st-rejected .badge{border-color:#fecaca;background:#fee2e2;color:#b91c1c}
+  .oav{display:inline-grid;place-items:center;overflow:hidden;border-radius:50%;
+    color:#fff;font-weight:600;flex:0 0 auto;object-fit:cover}
+  .oav.sm{position:absolute;right:8px;top:8px;width:30px;height:30px;font-size:13px;
+    border:2px solid rgba(255,255,255,.85);box-shadow:0 1px 4px rgba(0,0,0,.18);z-index:2}
+  .oav.big{width:40px;height:40px;font-size:16px}
+  .owner .cover .oav{width:56%;height:56%;min-width:58px;min-height:58px;
+    max-width:140px;max-height:140px;font-size:36px;position:static}
+  .detail-acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .detail-acts button{height:34px;border-radius:9px;border:1px solid var(--line);
+    background:var(--card-2);color:var(--ink);padding:0 14px;font-size:13px;cursor:pointer}
+  .detail-acts button:hover:not(:disabled){border-color:var(--brand-line)}
+  .detail-acts button.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .detail-acts button:disabled{opacity:.5;cursor:not-allowed}
+  .dl-progress progress{width:230px;height:10px;accent-color:var(--brand)}
+  .dl-progress{display:flex;align-items:center;gap:10px;margin:0 0 10px;
+    font-size:12.5px;color:var(--ink-3)}
+  .preview-grid .card.selected{border-color:var(--brand);box-shadow:0 0 0 2px var(--brand-soft)}
+  .preview-grid .card .dl{border:0;background:none;padding:0;font:inherit;
+    font-size:12px;color:var(--brand);font-weight:600;cursor:pointer}
+  .detail-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+  .detail-head h2{font-size:18px;margin:0}
+  .group-title{margin:16px 0 8px;font-size:14px;color:var(--ink-2);font-weight:600;
+    border-left:3px solid var(--brand);padding-left:9px}
+  .lightbox{position:fixed;inset:0;background:rgba(8,12,18,.58);display:grid;
+    place-items:center;z-index:100;padding:20px}
+  .lightbox .box{background:var(--card);border:1px solid var(--line);border-radius:14px;
+    padding:14px;max-width:min(920px,94vw);max-height:90vh;overflow:auto;
+    box-shadow:0 24px 60px rgba(0,0,0,.35);min-width:min(420px,90vw)}
+  .lightbox img{max-width:100%;max-height:70vh;display:block;margin:0 auto;
+    border-radius:10px;background:#fff}
+  .foot{margin:18px 0 34px;text-align:center;font-size:12px;color:var(--ink-3)}
+  @media (max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}}
+  @media (max-width:600px){
+    .grid{grid-template-columns:1fr}
+    .nav-inner{height:auto;flex-wrap:wrap;gap:8px;padding-top:8px;padding-bottom:8px}
+    .links{width:100%;min-width:0;margin-left:0;flex-wrap:wrap;gap:6px 14px}
+    .links a{white-space:nowrap}
+    .hero h1{font-size:24px}
+  }
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="/">
+      <span class="logo"><img src="/logo.png" alt=""></span>
+      <span><b>__SITE__</b><i>__SITE_EN__</i></span>
+    </a>
+    <nav class="links" aria-label="页面导航">
+      <a href="/">返回首页</a>
+      <a href="/browse">共享设备库</a>
+      <a href="/manual">使用说明</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="tag">共享图库（在线）</span>
+    <h1>共享图库</h1>
+    <p>浏览大家分享的图片、DXF、STP 与整包图库。下载后可在软件「设备库 → 图库 → 导入图库 ZIP / 共享图库（在线）」中使用。</p>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="搜索上传者、库名、说明…" autocomplete="off">
+      <select id="ownerSort" aria-label="图库排序">
+        <option value="time">最新更新</option>
+        <option value="likes">赞最多</option>
+        <option value="downloads">下载最多</option>
+        <option value="name">上传者名称</option>
+      </select>
+    </div>
+    <div class="grid" id="owners"></div>
+    <div class="empty hidden" id="empty">还没有公开的图库内容。</div>
+  </section>
+
+  <section class="panel hidden" id="detailPanel">
+    <div class="detail-head">
+      <div class="owner-head" id="detailOwner"></div>
+      <div class="detail-acts">
+        <button type="button" id="downloadSelected" disabled title="先在右侧点选一张图">下载选中图</button>
+        <button type="button" id="detailZip">下载图库全部内容</button>
+      </div>
+    </div>
+    <div class="dl-progress hidden" id="dlProgress">
+      <progress id="dlBar" max="100" value="0"></progress>
+      <span id="dlPct"></span>
+    </div>
+    <div class="detail-body">
+      <aside class="type-list" id="typeList"></aside>
+      <div class="preview-grid" id="previewGrid"></div>
+    </div>
+  </section>
+
+  <div class="lightbox hidden" id="lightbox">
+    <div class="box">
+      <div class="detail-head"><h2 id="lightboxTitle"></h2>
+        <button type="button" id="lightboxClose">关闭</button></div>
+      <div id="lightboxBody"></div>
+    </div>
+  </div>
+  <div class="foot">网页端只提供浏览与下载：整包下载或下载单张图。上传请使用桌面客户端，上传内容经管理员审核后才会公开。</div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let allItems = [];
+let currentOwner = '';
+let currentType = '';
+let ownerEntries = [];
+let entryCache = {};
+
+function fmtSize(n){
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+function fmtTime(ts){
+  if (!ts) return '-';
+  const d = new Date(ts * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+const TYPE_ORDER = ['image', 'dxf', 'stp', 'other'];
+const TYPE_LABEL = {image: '图片', dxf: 'DXF', stp: 'STP', other: '其他'};
+
+function avatarHtml(it, cls){
+  const name = it.owner || '匿名';
+  const initial = it.owner_initial || (name.charAt(0) || '?').toUpperCase();
+  if (it.owner_avatar){
+    return '<img class="oav ' + cls + '" src="' + esc(it.owner_avatar) +
+      '" alt="" loading="lazy">';
+  }
+  return '<span class="oav ' + cls + '" style="background:' +
+    esc(it.owner_color || '#4b5563') + '">' + esc(initial) + '</span>';
+}
+const STATUS_TEXT = {pending: '未审核', approved: '已公开', rejected: '已拒绝'};
+function statusText(st){ return STATUS_TEXT[st] || ''; }
+function displayName(it){ return (it && (it.owner_name || it.owner)) || '匿名'; }
+
+function itemThumb(it){
+  if (it.thumb_url) return it.thumb_url;
+  if (it.thumb_b64) return 'data:image/png;base64,' + it.thumb_b64;
+  return '';
+}
+function typeKey(type){ return TYPE_ORDER.includes(type) ? type : 'other'; }
+function countsOf(items){
+  const c = {image: 0, dxf: 0, stp: 0, other: 0};
+  items.forEach((it) => { c[typeKey(it.type)] += 1; });
+  return c;
+}
+function groupsByOwner(items){
+  const groups = {};
+  items.forEach((it) => {
+    const owner = it.owner || '匿名';
+    (groups[owner] = groups[owner] || []).push(it);
+  });
+  return groups;
+}
+function renderOwners(){
+  const q = $('q').value.trim().toLowerCase();
+  const items = allItems.filter((it) => {
+    if (!q) return true;
+    return (displayName(it) + ' ' + (it.owner || '') + ' ' + it.name + ' ' +
+      (it.note || '')).toLowerCase().includes(q);
+  });
+  const groups = groupsByOwner(items);
+  const order = $('ownerSort').value;
+  const names = Object.keys(groups).sort((a, b) => {
+    const packA = groups[a][0] || {}, packB = groups[b][0] || {};
+    if (order === 'name'){
+      return displayName(packA).localeCompare(displayName(packB), 'zh-CN');
+    }
+    if (order === 'likes'){
+      return Number(packB.like_count || 0) - Number(packA.like_count || 0);
+    }
+    if (order === 'downloads'){
+      return Number(packB.download_count || 0) - Number(packA.download_count || 0);
+    }
+    const la = Math.max.apply(null, groups[a].map((x) => x.updated || x.created || 0));
+    const lb = Math.max.apply(null, groups[b].map((x) => x.updated || x.created || 0));
+    return lb - la;
+  });
+  let total = 0;
+  names.forEach((n) => {
+    groups[n].forEach((p) => { total += Number(p.entry_count || 0); });
+  });
+  $('stats').innerHTML = '<span><b>' + names.length + '</b>位上传者</span><span>共 <b>' +
+    total + '</b>个图库条目</span>';
+  $('empty').classList.toggle('hidden', names.length > 0);
+  $('owners').innerHTML = names.map((owner) => {
+    const pack = groups[owner][0];
+    const counts = pack.counts || {};
+    const status = pack.status || 'approved';
+    const parts = TYPE_ORDER.filter((k) => Number(counts[k] || 0) > 0)
+      .map((k) => TYPE_LABEL[k] + ' ' + counts[k]);
+    const latest = Math.max.apply(null, groups[owner].map((x) => x.updated || x.created || 0));
+    const stBadge = status !== 'approved'
+      ? '<span class="badge" style="color:#b45309">' + esc(statusText(status)) + '</span>'
+      : '<span class="badge">点开查看</span>';
+    const shown = displayName(pack);
+    return '<article class="card owner st-' + esc(status) +
+      '" data-owner="' + esc(owner) + '">' +
+      '<div class="cover">' + avatarHtml(pack, '') + '</div>' +
+      '<div class="body"><b title="' + esc(shown) + '">' + esc(shown) + '</b>' +
+      '<small title="' + esc(pack.name || '') + '">库名：' + esc(pack.name || '未命名图库') + '</small>' +
+      '<small>' + (pack.entry_count || 0) + ' 个条目 · ' +
+      esc(parts.join(' / ') || '暂无内容') + '</small>' +
+      '<small>最近更新：' + fmtTime(latest) + '</small>' +
+      '<div class="row">' + stBadge +
+      '<span>赞 ' + Number(pack.like_count || 0) + '</span>' +
+      '<span>踩 ' + Number(pack.dislike_count || 0) + '</span>' +
+      '<span class="dl">查看 / 下载</span></div></div></article>';
+  }).join('');
+}
+function render(){
+  renderOwners();
+  if (currentOwner) renderDetail();
+}
+async function load(){
+  try{
+    const r = await fetch('/api/gallery', {cache: 'no-store'});
+    const data = await r.json();
+    allItems = (data.items || []);
+    render();
+  }catch(e){
+    $('empty').textContent = '加载失败：' + e;
+    $('empty').classList.remove('hidden');
+  }
+}
+async function packEntries(id){
+  if (entryCache[id]) return entryCache[id];
+  try{
+    const r = await fetch('/api/gallery/' + encodeURIComponent(id) + '/entries',
+      {cache: 'no-store'});
+    const data = await r.json();
+    entryCache[id] = (data && data.entries) || [];
+  }catch(e){ entryCache[id] = []; }
+  return entryCache[id];
+}
+let cardEntries = {};
+let selectedEntry = null;
+
+function entryCard(ent){
+  const key = String(ent.packId || '') + '|' + (ent.path || ent.name);
+  cardEntries[key] = ent;
+  const thumb = ent.thumb_url || '';
+  const cover = thumb ? '<img src="' + esc(thumb) + '" alt="" loading="lazy">'
+    : '<span>' + esc(ent.type_label || '其他') + '</span>';
+  const dl = ent.download_url
+    ? '<button type="button" class="dl" data-dl="' + esc(key) + '">下载</button>' : '';
+  const full = (ent.type === 'image' && ent.download_url) ? ent.download_url : thumb;
+  return '<article class="card" data-key="' + esc(key) + '" data-url="' + esc(full) +
+    '" data-name="' + esc(ent.name) + '">' +
+    '<div class="cover">' + cover + '</div>' +
+    '<div class="body"><b title="' + esc(ent.name) + '">' + esc(ent.name) + '</b>' +
+    '<small>' + fmtSize(ent.size) + ' · ' + esc(ent.type_label || '其他') + '</small>' +
+    '<div class="row"><span class="badge">' + esc(ent.type_label || '其他') + '</span>' +
+    dl + '</div></div></article>';
+}
+async function collectOwner(owner){
+  const packs = allItems.filter((x) => (x.owner || '匿名') === owner);
+  const out = [];
+  for (const pack of packs){
+    const entries = await packEntries(pack.id);
+    entries.forEach((e) => out.push(Object.assign({}, e, {packId: pack.id})));
+  }
+  return out;
+}
+function renderTypeList(){
+  const counts = countsOf(ownerEntries);
+  function button(key, label, count, depth){
+    depth = Number(depth || 0);
+    const child = depth ? ' child child-' + Math.min(depth, 3) : '';
+    return '<button type="button" class="type-btn' + child + (key === currentType ? ' active' : '') +
+      '" data-type="' + esc(key) + '">' + esc(label) + '<b>' + count + '</b></button>';
+  }
+  $('typeList').innerHTML = TYPE_ORDER.map((key) => {
+    const folders = new Map();
+    ownerEntries.filter((e) => typeKey(e.type) === key).forEach((e) => {
+      const parts = String(e.path || '').split('/').slice(1, -1);
+      parts.forEach((_, i) => {
+        const folder = parts.slice(0, i + 1).join('/');
+        const current = folders.get(folder) || {count: 0, depth: i + 1};
+        current.count += 1;
+        folders.set(folder, current);
+      });
+    });
+    return button(key, TYPE_LABEL[key], counts[key], 0) + [...folders.keys()].sort()
+      .map((folder) => {
+        const info = folders.get(folder);
+        const leaf = folder.split('/').pop();
+        return button(key + '/' + folder, '↳ ' + leaf, info.count, info.depth);
+      }).join('');
+  }).join('');
+}
+function renderPreviews(){
+  const [type, ...folders] = currentType.split('/');
+  const prefix = folders.join('/') + '/';
+  const items = ownerEntries.filter((e) => typeKey(e.type) === type &&
+    (!folders.length || String(e.path || '').split('/').slice(1).join('/').startsWith(prefix)));
+  cardEntries = {};
+  selectedEntry = null;
+  $('downloadSelected').disabled = true;
+  $('previewGrid').innerHTML = items.length
+    ? items.map(entryCard).join('')
+    : '<div class="empty">该分类下还没有图。</div>';
+}
+async function renderDetail(){
+  const owner = currentOwner;
+  const pack = (allItems.filter((x) => (x.owner || '匿名') === owner) || [])[0] || {};
+  $('detailPanel').classList.remove('hidden');
+  const st = pack.status || 'approved';
+  $('detailOwner').innerHTML = avatarHtml(pack, 'big') +
+    '<div><h2>' + esc(displayName(pack)) + '</h2>' +
+    '<div class="libname">库名：' + esc(pack.name || '未命名图库') + '</div>' +
+    (pack.note ? '<div class="libname" style="font-weight:400">说明：' + esc(pack.note) + '</div>' : '') +
+    '</div>' +
+    (st !== 'approved' ? '<span class="stbadge">' + esc(statusText(st)) + '</span>' : '');
+  $('typeList').innerHTML = '<div class="empty">正在加载…</div>';
+  $('previewGrid').innerHTML = '';
+  ownerEntries = await collectOwner(owner);
+  if (!ownerEntries.length){
+    $('typeList').innerHTML = '';
+    $('previewGrid').innerHTML = '<div class="empty">该上传者暂时没有已公开的图。</div>';
+    return;
+  }
+  const counts = countsOf(ownerEntries);
+  const currentRoot = String(currentType || '').split('/')[0];
+  if (!TYPE_ORDER.includes(currentRoot) || counts[currentRoot] === 0){
+    currentType = TYPE_ORDER.find((k) => counts[k] > 0) || 'image';
+  }
+  renderTypeList();
+  renderPreviews();
+}
+function downloadWithProgress(url, filename, label){
+  return new Promise((resolve, reject) => {
+    const box = $('dlProgress'), bar = $('dlBar'), pct = $('dlPct');
+    box.classList.remove('hidden');
+    bar.value = 0;
+    pct.textContent = '正在下载 ' + (label || filename) + '…';
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.responseType = 'blob';
+    xhr.onprogress = (e) => {
+      if (e.lengthComputable){
+        const p = Math.round(e.loaded / e.total * 100);
+        bar.value = p;
+        pct.textContent = (label || filename) + ' ' + p + '%';
+      } else {
+        pct.textContent = (label || filename) + ' 下载中…';
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300){
+        const a = document.createElement('a');
+        const obj = URL.createObjectURL(xhr.response);
+        a.href = obj;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(obj), 5000);
+        bar.value = 100;
+        pct.textContent = (label || filename) + ' 100%';
+        setTimeout(() => box.classList.add('hidden'), 1500);
+        resolve();
+      } else {
+        reject(new Error('HTTP ' + xhr.status));
+      }
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.send();
+  });
+}
+function downloadEntry(ent){
+  if (!ent || !ent.download_url){ alert('请先选中一张图'); return; }
+  downloadWithProgress(ent.download_url, ent.name || 'download', ent.name)
+    .catch((e) => alert('下载失败：' + e));
+}
+function downloadOwnerAll(){
+  if (!currentOwner) return;
+  downloadWithProgress('/gallery/owner/' + encodeURIComponent(currentOwner) + '.zip',
+    currentOwner + '.zip', currentOwner + ' 的图库')
+    .catch((e) => alert('下载失败：' + e));
+}
+function openOwner(owner){
+  currentOwner = owner;
+  currentType = '';
+  renderDetail();
+  $('detailPanel').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function openPreview(url, name){
+  if (!url) return;
+  $('lightboxTitle').textContent = name || '预览';
+  $('lightboxBody').innerHTML = '<img src="' + esc(url) + '" alt="">';
+  $('lightbox').classList.remove('hidden');
+}
+function closeLightbox(){ $('lightbox').classList.add('hidden'); $('lightboxBody').innerHTML = ''; }
+
+$('owners').addEventListener('click', (e) => {
+  const card = e.target.closest('.owner');
+  if (card) openOwner(card.dataset.owner || '匿名');
+});
+$('typeList').addEventListener('click', (e) => {
+  const btn = e.target.closest('.type-btn');
+  if (!btn) return;
+  currentType = btn.dataset.type;
+  renderTypeList();
+  renderPreviews();
+});
+$('previewGrid').addEventListener('click', (e) => {
+  const dlBtn = e.target.closest('[data-dl]');
+  if (dlBtn){
+    e.preventDefault();
+    e.stopPropagation();
+    downloadEntry(cardEntries[dlBtn.dataset.dl]);
+    return;
+  }
+  const card = e.target.closest('.card');
+  if (!card) return;
+  const key = card.dataset.key;
+  selectedEntry = cardEntries[key] || null;
+  document.querySelectorAll('.preview-grid .card.selected').forEach((el) => {
+    el.classList.remove('selected');
+  });
+  card.classList.add('selected');
+  $('downloadSelected').disabled = !selectedEntry;
+});
+$('previewGrid').addEventListener('dblclick', (e) => {
+  if (e.target.closest('[data-dl]')) return;
+  const card = e.target.closest('.card');
+  if (card) openPreview(card.dataset.url, card.dataset.name);
+});
+$('downloadSelected').addEventListener('click', () => downloadEntry(selectedEntry));
+$('detailZip').addEventListener('click', downloadOwnerAll);
+$('lightboxClose').addEventListener('click', closeLightbox);
+$('lightbox').addEventListener('click', (e) => {
+  if (e.target.id === 'lightbox') closeLightbox();
+});
+$('q').addEventListener('input', render);
+$('ownerSort').addEventListener('change', renderOwners);
+load();
+</script>
+</body>
+</html>

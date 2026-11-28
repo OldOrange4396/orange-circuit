@@ -1,20 +1,40 @@
 """OrangeCircuit —— 电气原理图设计软件入口。"""
-import os
 import sys
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QEvent, QObject, QSettings, QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QScrollArea
 
 from app import i18n
+from app.default_settings import apply_bundled_defaults
 from app.logo import logo_icon
 from app.main_window import MainWindow
+
+
+class _SpinWheelGuard(QObject):
+    """滚轮经过数值框时只滚动所属页面。"""
+
+    def eventFilter(self, watched, event):
+        if event.type() != QEvent.Type.Wheel or not isinstance(watched, QAbstractSpinBox):
+            return False
+        area = watched.parentWidget()
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is not None:
+            QApplication.sendEvent(area.viewport(), event)
+        event.accept()
+        return True
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("OrangeCircuit")
     app.setOrganizationName("OrangeCircuit")
+    # A packaged defaults file applies only when this Windows user has no
+    # existing OrangeCircuit settings. Upgrades never overwrite preferences.
+    apply_bundled_defaults()
+    wheel_guard = _SpinWheelGuard(app)
+    app.installEventFilter(wheel_guard)
     app.setStyle("Fusion")
     app.setWindowIcon(logo_icon())
     # 界面语言：安装运行时翻译过滤器，并按已保存设置选择中文 / English
@@ -30,24 +50,14 @@ def main():
     font.setPointSize(font_size)
     app.setFont(font)
 
-    argv = sys.argv[1:]
-    demo = "--screenshot" in argv
-    win = MainWindow(demo=demo)
+    win = MainWindow()
     win.show()
     if i18n.lang() == i18n.LANG_EN:
         # 首屏即为英文（事件过滤器在 Show 时也会处理，这里显式调用更稳）
         i18n.apply_tree(win)
 
-    if demo:
-        # 自测模式：内存库填充示例数据后截图退出，不触碰任何用户文件
-        out = argv[argv.index("--screenshot") + 1]
-        win.demo_seed()
-
-        def snap():
-            win.grab().save(out)
-            os._exit(0)   # 截图模式直接退出，避免 Qt 析构阶段的环境依赖
-
-        QTimer.singleShot(900, snap)
+    # 启动 4 秒后安静检查更新：发现新版本才提示，断网/异常不打扰
+    QTimer.singleShot(4000, win._startup_update_check)
 
     sys.exit(app.exec())
 

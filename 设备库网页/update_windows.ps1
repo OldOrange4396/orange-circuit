@@ -6,7 +6,7 @@
     适用于先前手工复制文件到 C:\oclibrary 的服务器，只需放在「设备库网页」目录里运行。
     做这些事：
       1) 检查源文件与安装目录；
-      2) 备份安装目录现有的 server.py / store.py / index.html / library.html
+      2) 备份安装目录现有的 server.py / store.py / index.html / library.html / browse.html
          为 <文件名>.bak_时间戳（不存在则跳过）；
       3) 用脚本同目录的文件覆盖到安装目录；
       4) 若找到 TERMS.md（同目录或同目录\deploy），复制到安装目录根目录；
@@ -56,7 +56,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$UpdateFiles = @("server.py", "store.py", "index.html", "library.html")
+$UpdateFiles = @("server.py", "store.py", "index.html", "library.html", "browse.html")
 
 function Info([string]$text) { Write-Host "         $text" }
 function Ok([string]$text)   { Write-Host "         [OK] $text" -ForegroundColor Green }

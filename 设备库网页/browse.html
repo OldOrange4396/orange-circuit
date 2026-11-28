@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{SITE}} · {{SITE_EN}}｜共享设备库（在线）</title>
+<meta name="description" content="{{SITE}}（{{SITE_EN}}）在线设备库：无需登录即可查看元件分类、符号缩略图与引脚定义，支持整库下载和单个零部件下载。">
+<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+  :root{
+    --bg:#fbfaf8;--card:#ffffff;--card-2:#fbfcfd;--line:#e5e7eb;--line-soft:#f0f2f5;
+    --ink:#111827;--ink-2:#4b5563;--ink-3:#8b95a3;--brand:#f97316;--brand-soft:#fff3e9;
+    --brand-line:#f7c7a4;--radius:14px;--shadow:0 1px 2px rgba(16,24,40,.04),0 10px 30px -16px rgba(16,24,40,.22);
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f1115;--card:#161b23;--card-2:#141922;--line:#262d38;--line-soft:#1e242d;
+      --ink:#e8edf4;--ink-2:#a8b2c0;--ink-3:#78838f;--brand:#fb923c;--brand-soft:#2b1a0e;
+      --brand-line:#7c4419;--shadow:0 1px 2px rgba(0,0,0,.3),0 14px 34px -18px rgba(0,0,0,.7);
+      color-scheme:dark;
+    }
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:inherit}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 22px}
+  .hidden{display:none !important}
+  .nav{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line)}
+  .nav-inner{height:62px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .brand{display:flex;align-items:center;gap:10px;text-decoration:none}
+  .brand .logo{width:34px;height:34px;border-radius:9px;overflow:hidden;display:grid;place-items:center;background:var(--card)}
+  .brand .logo img{width:100%;height:100%;object-fit:contain}
+  .brand b{display:block;font-size:16px}
+  .brand i{font-style:normal;font-size:10px;letter-spacing:1.2px;color:var(--ink-3);text-transform:uppercase}
+  .links{display:flex;align-items:center;gap:18px;font-size:13.5px;color:var(--ink-2)}
+  .links a{text-decoration:none}
+  .links a:hover{color:var(--brand)}
+  .nav-dl{
+    padding:7px 14px;border-radius:99px;background:var(--brand);color:#fff !important;
+    font-weight:600;font-size:13px;text-decoration:none;
+  }
+  .hero{padding:34px 0 10px}
+  .tag{
+    display:inline-block;font-size:11.5px;letter-spacing:.6px;color:var(--brand);
+    background:var(--brand-soft);border:1px solid var(--brand-line);border-radius:99px;padding:3px 10px;
+  }
+  .hero h1{margin:12px 0 8px;font-size:30px;letter-spacing:-.4px}
+  .hero p{margin:0;color:var(--ink-2);font-size:14px;line-height:1.75;max-width:760px}
+  .stats{display:flex;gap:18px;margin-top:14px;font-size:12.5px;color:var(--ink-3)}
+  .stats b{color:var(--ink);font-size:16px;margin-right:4px}
+  .panel{
+    margin:20px 0;background:var(--card);border:1px solid var(--line);
+    border-radius:var(--radius);box-shadow:var(--shadow);padding:16px;
+  }
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+  .toolbar input,.toolbar select{
+    height:38px;border:1px solid var(--line);border-radius:10px;background:var(--card-2);
+    color:var(--ink);font-size:13.5px;padding:0 12px;outline:none;
+  }
+  .toolbar input{flex:1 1 260px;min-width:200px}
+  .toolbar input:focus,.toolbar select:focus{border-color:var(--brand-line)}
+  .libs{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .lib{
+    text-align:left;cursor:pointer;border:1px solid var(--line);border-radius:12px;
+    background:var(--card-2);padding:0;overflow:hidden;color:inherit;font:inherit;
+    transition:.18s;
+  }
+  .lib:hover{border-color:var(--brand-line);transform:translateY(-1px)}
+  .lib.active{border-color:var(--brand);box-shadow:0 0 0 2px var(--brand-soft)}
+  /* 每个库的示意图统一为上传者头像：有头像用头像，没有就用首字母确定性色块 */
+  .lib-cover{aspect-ratio:16/9;background:var(--card-2);display:grid;place-items:center;
+    overflow:hidden;border-bottom:1px solid var(--line-soft);position:relative}
+  .lib-av{width:56px;height:56px;border-radius:50%;overflow:hidden;display:grid;place-items:center;
+    color:#fff;font-size:21px;font-weight:700;line-height:1;box-shadow:0 4px 14px -6px rgba(16,24,40,.45)}
+  .lib-av img{width:100%;height:100%;object-fit:cover;display:block}
+  .dl-btn{display:inline-flex;align-items:center;gap:6px;text-decoration:none;
+    border:1px solid var(--brand);background:var(--brand);color:#fff;border-radius:9px;
+    padding:7px 13px;font-size:12.5px;font-weight:600;white-space:nowrap;transition:.15s}
+  .dl-btn:hover{background:#ea580c;border-color:#ea580c}
+  .part .part-dl{flex:0 0 auto;text-decoration:none;border:1px solid var(--line);
+    border-radius:8px;padding:5px 9px;font-size:11.5px;color:var(--ink-2);background:var(--card)}
+  .part .part-dl:hover{border-color:var(--brand-line);color:var(--brand);background:var(--brand-soft)}
+  .lib.st-pending{border:2px solid #16a34a !important;box-shadow:0 0 0 3px rgba(34,197,94,.20) !important}
+  .lib.st-rejected{border:2px solid #dc2626 !important;box-shadow:0 0 0 3px rgba(239,68,68,.20) !important}
+  .lib-body{padding:10px 12px}
+  .lib-body b{display:block;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .lib-body small{display:block;margin-top:4px;font-size:11.5px;color:var(--ink-3)}
+  .lib-body small.lib-cats{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .lib-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:12px}
+  .lib-head h2{margin:0;font-size:18px}
+  .lib-head p{margin:4px 0 0;font-size:12.5px;color:var(--ink-3)}
+  .parts{display:flex;flex-direction:column;gap:12px}
+  .catgroup{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+  .cathead{
+    display:flex;align-items:center;gap:8px;width:100%;margin:0;padding:10px 12px;
+    border:0;border-bottom:1px solid var(--line-soft);background:var(--card-2);
+    color:inherit;font:inherit;text-align:left;cursor:pointer;
+  }
+  .cathead:hover{background:var(--card)}
+  .cathead b{font-size:13.5px}
+  .cathead small{font-size:11.5px;color:var(--ink-3)}
+  .cathead .arrow{margin-left:auto;color:var(--ink-3);font-size:11px;transition:transform .15s}
+  .catgroup.closed .cathead{border-bottom-color:transparent}
+  .catgroup.closed .arrow{transform:rotate(-90deg)}
+  .catgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:12px}
+  .catgroup.closed .catgrid{display:none}
+  .catchildren{padding:0 10px 10px 20px;border-left:2px solid var(--line-soft);
+    margin:0 12px 12px 18px;display:flex;flex-direction:column;gap:10px}
+  .catgroup .catgroup{background:var(--card-2);box-shadow:none}
+  .catgroup.closed .catchildren{display:none}
+  .part{
+    display:flex;gap:10px;align-items:center;text-align:left;cursor:pointer;color:inherit;font:inherit;
+    border:1px solid var(--line);border-radius:12px;background:var(--card-2);padding:10px;transition:.16s;
+  }
+  .part:hover{border-color:var(--brand-line);background:var(--card)}
+  .part .thumb{
+    width:52px;height:40px;flex:0 0 auto;border-radius:8px;overflow:hidden;background:var(--card);
+    display:grid;place-items:center;border:1px solid var(--line-soft);
+  }
+  .part .thumb img{width:100%;height:100%;object-fit:contain}
+  .part .thumb span{font-size:9.5px;color:var(--ink-3)}
+  .part .info{min-width:0}
+  .part .info b{display:block;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .part .info small{display:block;margin-top:3px;font-size:11px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .empty{padding:26px 8px;text-align:center;color:var(--ink-3);font-size:13px}
+  .modal{
+    position:fixed;inset:0;z-index:60;background:rgba(15,17,21,.55);
+    display:flex;align-items:center;justify-content:center;padding:24px;
+  }
+  .modal-card{
+    width:min(880px,100%);max-height:86vh;overflow:auto;background:var(--card);
+    border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);
+  }
+  .modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px;border-bottom:1px solid var(--line)}
+  .modal-head h3{margin:0;font-size:18px}
+  .modal-head p{margin:5px 0 0;font-size:12.5px;color:var(--ink-3)}
+  .modal-close{border:0;background:transparent;font-size:20px;line-height:1;cursor:pointer;color:var(--ink-3)}
+  .modal-body{display:grid;grid-template-columns:minmax(220px,1fr) 1.2fr;gap:18px;padding:18px}
+  .shot{
+    border:1px solid var(--line-soft);border-radius:12px;background:var(--card-2);
+    min-height:180px;display:grid;place-items:center;overflow:hidden;
+  }
+  .shot img{max-width:100%;max-height:320px;object-fit:contain}
+  .shot span{color:var(--ink-3);font-size:12px}
+  .conn{margin:0 0 14px}
+  .conn h4{margin:0 0 6px;font-size:13.5px;display:flex;justify-content:space-between;color:var(--ink)}
+  .conn h4 small{color:var(--ink-3);font-weight:400}
+  table.pins{width:100%;border-collapse:collapse;font-size:12.5px}
+  table.pins th,table.pins td{padding:6px 8px;border-bottom:1px solid var(--line-soft);text-align:left}
+  table.pins th{color:var(--ink-3);font-weight:500;background:var(--card-2)}
+  .readonly-note{margin:18px 0 34px;font-size:12px;color:var(--ink-3);text-align:center}
+  @media (max-width:900px){
+    .libs{grid-template-columns:repeat(2,1fr)}
+    .catgrid{grid-template-columns:repeat(2,1fr)}
+    .modal-body{grid-template-columns:1fr}
+  }
+  @media (max-width:600px){
+    .libs,.catgrid{grid-template-columns:1fr}
+    .nav-inner{height:auto;flex-wrap:wrap;gap:8px;padding-top:8px;padding-bottom:8px}
+    .links{width:100%;min-width:0;margin-left:0;flex-wrap:wrap;gap:6px 14px}
+    .links a{white-space:nowrap}
+    .hero h1{font-size:24px}
+  }
+{{PUBLIC_LINKS_STYLE}}
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="/">
+      <span class="logo"><img src="/logo.png" alt=""></span>
+      <span><b>{{SITE}}</b><i>{{SITE_EN}}</i></span>
+    </a>
+    <nav class="links" aria-label="页面导航">
+      <a href="/">返回首页</a>
+      <a href="/gallery">共享图库（在线）</a>
+      <a href="/manual">使用说明</a>
+      {{DOWNLOAD_NAV}}
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="tag">共享设备库（在线）</span>
+    <h1>在线设备库</h1>
+    <p>无需登录即可查看和下载已公开的设备库：元件分类、符号缩略图、插头与引脚定义。可整库下载，也可单独下载某个零部件。上传请使用桌面客户端。</p>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="搜索设备库 / 零部件名称、型号…" autocomplete="off">
+      <select id="cat" aria-label="按分类筛选"><option value="">全部分类</option></select>
+      <select id="sort" aria-label="排序">
+        <option value="time">最近更新</option>
+        <option value="hot">最热</option>
+      </select>
+      <button id="expandCats" type="button">全部展开</button>
+      <button id="collapseCats" type="button">全部折叠</button>
+    </div>
+    <div class="libs" id="libs"></div>
+    <div class="empty hidden" id="libEmpty">还没有公开的设备库。</div>
+  </section>
+
+  <section class="panel">
+    <div class="lib-head">
+      <div>
+        <h2 id="libName">零部件</h2>
+        <p id="libMeta">点击上方设备库卡片查看零部件</p>
+      </div>
+      <a class="dl-btn hidden" id="libDl" href="#" title="下载该上传者的整个设备库">整库下载</a>
+    </div>
+    <div class="parts" id="parts"></div>
+    <div class="empty" id="partEmpty">选择设备库后可查看零部件列表。</div>
+  </section>
+
+  <p class="readonly-note">内容来自用户公开分享，可整库或单件下载；上传与管理请在桌面客户端完成。</p>
+</main>
+
+<div class="modal hidden" id="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h3 id="mTitle">零部件</h3>
+        <p id="mMeta"></p>
+      </div>
+      <button class="modal-close" id="mClose" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="shot" id="mShot"><span>加载中…</span></div>
+      <div id="mPins"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var state = {libs: [], lib: null, parts: [], cat: '', q: '', sort: 'time'};
+  var NOCAT = '__none__';          // 「未分类」在筛选下拉里的取值（空 key 会与「全部分类」冲突）
+  var openGroups = {};             // 当前设备库里手动展开的分类 key
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+  }
+  function api(url) {
+    return fetch(url, {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+      .then(function (r) {
+        if (!r.ok) { throw new Error('HTTP ' + r.status); }
+        return r.json();
+      });
+  }
+
+  // 分类键与中文名全部来自服务端 category_label / category_summary，前端不再维护映射表
+  function catKey(p) {
+    return [String((p && p.category) || '').trim(), String((p && p.subcategory) || '').trim()].filter(Boolean).join('/');
+  }
+  function matchesCategory(p, key) {
+    var path = catKey(p);
+    return path === key || path.indexOf(key + '/') === 0;
+  }
+  function catNameOf(p) {
+    return [String((p && (p.category_name || p.category)) || '未分类').trim(),
+      String((p && p.subcategory) || '').trim()].filter(Boolean).join(' / ');
+  }
+  function catValue(key) { return key ? key : NOCAT; }
+  function catWanted() { return state.cat === NOCAT ? '' : state.cat; }
+
+  function renderStats() {
+    var parts = 0;
+    state.libs.forEach(function (l) { parts += (l.parts || []).length; });
+    $('stats').innerHTML = '<span><b>' + state.libs.length + '</b>个设备库</span>'
+      + '<span><b>' + parts + '</b>个零部件</span>'
+      + '<span><b>' + '只读' + '</b>无需登录</span>';
+  }
+
+  function libMatches(lib) {
+    if (state.cat) {
+      var want = catWanted();
+      if (!(lib.parts || []).some(function (p) { return matchesCategory(p, want); })) {
+        return false;
+      }
+    }
+    var q = state.q;
+    if (!q) { return true; }
+    if ((lib.name || '').toLowerCase().indexOf(q) >= 0) { return true; }
+    if ((lib.owner || '').toLowerCase().indexOf(q) >= 0) { return true; }
+    return (lib.parts || []).some(function (p) {
+      return ((p.name || '') + ' ' + (p.model || '')).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  // 库示意图 = 上传者头像；没有头像就用首字母 + 服务端下发的确定性色块
+  function ownerAvatar(lib) {
+    var name = esc(lib.owner_initial || ((lib.owner || '?').charAt(0) || '?').toUpperCase());
+    if (lib.owner_avatar) {
+      return '<span class="lib-av"><img alt="" src="' + esc(lib.owner_avatar) + '"></span>';
+    }
+    return '<span class="lib-av" style="background:' + esc(lib.owner_color || '#4b5563') + '">' + name + '</span>';
+  }
+
+  function renderLibs() {
+    var box = $('libs');
+    var list = state.libs.filter(libMatches);
+    box.innerHTML = list.map(function (lib) {
+      var cover = ownerAvatar(lib);
+      var d = lib.mtime ? new Date(lib.mtime * 1000) : null;
+      var date = d ? (d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2)) : '';
+      var active = state.lib && String(state.lib.id) === String(lib.id) ? ' active' : '';
+      var st = lib.status || 'approved';
+      var cats = (lib.categories || []).map(function (c) {
+        return catNameOf({category: c.key, category_name: c.name});
+      }).join(' · ');
+      var shown = lib.owner_name || lib.owner || '未知作者';
+      return '<button class="lib st-' + esc(st) + active + '" data-id="' + esc(lib.id) + '">'
+        + '<div class="lib-cover">' + cover + '</div>'
+        + '<div class="lib-body"><b>' + esc(lib.name || '未命名设备库') + '</b>'
+        + '<small>' + esc(lib.count || (lib.parts || []).length) + ' 个零部件 · '
+        + esc(shown) + (date ? ' · ' + date : '') + '</small>'
+        + (cats ? '<small class="lib-cats">分类：' + esc(cats) + '</small>' : '')
+        + '</div></button>';
+    }).join('');
+    $('libEmpty').classList.toggle('hidden', list.length > 0);
+    Array.prototype.forEach.call(box.querySelectorAll('.lib'), function (el) {
+      el.addEventListener('click', function () { selectLib(el.getAttribute('data-id')); });
+    });
+  }
+
+  function selectLib(id) {
+    var lib = state.libs.filter(function (l) { return String(l.id) === String(id); })[0];
+    if (!lib) { return; }
+    state.lib = lib;
+    state.parts = lib.parts || [];
+    openGroups = {};
+    renderLibs();
+    $('libName').textContent = lib.name || '未命名设备库';
+    $('libMeta').textContent = (lib.count || state.parts.length) + ' 个零部件 · 作者 '
+      + (lib.owner_name || lib.owner || '未知') + (lib.note ? ' · ' + lib.note : '');
+    var dl = $('libDl');
+    dl.href = '/library/' + encodeURIComponent(lib.id);
+    dl.classList.remove('hidden');
+    renderParts();
+  }
+
+  function partMatches(p) {
+    if (state.cat && !matchesCategory(p, catWanted())) { return false; }
+    var q = state.q;
+    if (!q) { return true; }
+    return ((p.name || '') + ' ' + (p.model || '') + ' ' + (p.category_name || '') + ' ' + (p.subcategory || ''))
+      .toLowerCase().indexOf(q) >= 0;
+  }
+
+  // 主分类 → 子分类树：主分类只出现一次，子分类挂在它下面，而不是平铺。
+  function categoryTree(list) {
+    var roots = new Map(), rootOrder = [];
+    function ensureRoot(key, name) {
+      if (!roots.has(key)) {
+        roots.set(key, {key: key, name: name || key || '未分类',
+          parts: [], children: new Map(), order: [], count: 0});
+        rootOrder.push(key);
+      }
+      return roots.get(key);
+    }
+    list.forEach(function (p) {
+      var category = String(p.category || '').trim();
+      var root = ensureRoot(category,
+        String(p.category_name || category || '未分类'));
+      root.count += 1;
+      var pieces = String(p.subcategory || '').split('/').filter(Boolean);
+      var node = root;
+      var path = category;
+      pieces.forEach(function (piece) {
+        path += '/' + piece;
+        if (!node.children.has(piece)) {
+          node.children.set(piece, {key: path, name: piece,
+            parts: [], children: new Map(), order: [], count: 0});
+          node.order.push(piece);
+        }
+        node = node.children.get(piece);
+        node.count += 1;
+      });
+      node.parts.push(p);
+    });
+    var preferred = [];
+    ((state.lib && state.lib.categories) || []).forEach(function (c) {
+      var key = String(c.key || '').trim();
+      if (roots.has(key)) {
+        var root = roots.get(key);
+        if (String(c.name || '').trim()) root.name = String(c.name).trim();
+        if (preferred.indexOf(key) < 0) preferred.push(key);
+      }
+    });
+    rootOrder.forEach(function (key) {
+      if (preferred.indexOf(key) < 0) preferred.push(key);
+    });
+    var none = preferred.indexOf('');
+    if (none >= 0) { preferred.splice(none, 1); preferred.push(''); }
+    return preferred.map(function (key) { return roots.get(key); });
+  }
+
+  function categoryPaths(list) {
+    var paths = [];
+    list.forEach(function (p) {
+      var category = String(p.category || '').trim();
+      var pieces = String(p.subcategory || '').split('/').filter(Boolean);
+      var all = [category];
+      for (var i = 1; i <= pieces.length; i++) {
+        all.push(category + '/' + pieces.slice(0, i).join('/'));
+      }
+      all.forEach(function (path) { if (paths.indexOf(path) < 0) paths.push(path); });
+    });
+    return paths;
+  }
+
+  function renderCategoryNode(node) {
+    var closed = openGroups[node.key] ? '' : ' closed';
+    var children = node.order.map(function (key) {
+      return renderCategoryNode(node.children.get(key));
+    }).join('');
+    return '<section class="catgroup' + closed + '" data-cat="' + esc(node.key) + '">'
+      + '<button class="cathead" type="button" data-toggle="' + esc(node.key) + '">'
+      + '<b>' + esc(node.name) + '</b><small>' + node.count + ' 个零部件</small>'
+      + '<span class="arrow">▼</span></button>'
+      + (node.parts.length ? '<div class="catgrid">' + node.parts.map(partCard).join('') + '</div>' : '')
+      + (children ? '<div class="catchildren">' + children + '</div>' : '')
+      + '</section>';
+  }
+
+  function partCard(p) {
+    var idx = parseInt(p.index, 10) || 0;
+    var img = p.has_preview
+      ? '<img loading="lazy" alt="" src="/preview/' + encodeURIComponent(state.lib.id) + '/'
+        + idx + '?size=s" onerror="this.style.display=\'none\'">'
+      : '<span>无图</span>';
+    return '<div class="part" data-index="' + idx + '" role="button" tabindex="0">'
+      + '<span class="thumb">' + img + '</span>'
+      + '<span class="info"><b>' + esc(p.name || '未命名设备') + '</b>'
+      + '<small>' + esc(p.model || '—') + ' · ' + esc(catNameOf(p)) + ' · '
+      + esc(p.pins || 0) + ' 脚</small></span>'
+      + '<a class="part-dl" href="/part/' + encodeURIComponent(state.lib.id) + '/' + idx
+      + '" title="下载这个零部件">下载</a></div>';
+  }
+
+  function renderParts() {
+    var box = $('parts');
+    var list = state.parts.filter(partMatches);
+    box.innerHTML = categoryTree(list).map(renderCategoryNode).join('');
+    $('partEmpty').classList.toggle('hidden', list.length > 0);
+    if (!list.length) {
+      $('partEmpty').textContent = state.lib ? '没有符合筛选条件的零部件。' : '选择设备库后可查看零部件列表。';
+    }
+  }
+
+  function openDetail(index) {
+    if (!state.lib) { return; }
+    var lid = state.lib.id;
+    $('modal').classList.remove('hidden');
+    $('mTitle').textContent = '加载中…';
+    $('mMeta').textContent = '';
+    $('mShot').innerHTML = '<span>加载中…</span>';
+    $('mPins').innerHTML = '';
+    var big = state.parts.filter(function (p) { return parseInt(p.index, 10) === index; })[0] || {};
+    api('/api/browse/' + encodeURIComponent(lid) + '/' + index).then(function (d) {
+      $('mTitle').textContent = d.name || '未命名设备';
+      $('mMeta').textContent = '型号：' + (d.model || '—') + '　分类：' + catNameOf(d)
+        + (d.symbol_variant_name ? '　符号变体：' + d.symbol_variant_name : '')
+        + '　所属：' + (d.library || state.lib.name || '—');
+      if (big.has_preview) {
+        $('mShot').innerHTML = '<img alt="' + esc(d.name) + '" src="/preview/'
+          + encodeURIComponent(lid) + '/' + index + '?size=l" onerror="this.style.display=\'none\'">';
+      } else {
+        $('mShot').innerHTML = '<span>该零部件没有符号预览图</span>';
+      }
+      var conns = d.connectors || [];
+      if (!conns.length) {
+        $('mPins').innerHTML = '<div class="empty">该零部件没有插头/引脚信息。</div>';
+        return;
+      }
+      $('mPins').innerHTML = conns.map(function (c) {
+        var rows = (c.pins || []).map(function (p) {
+          return '<tr><td>' + esc(p.number || '—') + '</td><td>' + esc(p.name || '')
+            + '</td><td>' + esc(p.type || '') + '</td><td>' + esc(p.note || '') + '</td></tr>';
+        }).join('');
+        return '<div class="conn"><h4>' + esc(c.name) + '<small>' + (c.pins || []).length
+          + ' 个引脚</small></h4>'
+          + (rows
+            ? '<table class="pins"><thead><tr><th>引脚</th><th>名称</th><th>类型</th><th>备注</th></tr></thead><tbody>'
+              + rows + '</tbody></table>'
+            : '<div class="empty">无引脚</div>')
+          + '</div>';
+      }).join('');
+    }).catch(function () {
+      $('mTitle').textContent = '加载失败';
+      $('mMeta').textContent = '该零部件信息暂时无法读取。';
+      $('mShot').innerHTML = '<span>—</span>';
+    });
+  }
+
+  function closeModal() { $('modal').classList.add('hidden'); }
+
+  function buildCats() {
+    var names = {}, order = [];
+    state.libs.forEach(function (l) {
+      (l.parts || []).forEach(function (p) {
+        var category = String(p.category || '').trim();
+        var pieces = String(p.subcategory || '').split('/').filter(Boolean);
+        for (var depth = 0; depth <= pieces.length; depth++) {
+          var sub = pieces.slice(0, depth).join('/');
+          var key = [category, sub].filter(Boolean).join('/');
+          if (!(key in names)) {
+            names[key] = depth
+              ? ('　'.repeat(depth) + pieces[depth - 1])
+              : (p.category_name || category || '未分类');
+            order.push(key);
+          }
+        }
+      });
+    });
+    var none = order.indexOf('');
+    if (none >= 0) { order.splice(none, 1); order.push(''); }
+    var sel = $('cat');
+    var cur = state.cat;
+    sel.innerHTML = '<option value="">全部分类</option>' + order.map(function (k) {
+      return '<option value="' + esc(catValue(k)) + '">' + esc(names[k]) + '</option>';
+    }).join('');
+    var keep = order.some(function (k) { return catValue(k) === cur; });
+    sel.value = keep ? cur : '';
+    state.cat = sel.value;
+  }
+
+  function load() {
+    $('libs').innerHTML = '<div class="empty">加载中…</div>';
+    api('/api/libraries?sort=' + encodeURIComponent(state.sort)).then(function (j) {
+      state.libs = j.libraries || [];
+      renderStats();
+      buildCats();
+      renderLibs();
+      if (state.lib) {
+        var keep = state.libs.filter(function (l) { return String(l.id) === String(state.lib.id); })[0];
+        if (keep) { selectLib(keep.id); } else { state.lib = null; state.parts = []; renderParts(); }
+      }
+    }).catch(function () {
+      $('libs').innerHTML = '';
+      $('libEmpty').classList.remove('hidden');
+      $('libEmpty').textContent = '设备库加载失败，请稍后刷新。';
+    });
+  }
+
+  $('q').addEventListener('input', function () {
+    state.q = this.value.trim().toLowerCase();
+    renderLibs();
+    if (state.lib) { renderParts(); }
+  });
+  $('parts').addEventListener('click', function (e) {
+    var head = e.target.closest('.cathead');
+    if (head) {
+      var key = head.getAttribute('data-toggle') || '';
+      if (openGroups[key]) { delete openGroups[key]; } else { openGroups[key] = 1; }
+      renderParts();
+      return;
+    }
+    if (e.target.closest('a')) { return; }   // 下载链接走浏览器默认行为
+    var card = e.target.closest('.part');
+    if (card) { openDetail(parseInt(card.getAttribute('data-index'), 10)); }
+  });
+  $('cat').addEventListener('change', function () {
+    state.cat = this.value;
+    renderLibs();
+    if (state.lib) { renderParts(); }
+  });
+  $('expandCats').addEventListener('click', function () {
+    openGroups = {};
+    categoryPaths(state.parts).forEach(function (path) { openGroups[path] = 1; });
+    renderParts();
+  });
+  $('collapseCats').addEventListener('click', function () {
+    openGroups = {};
+    renderParts();
+  });
+  $('sort').addEventListener('change', function () {
+    state.sort = this.value;
+    load();
+  });
+  $('mClose').addEventListener('click', closeModal);
+  $('modal').addEventListener('click', function (e) {
+    if (e.target === $('modal')) { closeModal(); }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { closeModal(); }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

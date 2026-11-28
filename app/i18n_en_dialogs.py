@@ -17,6 +17,14 @@ EN_MAP = {
     "符号变体:": "Symbol Variant:",
     "物料型号:": "Part Number:",
     "备注:": "Remark:",
+    "元件备注:": "Component Remark:",
+    "默认（沿用零部件）": "Default (From Device)",
+    "文字颜色:": "Text Color:",
+    "选择颜色…": "Choose Color…",
+    "点位:": "Connection Point:",
+    "点位备注:": "Point Remark:",
+    "点位备注": "Point Remark",
+    "点位备注（元件列表）": "Point Remark (Component List)",
     "元件类型:": "Part Category:",
     "添加至设备库": "Add to Device Library",
     "设备库管理": "Device Library Manager",
@@ -57,12 +65,12 @@ EN_MAP = {
     "其他": "Other",
     "单体符号（传感器、开关等，一个符号多点位）":
         "Single symbol (sensors, switches, etc.; one symbol with multiple pins)",
-    "分离符号（继电器：线圈 A1/A2 + 触点 13/14 分开画）":
-        "Split symbol (relay: coil A1/A2 and contacts 13/14 drawn separately)",
+    "分离符号（继电器、接触器等，线圈、触点等按插头分别绘制）":
+        "Split symbol (relays, contactors, etc.; coils and contacts drawn by connector)",
     "端子排（1 个端子序号 + 多个引脚；多层用引脚名区分）":
         "Terminal block (1 terminal number + multiple pins; use pin names for layers)",
-    "多页分布（控制器/电控柜点位多页排布）":
-        "Multi-page (controller/cabinet pins spread over several pages)",
+    "多页分布（控制器、电控柜等，点位可跨多张图纸排布）":
+        "Multi-page (controllers, cabinets, etc.; pins placed across drawing pages)",
 
     # ---------- 新建设备对话框 ----------
     "名称，如：中间继电器": "Name, e.g. intermediate relay",
@@ -86,8 +94,19 @@ EN_MAP = {
     "线束端插头型号": "Harness-side Connector Model",
     "添加插头": "Add Connector",
     "删除插头": "Delete Connector",
-    "（未导入线束端插头图示）": "(No harness-side connector image imported)",
-    "导入线束端插头图示…": "Import Harness-side Connector Image…",
+    "（未导入插头图片）": "(No connector image imported)",
+    "导入图片…": "Import Image…",
+    "把图片导入到当前选中的插头":
+        "Import an image into the currently selected connector",
+    "导入 DXF…": "Import DXF…",
+    "把 DXF 图示导入到当前选中的插头":
+        "Import a DXF drawing into the currently selected connector",
+    "插头图片": "Connector Image",
+    "选择 DXF 文件": "Select DXF File",
+    "无法读取该 DXF，文件中没有可用的线条。":
+        "Unable to read this DXF because it contains no usable lines.",
+    "无法生成 DXF 预览图。": "Unable to generate a DXF preview.",
+    "请先在上方插头列表中选择一个插头。": "Select a connector in the list above first.",
     "清除图片": "Clear Image",
     "宽 ": "W ",
     "高 ": "H ",
@@ -171,9 +190,24 @@ EN_MAP = {
     "导出附件": "Export Attachment",
     "打开附件": "Open Attachment",
     "无法打开附件：{err}": "Cannot open attachment: {err}",
+    "点击左侧附件查看预览。": "Select an attachment on the left to preview it.",
+    "正在用 Word 生成预览…": "Generating the preview in Word…",
+    "此电脑需要安装 Microsoft Word 才能预览 DOCX。": "Microsoft Word is required to preview DOCX files.",
+    "Word 生成预览超时。双击附件可打开。": "Word took too long to generate the preview. Double-click to open the attachment.",
+    "Word 无法生成此文档的预览。双击附件可打开。": "Word could not generate the preview. Double-click to open the attachment.",
+    "页码": "Page",
+    "缩放": "Zoom",
+    "按住左键拖动文档，Ctrl + 滚轮缩放。": "Drag with the left mouse button to pan. Use Ctrl + wheel to zoom.",
+    "仅显示文件开头。双击左侧附件可查看全文。": (
+        "Only the beginning is shown. Double-click the attachment to open the full file."),
+    "无法预览此文件。双击左侧附件可打开。": (
+        "This file cannot be previewed. Double-click the attachment to open it."),
 
     # ---------- 图形化符号与点位编辑器：工具栏 ----------
     "图形化符号与点位编辑器": "Graphical Symbol & Pin Point Editor",
+    "选中需要标注的点位": "Select the pin to annotate",
+    "点击引脚字段按钮后，在图形上选择对应点位，字段会绑定到该引脚。": (
+        "Click a pin field, then select its pin in the drawing."),
     "选择（Esc）": "Select (Esc)",
     "矩形：在画布拖出方框": "Rectangle: drag a box on the canvas",
     "椭圆：在画布拖出椭圆": "Ellipse: drag an ellipse on the canvas",
@@ -201,11 +235,17 @@ EN_MAP = {
         "Enter text, or click a definition below to insert a placeholder",
     "可引用的定义（插入后在图纸上按对应含义替换）：":
         "Definitions you can reference (replaced with the matching value on the drawing):",
+    "提示：{pin} 按当前引脚显示；{pin:引脚ID} 只显示指定引脚（例如 {pin:1000055}，整元件只显示一次）。":
+        "Tip: {pin} follows the current pin; {pin:pin ID} shows only the given pin "
+        "(for example {pin:1000055}) once per element.",
     "零部件名称（设备库）": "Part Name (device library)",
     "元件名称（元件列表）": "Element Name (parts list)",
+    "元件备注（元件列表）": "Element Remark (parts list)",
     "引脚序号": "Pin No.",
     "引脚定义（设备库）": "Pin Definition (device library)",
-    "引脚说明（设备库）": "Pin Description (device library)",
+    "引脚类型": "Pin Type",
+    "引脚类型（设备库）": "Pin Type (device library)",
+    "引脚备注（设备库）": "Pin Remarks (device library)",
     "预览：{text}": "Preview: {text}",
     "（空）": "(empty)",
 
@@ -214,21 +254,22 @@ EN_MAP = {
         "Pin No.: drag to adjust its position (saved relative to the pin and applied to the drawing)",
     "插头: {model}\n引脚: {label}": "Connector: {model}\nPin: {label}",
     "说明文字：双击改内容（支持 {name}零部件名称 {element}元件名称 "
-    "{plug}插头型号 {pin}引脚序号 {term}端子序号 "
-    "{pin_def}引脚定义 {pin_desc}引脚说明；不含定义时即普通文字）；\n"
+    "{remark}元件备注 {plug}插头型号 {pin}引脚序号 {pin:引脚ID}指定引脚 "
+    "{term}端子序号 {pin_def}引脚定义 {pin_desc}引脚说明；不含定义时即普通文字）；\n"
     "位置拖动、字号/颜色/角度在右侧面板修改；保存后按占位符适配":
         "Label: double-click to edit the text (supports {name}part name {element}element name "
-        "{plug}connector model {pin}pin no. {term}terminal no. "
+        "{remark}element remark {plug}connector model {pin}pin no. {pin:pin ID}given pin "
+        "{term}terminal no. "
         "{pin_def}pin definition {pin_desc}pin description; text without definitions is plain "
         "text);\nDrag to move; font size/color/angle are edited in the right panel; "
         "applied to every pin by placeholders after saving",
     "说明：文字/说明（可引用定义：{name}零部件名称 {element}元件名称 "
-    "{plug}零件端插头型号 "
+    "{remark}元件备注 {plug}零件端插头型号 "
     "{wire_plug}线束端插头型号 {plug_no}插头序号 {pin}引脚序号 "
     "{term}端子序号；端子排只提供端子序号与引脚序号）\n"
     "不含定义时就是普通文字":
         "Label: text/label (can reference definitions: {name}part name {element}element name "
-        "{plug}part-side connector model "
+        "{remark}element remark {plug}part-side connector model "
         "{wire_plug}harness-side connector model {plug_no}connector no. {pin}pin no. "
         "{term}terminal no.; terminal blocks only provide terminal no. and pin no.)\n"
         "Text without definitions is plain text",
@@ -243,8 +284,9 @@ EN_MAP = {
 
     # ---------- 编辑器：右侧属性面板 ----------
     "图形属性": "Shape Properties",
-    "引脚点位（由插头引脚生成，画布上可拖动，双击改标签）:":
-        "Pin points (generated from connector pins; drag on the canvas, double-click to rename):",
+    "引脚点位（由插头引脚生成，只读；点击可在画布上选中对应引脚）:":
+        "Pin points (generated from connector pins; read-only, click to select "
+        "the matching pin on the canvas):",
     "端子点大小：画布上点位圆点的半径（图纸渲染同步）":
         "Pin dot size: radius of the pin dots on the canvas (applied to the drawing)",
     "符号尺寸": "Symbol Size",

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users(
     created TEXT,
     last_login TEXT,
     avatar TEXT NOT NULL DEFAULT '',
+    nickname TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
     ip TEXT NOT NULL DEFAULT '',
     disabled INTEGER NOT NULL DEFAULT 0
@@ -52,6 +53,41 @@ CREATE TABLE IF NOT EXISTS libraries(
     status_by TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_libraries_owner ON libraries(owner);
+CREATE TABLE IF NOT EXISTS gallery(
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'other',
+    ext TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    file TEXT NOT NULL DEFAULT '',
+    thumb TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    status_reason TEXT NOT NULL DEFAULT '',
+    status_at INTEGER NOT NULL DEFAULT 0,
+    status_by TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    like_count INTEGER NOT NULL DEFAULT 0,
+    dislike_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_gallery_owner ON gallery(owner);
+CREATE INDEX IF NOT EXISTS idx_gallery_status ON gallery(status, created);
+CREATE INDEX IF NOT EXISTS idx_gallery_type ON gallery(type);
+CREATE INDEX IF NOT EXISTS idx_gallery_sha ON gallery(sha256);
+CREATE TABLE IF NOT EXISTS gallery_likes(
+    gallery_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    value INTEGER DEFAULT 0,
+    mtime INTEGER DEFAULT 0,
+    PRIMARY KEY(gallery_id, username)
+);
+CREATE INDEX IF NOT EXISTS idx_gallery_likes_item
+    ON gallery_likes(gallery_id);
 CREATE TABLE IF NOT EXISTS likes(
     library_id TEXT NOT NULL,
     username TEXT NOT NULL,
@@ -154,6 +190,9 @@ class Store:
         if "avatar" not in user_cols:
             self._conn.execute(
                 "ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+        if "nickname" not in user_cols:
+            self._conn.execute(
+                "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''")
         if "note" not in user_cols:
             self._conn.execute(
                 "ALTER TABLE users ADD COLUMN note TEXT NOT NULL DEFAULT ''")
@@ -166,6 +205,13 @@ class Store:
         if "is_owner" not in user_cols:
             self._conn.execute(
                 "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0")
+        gallery_cols = {r["name"] for r in
+                        self._conn.execute("PRAGMA table_info(gallery)").fetchall()}
+        for name in ("like_count", "dislike_count"):
+            if name not in gallery_cols:
+                self._conn.execute(
+                    "ALTER TABLE gallery ADD COLUMN %s INTEGER NOT NULL DEFAULT 0"
+                    % name)
         notice_cols = {r["name"] for r in
                        self._conn.execute("PRAGMA table_info(notifications)").fetchall()}
         if "actor" not in notice_cols:
@@ -250,6 +296,7 @@ class Store:
             "email": row["email"] or "", "role": row["role"] or "member",
             "created": row["created"] or "", "last_login": row["last_login"] or "",
             "avatar": row["avatar"] or "", "note": row["note"] or "",
+            "nickname": row["nickname"] or "",
             "ip": row["ip"] or "", "disabled": bool(int(row["disabled"] or 0)),
             "is_owner": bool(int(row["is_owner"] or 0)),
         }
@@ -384,6 +431,38 @@ class Store:
             self._conn.execute("UPDATE users SET avatar=? WHERE username=?",
                                (str(filename or ""), str(username)))
             self._conn.commit()
+
+    def nickname(self, username):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT nickname FROM users WHERE username=?",
+                (str(username),)).fetchone()
+        return (row["nickname"] or "") if row else ""
+
+    def nickname_taken(self, nickname, exclude=""):
+        """昵称不区分大小写唯一；空昵称不占用名额。"""
+        text = str(nickname or "").strip()
+        if not text:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username FROM users WHERE lower(nickname)=lower(?) "
+                "AND username<>? LIMIT 1", (text, str(exclude or ""))).fetchone()
+        return bool(row)
+
+    def set_nickname(self, username, nickname):
+        with self._lock:
+            self._conn.execute("UPDATE users SET nickname=? WHERE username=?",
+                               (str(nickname or "").strip(), str(username)))
+            self._conn.commit()
+
+    def display_names(self):
+        """用户名 -> 展示名（昵称优先，没有昵称回落账号名）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username, nickname FROM users").fetchall()
+        return {r["username"]: ((r["nickname"] or "").strip() or r["username"])
+                for r in rows}
 
     def set_password_hash(self, username, password_fields):
         """仅更新密码相关字段，保留头像、邮箱、角色。"""
@@ -582,6 +661,169 @@ class Store:
         except Exception:
             return False
 
+    # ---------- 在线图库 ----------
+    @staticmethod
+    def _gallery_from_row(row):
+        if row is None:
+            return None
+        return {
+            "id": row["id"], "owner": row["owner"] or "",
+            "name": row["name"], "type": row["type"] or "other",
+            "ext": row["ext"] or "", "size": int(row["size"] or 0),
+            "sha256": row["sha256"] or "", "source": row["source"] or "",
+            "note": row["note"] or "", "file": row["file"] or "",
+            "thumb": row["thumb"] or "",
+            "status": row["status"] or "pending",
+            "status_reason": row["status_reason"] or "",
+            "status_at": int(row["status_at"] or 0),
+            "status_by": row["status_by"] or "",
+            "created": int(row["created"] or 0),
+            "updated": int(row["updated"] or 0),
+            "download_count": int(row["download_count"] or 0),
+            "like_count": int(row["like_count"] or 0),
+            "dislike_count": int(row["dislike_count"] or 0),
+        }
+
+    def gallery(self, gid):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM gallery WHERE id=?",
+                                     (str(gid),)).fetchone()
+        return self._gallery_from_row(row)
+
+    def gallery_items(self, status="", q="", type_key="", owner="",
+                      limit=500, sort="time"):
+        sql = "SELECT * FROM gallery"
+        where, values = [], []
+        if status:
+            where.append("status=?")
+            values.append(str(status))
+        if type_key:
+            where.append("type=?")
+            values.append(str(type_key))
+        if owner:
+            where.append("owner=?")
+            values.append(str(owner))
+        if q:
+            where.append("(name LIKE ? OR note LIKE ? OR owner LIKE ?)")
+            like = "%" + str(q) + "%"
+            values.extend([like, like, like])
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        orders = {
+            "time": "created DESC, updated DESC",
+            "likes": "like_count DESC, dislike_count ASC, created DESC",
+            "downloads": "download_count DESC, created DESC",
+            "name": "name COLLATE NOCASE ASC, created DESC",
+        }
+        sql += " ORDER BY " + orders.get(str(sort or "time"), orders["time"]) + " LIMIT ?"
+        values.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(values)).fetchall()
+        return [self._gallery_from_row(r) for r in rows]
+
+    def gallery_find_sha(self, sha256, owner=None):
+        if not sha256:
+            return None
+        with self._lock:
+            if owner:
+                row = self._conn.execute(
+                    "SELECT * FROM gallery WHERE sha256=? AND owner=? LIMIT 1",
+                    (str(sha256), str(owner))).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM gallery WHERE sha256=? LIMIT 1",
+                    (str(sha256),)).fetchone()
+        return self._gallery_from_row(row)
+
+    def gallery_owners(self):
+        """所有上传过图库的账号（一人一包迁移用）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT owner FROM gallery WHERE owner<>''").fetchall()
+        return [r["owner"] for r in rows]
+
+    def gallery_replace(self, gid, entry):
+        """整体替换一条图库记录（合并成一人一包时用）。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE gallery SET owner=?, name=?, type=?, ext=?, size=?, "
+                "sha256=?, source=?, note=?, file=?, thumb=?, status=?, "
+                "status_reason=?, status_at=?, status_by=?, updated=? WHERE id=?",
+                (str(entry.get("owner") or ""), str(entry.get("name") or "未命名"),
+                 str(entry.get("type") or "other"), str(entry.get("ext") or ""),
+                 int(entry.get("size") or 0), str(entry.get("sha256") or ""),
+                 str(entry.get("source") or ""), str(entry.get("note") or ""),
+                 str(entry.get("file") or ""), str(entry.get("thumb") or ""),
+                 str(entry.get("status") or "pending"),
+                 str(entry.get("status_reason") or ""),
+                 int(entry.get("status_at") or 0),
+                 str(entry.get("status_by") or ""), int(time.time()),
+                 str(gid)))
+            self._conn.commit()
+        return self.gallery(gid)
+
+    def gallery_add(self, entry):
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO gallery(id, owner, name, type, ext, size, sha256, "
+                "source, note, file, thumb, status, created, updated) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(entry["id"]), str(entry.get("owner") or ""),
+                 str(entry["name"]), str(entry.get("type") or "other"),
+                 str(entry.get("ext") or ""), int(entry.get("size") or 0),
+                 str(entry.get("sha256") or ""), str(entry.get("source") or ""),
+                 str(entry.get("note") or ""), str(entry.get("file") or ""),
+                 str(entry.get("thumb") or ""), str(entry.get("status") or "pending"),
+                 int(entry.get("created") or now), now))
+            self._conn.commit()
+        return self.gallery(entry["id"])
+
+    def gallery_update(self, gid, *, status=None, status_reason=None,
+                       status_at=None, status_by=None, note=None, name=None,
+                       download_count=None):
+        sets, values = [], []
+        if status is not None:
+            sets.append("status=?"); values.append(str(status))
+        if status_reason is not None:
+            sets.append("status_reason=?"); values.append(str(status_reason))
+        if status_at is not None:
+            sets.append("status_at=?"); values.append(int(status_at))
+        if status_by is not None:
+            sets.append("status_by=?"); values.append(str(status_by))
+        if note is not None:
+            sets.append("note=?"); values.append(str(note))
+        if name is not None:
+            sets.append("name=?"); values.append(str(name))
+        if download_count is not None:
+            sets.append("download_count=?"); values.append(int(download_count))
+        if not sets:
+            return self.gallery(gid)
+        sets.append("updated=?")
+        values.append(int(time.time()))
+        values.append(str(gid))
+        with self._lock:
+            self._conn.execute("UPDATE gallery SET %s WHERE id=?" % ", ".join(sets),
+                               tuple(values))
+            self._conn.commit()
+        return self.gallery(gid)
+
+    def gallery_delete(self, gid):
+        with self._lock:
+            self._conn.execute("DELETE FROM gallery WHERE id=?", (str(gid),))
+            self._conn.commit()
+
+    def increment_gallery_download(self, gid):
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE gallery SET download_count=download_count+1 WHERE id=?",
+                    (str(gid),))
+                self._conn.commit()
+            return True
+        except Exception:
+            return False
+
     def votes_for(self, username):
         """当前用户对每个库的投票：{library_id: 1 / -1}。"""
         if not username:
@@ -592,6 +834,47 @@ class Store:
                 (str(username),)).fetchall()
         return {r["library_id"]: int(r["value"] or 0)
                 for r in rows if int(r["value"] or 0) in (1, -1)}
+
+    def gallery_votes_for(self, username):
+        """当前用户对各在线图库包的赞 / 踩。"""
+        if not username:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT gallery_id, value FROM gallery_likes WHERE username=?",
+                (str(username),)).fetchall()
+        return {r["gallery_id"]: int(r["value"] or 0)
+                for r in rows if int(r["value"] or 0) in (1, -1)}
+
+    def set_gallery_vote(self, gid, username, value):
+        """同一用户对同一在线图库包最多一票，并回写聚合计数。"""
+        value = int(value)
+        if value not in (1, -1, 0):
+            raise ValueError("投票值必须是 1、-1 或 0")
+        gid, username = str(gid), str(username)
+        with self._lock:
+            if value == 0:
+                self._conn.execute(
+                    "DELETE FROM gallery_likes WHERE gallery_id=? AND username=?",
+                    (gid, username))
+            else:
+                self._conn.execute(
+                    "INSERT INTO gallery_likes(gallery_id, username, value, mtime) "
+                    "VALUES(?, ?, ?, ?) ON CONFLICT(gallery_id, username) "
+                    "DO UPDATE SET value=excluded.value, mtime=excluded.mtime",
+                    (gid, username, value, int(time.time())))
+            agg = self._conn.execute(
+                "SELECT SUM(CASE WHEN value=1 THEN 1 ELSE 0 END) AS likes, "
+                "SUM(CASE WHEN value=-1 THEN 1 ELSE 0 END) AS dislikes "
+                "FROM gallery_likes WHERE gallery_id=?", (gid,)).fetchone()
+            like_count = int(agg["likes"] or 0)
+            dislike_count = int(agg["dislikes"] or 0)
+            self._conn.execute(
+                "UPDATE gallery SET like_count=?, dislike_count=? WHERE id=?",
+                (like_count, dislike_count, gid))
+            self._conn.commit()
+        return {"like_count": like_count, "dislike_count": dislike_count,
+                "my_vote": value}
 
     def set_vote(self, lid, username, value):
         """同一用户对同一库最多一票：0=取消、无记录=新增、有记录=更新；聚合计数回写。"""

@@ -9,9 +9,15 @@ env/
 .pytest_cache/
 .mypy_cache/
 
-# 构建产物
+# 构建产物 / 打包分发产物（exe 不进版本库，另行手动分发）
 build/
 dist/
+build_assets/
+release/
+*.exe
+!app/assets/libredwg/dwg2dxf.exe
+app/assets/libredwg/*.tmp
+*.spec
 
 # 设备库网页：敏感配置与运行数据（严禁提交）
 设备库网页/config.json
@@ -33,18 +39,36 @@ dist/
 
 # 测试临时文件 / 备份
 _tmp_*/
+_tmp2/
 *.tmp
 *.bak
 *.bak_*
 smoke_out.txt
-.screenshots/.tmp/
+.screenshots/
+.trae/
+.trae-html-share-packages/
+specs/
+tests/evidence/
+verify_out/
+tuzhiceshi/
+drag_repro_*.ocdb
 
 # 日志
 *.log
 logs/
 
+# 本地图库：保留目录骨架，用户导入的原图不入库
+图库/图片/*
+图库/DXF/*
+图库/STP/*
+图库/其他/*
+图库/图库信息.json
+!图库/*/.gitkeep
+
+# 在线图库上传文件（服务器运行时生成）
+设备库网页/gallery_uploads/
+
 # 本地环境与编辑器配置
 .env
 .env.*
 .vscode/
-.trae/mcp.json

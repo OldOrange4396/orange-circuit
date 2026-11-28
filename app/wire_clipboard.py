@@ -1,0 +1,42 @@
+"""复制线束几何、参数和选中范围内的连接，避免引用原图的元件。"""
+from copy import deepcopy
+import uuid
+
+
+def clone_wires(entries, dx, dy, create_net):
+    valid = [entry for entry in entries if len(entry.get("points") or [])>=2]
+    sources = [(entry, str((entry.get("wire") or {}).get("uid") or uuid.uuid4().hex))
+               for entry in valid]
+    uid_map = {source:uuid.uuid4().hex for _entry,source in sources}
+    nets = {}
+    result = []
+    def point(value):
+        return [round(float(value[0])+dx, 1), round(float(value[1])+dy, 1)]
+    for entry,original_uid in sources:
+        data = deepcopy(entry.get("wire") or entry.get("props") or {})
+        data["uid"] = uid_map[original_uid]
+        net_key = data.get("net_id")
+        if net_key is None:net_key = ("unassigned",original_uid)
+        if net_key not in nets:nets[net_key] = create_net()
+        data["net_id"] = nets[net_key]
+        data["a"] = data["b"] = None
+        data["points"] = [point(p) for p in entry["points"]]
+        data.pop("_geom",None)
+        data.pop("pin_detached",None)
+        data["locked"] = False
+        links = {key:uid_map[str(value)] for key,value in (data.get("end_conn") or {}).items()
+                 if str(value) in uid_map}
+        if links:data["end_conn"] = links
+        else:data.pop("end_conn",None)
+        base = data.get("aux_base")
+        if isinstance(base,dict) and str(base.get("uid")) in uid_map:
+            base["uid"] = uid_map[str(base["uid"])]
+            if base.get("pos"):base["pos"] = point(base["pos"])
+        else:
+            data.pop("aux_base",None)
+            data.pop("aux_connect",None)
+        for key in ("annot_marks","break_marks"):
+            if isinstance(data.get(key),list):data[key] = [point(p) for p in data[key]]
+        if data.get("cross_ref_pos"):data["cross_ref_pos"] = point(data["cross_ref_pos"])
+        result.append(data)
+    return result

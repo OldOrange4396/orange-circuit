@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/help">
+        <file alias="usage.md">使用说明.md</file>
+    </qresource>
+</RCC>

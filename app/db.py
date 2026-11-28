@@ -5,16 +5,44 @@
 import base64
 import json
 import os
+import re
+import shutil
 import sqlite3
+import sys
+import tempfile
 import time
+from uuid import uuid4
 
-from . import i18n
+from . import category_presentation, i18n
+
+
+def terminal_sequence(connector, fallback="1"):
+    """从虚拟端子或旧端子记录取自动端子序号。"""
+    for key in ("model", "plug_no"):
+        value = str(connector.get(key) or "")
+        if re.fullmatch(r"\s*\d+(?:\s*-\s*\d+)?\s*", value):
+            return value
+    return str(fallback)
+
+
+def terminal_pin_label(sequence, pin):
+    """引脚字段为空时只显示自动序号，非空时原样追加（包括空格）。"""
+    suffix = pin.get("number")
+    return str(sequence) + ("" if suffix is None else str(suffix))
+
+
+def has_fixed_terminal_connector(device):
+    conns = device.get("connectors") or []
+    name = device.get("name")
+    return (device.get("category") == "terminal" and len(conns) == 1 and bool(name)
+            and conns[0].get("model") == name and conns[0].get("plug_no") == name)
 
 # 导线默认属性（直接嵌在 pages.wires JSON 里，无需 ALTER TABLE）
 WIRE_DEFAULTS = {
     "color": "#212121",
     "line_width": 1.6,
     "line_type": "solid",
+    "line_spacing": 100,
     "wire_designation": "",
     # 交叉跳线圆弧方向："v"=上下向线段变圆弧（默认），"h"=左右向线段变圆弧
     "arc_dir": "v",
@@ -28,6 +56,15 @@ WIRE_LINE_TYPES = [
     ("dot", "点线"),
     ("dashdot", "点划线"),
 ]
+WIRE_SPACING_RANGE = (50, 300)
+
+
+def line_spacing(value):
+    """虚线间距比例，以标准 Qt 线型的间隔为 100%。"""
+    try:
+        return max(WIRE_SPACING_RANGE[0], min(WIRE_SPACING_RANGE[1], int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return WIRE_DEFAULTS["line_spacing"]
 
 
 def normalize_wire(wire):
@@ -57,14 +94,25 @@ CREATE TABLE IF NOT EXISTS pages(
 CREATE TABLE IF NOT EXISTS devices(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     category TEXT NOT NULL DEFAULT 'other',
+    subcategory TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     part_number TEXT NOT NULL DEFAULT '',
     remark TEXT NOT NULL DEFAULT '',
-    symbol TEXT NOT NULL DEFAULT ''
+    symbol TEXT NOT NULL DEFAULT '',
+    symbol_variant TEXT NOT NULL DEFAULT 'auto',
+    connector_symbols TEXT NOT NULL DEFAULT '{}',
+    layout_w REAL NOT NULL DEFAULT 0,
+    layout_h REAL NOT NULL DEFAULT 0,
+    layout_d REAL NOT NULL DEFAULT 0,
+    layout_rot REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings(
     key TEXT PRIMARY KEY,
     value TEXT
+);
+CREATE TABLE IF NOT EXISTS project_device_snapshots(
+    device_id INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS connectors(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +129,7 @@ CREATE TABLE IF NOT EXISTS pins(
     name TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     definition TEXT NOT NULL DEFAULT '',
+    remark TEXT NOT NULL DEFAULT '',
     sort_order INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS attachments(
@@ -104,7 +153,9 @@ CREATE TABLE IF NOT EXISTS project_parts(
     mounting TEXT NOT NULL DEFAULT 'cabinet',
     remark TEXT NOT NULL DEFAULT '',
     sort_order INTEGER DEFAULT 0,
-    quantity INTEGER
+    quantity INTEGER,
+    pin_remarks TEXT NOT NULL DEFAULT '{}',
+    text_color TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS cabinets(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,15 +166,19 @@ CREATE TABLE IF NOT EXISTS cabinets(
     symbol TEXT NOT NULL DEFAULT '',
     folder_id INTEGER,
     doc_folder_id INTEGER,
-    sort_order INTEGER DEFAULT 0
+    sort_order INTEGER DEFAULT 0,
+    w REAL NOT NULL DEFAULT 0,
+    h REAL NOT NULL DEFAULT 0,
+    d REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS page_dividers(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     page_id INTEGER NOT NULL,
     cabinet_id INTEGER,
     label TEXT NOT NULL DEFAULT '',
-    y_pct REAL NOT NULL DEFAULT 50,
-    inside_side TEXT NOT NULL DEFAULT 'bottom',
+    y_pct REAL NOT NULL DEFAULT 65,
+    inside_side TEXT NOT NULL DEFAULT 'top',
+    color TEXT NOT NULL DEFAULT '',
     sort_order INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS nets(
@@ -142,19 +197,6 @@ CREATE TABLE IF NOT EXISTS page_archives(
 );
 """
 
-# 特殊零部件类别：引脚点位可单独一个一个拖到图纸（不整体拖插头）
-PIN_LEVEL_CATEGORIES = {"controller", "cabinet", "terminal"}
-
-# 默认引脚模板（端子排新建时写入：一个小方块 + 基准引脚 + {pin} 说明）
-DEFAULT_PIN_TEMPLATE = {
-    "w": 44, "h": 36,
-    "shapes": [{"type": "rect", "x": -22, "y": -18, "w": 44, "h": 36,
-                "stroke": "#212121", "fill": ""}],
-    "pins": [{"pin_id": "BASE", "x": 0, "y": -18, "label": "1"}],
-    "labels": [{"text": "{pin}", "x": 7, "y": -3, "size": 7.5, "stroke": "#37474f"}],
-}
-
-
 CATEGORIES = [
     ("relay", "继电器"),
     ("contactor", "接触器"),
@@ -167,13 +209,14 @@ CATEGORIES = [
     ("cabinet", "柜子"),
     ("other", "其他"),
 ]
+DEFAULT_CATEGORIES = tuple(CATEGORIES)
 CATEGORY_NAMES = dict(CATEGORIES)
 # 元件符号变体：决定 DeviceItem 默认布局与绘制策略
 SYMBOL_VARIANTS = [
     ("simple", "单体符号（传感器、开关等，一个符号多点位）"),
-    ("split", "分离符号（继电器：线圈 A1/A2 + 触点 13/14 分开画）"),
+    ("split", "分离符号（继电器、接触器等，线圈、触点等按插头分别绘制）"),
     ("terminal", "端子排（1 个端子序号 + 多个引脚；多层用引脚名区分）"),
-    ("multipage", "多页分布（控制器/电控柜点位多页排布）"),
+    ("multipage", "多页分布（控制器、电控柜等，点位可跨多张图纸排布）"),
 ]
 SYMBOL_VARIANT_NAMES = dict(SYMBOL_VARIANTS)
 # auto → 实际 variant 的类别映射
@@ -202,6 +245,34 @@ def resolve_variant(category, declared):
     return "simple"
 
 
+def uses_pin_level_symbols(device):
+    """逐点位放置由符号变体决定，端子排也始终按点位放置。"""
+    category = device.get("category")
+    return category == "terminal" or resolve_variant(
+        category, device.get("symbol_variant")) in ("multipage", "terminal")
+
+
+def supports_point_remarks(device):
+    return device.get("category") == "cabinet" or uses_pin_level_symbols(device)
+
+
+def point_remark_key(connector_id, pin_id):
+    # 同型号的多个端子共用引脚 ID，需加上各片端子的虚拟插头 ID。
+    return f"{connector_id}:{pin_id}"
+
+
+def decode_point_remarks(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return {key: text for key, text in value.items()
+            if isinstance(key, str) and isinstance(text, str) and text.strip()}
+
+
 def plug_display_name(model="", plug_no=""):
     """插头显示名：型号若以“插头”开头则去掉前缀，为空时退回插头序号。
 
@@ -227,11 +298,44 @@ FRAME_SIZES = {
 }
 FRAME_DEFAULTS = {
     "size": "A3 横向", "custom_w": 1680, "custom_h": 1188,
-    "tb_w": 470, "tb_h": 92,
-    "project": "项目名称", "drawing_no": "OC-0000",
-    "designer": "", "checker": "", "date": "", "cols": 8, "rows": 6,
+    "tb_w": 720, "tb_h": 160,
+    "project": "项目名称", "drawing_name": "", "drawing_no": "OC-0000",
+    "company": "", "designer": "", "process": "", "drafter": "",
+    "standard": "", "checker": "", "approver": "", "reviewer": "",
+    "date": "", "stage": "", "quantity": "", "ratio": "1:1",
+    "pages_total": "1", "page_no": "1",
+    # 更改记录表（与线束图共用同一套字段）
+    "change_mark": "", "change_count": "", "change_zone": "",
+    "change_file": "", "change_signer": "", "change_date": "",
+    "cols": 8, "rows": 6,
     "divider_pct": 45, "show_divider": False,
+    # 旧版字段：只用于读取旧工程时迁移，不再绘制
+    "company_sub": "", "proofreader": "", "stage_mark": "",
+    "scale": "1:1", "page_total": 1,
 }
+
+FRAME_CHANGE_COLUMNS = (
+    ("change_mark", "标记"), ("change_count", "处数"),
+    ("change_zone", "分区"), ("change_file", "更改文件号"),
+    ("change_signer", "签名"), ("change_date", "日期"),
+)
+# 第一行沿用旧字段，已有记录直接显示在第一行。
+FRAME_CHANGE_ROWS = tuple(
+    tuple(key if row == 1 else f"{key}_{row}" for key, _ in FRAME_CHANGE_COLUMNS)
+    for row in range(1, 4)
+)
+
+# 图框内容字段：与线束图共用同一套，按页保存。
+FRAME_CONTENT_KEYS = (
+    "project", "drawing_name", "drawing_no", "company",
+    "designer", "process", "drafter", "standard",
+    "checker", "approver", "reviewer", "date",
+    "stage", "quantity", "ratio", "pages_total", "page_no",
+    "title_remark",
+    *(key for row in FRAME_CHANGE_ROWS for key in row),
+)
+FRAME_CONTENT_DEFAULTS = {key: FRAME_DEFAULTS.get(key, "")
+                          for key in FRAME_CONTENT_KEYS}
 
 
 def frame_size_px(cfg):
@@ -268,9 +372,154 @@ _ALL_CONNECTORS_SQL = ("(SELECT * FROM main.connectors "
 
 
 def global_library_path():
-    """通用设备库文件路径（与程序同目录）。"""
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "通用设备库.ocdb")
+    """通用设备库文件路径（源码运行：与程序同目录）。
+
+    PyInstaller 单文件打包后程序目录是临时解包目录，写进去的改动用完即丢，
+    因此打包运行时改用 exe 同目录的库文件；首次启动从内置副本复制一份过去。
+    若 exe 所在目录不可写，则退回内置副本（只读使用，改动不持久化）。
+    """
+    name = "通用设备库.ocdb"
+    override = os.environ.get("LAOJU_GLOBAL_LIB")
+    if override:
+        return override
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+        target = os.path.join(base, name)
+        if not os.path.exists(target):
+            bundled = os.path.join(getattr(sys, "_MEIPASS", root), name)
+            if os.path.isfile(bundled):
+                try:
+                    shutil.copyfile(bundled, target)
+                except OSError:
+                    return bundled
+        return target
+    return os.path.join(root, name)
+
+
+LIBRARY_FORMAT = "orange-circuit-device-library"
+SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def library_payload_from_sqlite(raw):
+    """把本地设备库 .ocdb（SQLite）解析成与 .oclib 同构的 payload。
+
+    只读 devices / connectors / pins / attachments；设备按 id 升序，保证预览图
+    下标与服务端解析顺序一致。附件与插头图片转 base64 内嵌，原文件不动。
+    """
+    if not raw[:16] == SQLITE_MAGIC:
+        raise ValueError(i18n.tr("不是有效的设备库文件（.ocdb / .oclib）。"))
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".ocdb")
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        conn = sqlite3.connect(tmp)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            tables = {str(r["name"]) for r in rows}
+            if "devices" not in tables:
+                raise ValueError(i18n.tr("设备库文件里没有 devices 表。"))
+            cats = {}
+            if "settings" in tables:
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM settings WHERE key=?",
+                        (Database.CUSTOM_CATEGORY_KEY,)).fetchone()
+                    if row:
+                        data = json.loads(row["value"] or "{}")
+                        if isinstance(data, dict):
+                            cats = data
+                except (sqlite3.DatabaseError, TypeError, ValueError):
+                    cats = {}
+            dev_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM devices ORDER BY id")]
+
+            def rows_of(table):
+                if table not in tables:
+                    return []
+                return [dict(r) for r in conn.execute(
+                    "SELECT * FROM %s ORDER BY id" % table)]
+
+            conn_rows = rows_of("connectors")
+            pin_rows = rows_of("pins")
+            att_rows = rows_of("attachments")
+        finally:
+            conn.close()
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    pins_by_conn = {}
+    for p in pin_rows:
+        pins_by_conn.setdefault(int(p.get("connector_id") or 0), []).append({
+            "number": str(p.get("number") or ""),
+            "name": str(p.get("name") or ""),
+            "description": str(p.get("description") or ""),
+            "definition": str(p.get("definition") or ""),
+            "remark": str(p.get("remark") or ""),
+            "pin_id": p.get("id"),
+        })
+    conns_by_dev = {}
+    for c in conn_rows:
+        img = c.get("image")
+        conns_by_dev.setdefault(int(c.get("device_id") or 0), []).append({
+            "model": str(c.get("model") or ""),
+            "model_wire": str(c.get("model_wire") or ""),
+            "plug_no": str(c.get("plug_no") or ""),
+            "symbol": c.get("symbol") or "",
+            "image_b64": base64.b64encode(img).decode() if img else "",
+            "pins": pins_by_conn.get(int(c.get("id") or 0), []),
+            "connector_id": c.get("id"),
+        })
+    atts_by_dev = {}
+    for a in att_rows:
+        blob = a.get("data") or b""
+        atts_by_dev.setdefault(int(a.get("device_id") or 0), []).append({
+            "filename": str(a.get("filename") or ""),
+            "data_b64": base64.b64encode(blob).decode(),
+        })
+    devices = []
+    for dev in dev_rows:
+        did = int(dev.get("id") or 0)
+        devices.append({
+            "scope": "global",
+            "category": str(dev.get("category") or "other"),
+            "subcategory": str(dev.get("subcategory") or ""),
+            "name": str(dev.get("name") or ""),
+            "part_number": str(dev.get("part_number") or ""),
+            "remark": str(dev.get("remark") or ""),
+            "symbol_variant": str(dev.get("symbol_variant") or "auto"),
+            # 与 export_library_payload 对齐：缺了这几列，.ocdb 单件下载 / 导入会丢布局尺寸与角度
+            "layout_w": dev.get("layout_w") or 0,
+            "layout_h": dev.get("layout_h") or 0,
+            "layout_d": dev.get("layout_d") or 0,
+            "layout_rot": dev.get("layout_rot") or 0,
+            "symbol": dev.get("symbol") or "",
+            "connectors": conns_by_dev.get(did, []),
+            "attachments": atts_by_dev.get(did, []),
+        })
+    return {
+        "format": LIBRARY_FORMAT,
+        "version": 1,
+        "app": "OrangeCircuit",
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "categories": cats,
+        "devices": devices,
+    }
+
+
+def load_local_library_payload(path=None):
+    """读取本地通用设备库文件（.ocdb）字节并解析成 payload。"""
+    path = path or global_library_path()
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw, library_payload_from_sqlite(raw)
 
 
 class Database:
@@ -282,15 +531,33 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self._ensure_columns()
-        self._load_custom_categories()
         self._attach_global()
+        self._restore_project_devices()
+        self._load_custom_categories()
         self._migrate_cabinets()
         self._migrate_project_parts()
         # 注：零部件必须归属真实柜子记录；旧工程遗留的无归属零部件在此归档
         self.migrate_orphan_parts()
+        self.snapshot_project_devices(only_missing=True)
 
     # ---------- 设备类型（含用户自定义） ----------
     CUSTOM_CATEGORY_KEY = "categories/custom"
+    DELETED_CATEGORY_KEY = "categories/deleted"
+    CATEGORY_ORDER_KEY = "categories/order"
+
+    def _category_keys_setting(self, schema, key):
+        row = self.conn.execute(f"SELECT value FROM {schema}.settings WHERE key=?",
+                                (key,)).fetchone()
+        try:
+            data = json.loads(row["value"]) if row else []
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return list(dict.fromkeys(value for value in data if isinstance(value, str)))
+
+    def _deleted_categories(self, schema):
+        return set(self._category_keys_setting(schema, self.DELETED_CATEGORY_KEY))
 
     def _read_custom_categories(self):
         row = self.conn.execute(
@@ -303,14 +570,63 @@ class Database:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _read_global_custom_categories(self):
+        """通用设备库自带的自定义类型映射（glib.settings）。"""
+        try:
+            row = self.conn.execute(
+                "SELECT value FROM glib.settings WHERE key=?",
+                (self.CUSTOM_CATEGORY_KEY,)).fetchone()
+        except sqlite3.DatabaseError:
+            return {}
+        if row is None:
+            return {}
+        try:
+            data = json.loads(row["value"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_global_custom_categories(self, data):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO glib.settings(key, value) VALUES(?,?)",
+            (self.CUSTOM_CATEGORY_KEY, json.dumps(data, ensure_ascii=False)))
+        self.conn.commit()
+
+    def _persist_global_category(self, key):
+        """给通用库保留项目来源的自定义类型名称，保持原类型编号。"""
+        local = self._read_custom_categories()
+        label = local.get(key)
+        if not label or label == key:
+            return
+        shared = self._read_global_custom_categories()
+        if shared.get(key, key) != key:
+            return
+        shared[key] = label
+        self.conn.execute(
+            "INSERT OR REPLACE INTO glib.settings(key,value) VALUES(?,?)",
+            (self.CUSTOM_CATEGORY_KEY, json.dumps(shared, ensure_ascii=False)))
+
     def _load_custom_categories(self):
-        """把工程里保存的自定义类型补进模块级 CATEGORIES/CATEGORY_NAMES。"""
-        for key, label in self._read_custom_categories().items():
-            if not key or not label:
-                continue
-            if key not in dict(CATEGORIES):
-                CATEGORIES.append((key, label))
-            CATEGORY_NAMES[key] = label
+        """加载当前两套库里的类型，避免把上个工程的分类带进来。"""
+        merged = dict(DEFAULT_CATEGORIES)
+        merged.update(self._read_global_custom_categories())
+        merged.update(self._read_custom_categories())
+        deleted = self._deleted_categories("main") | self._deleted_categories("glib")
+        used = {row["category"] for schema in ("main", "glib") for row in self.conn.execute(
+            f"SELECT DISTINCT category FROM {schema}.devices")}
+        # 旧工程仍在使用已从公共分类清单删除的类型时，保留该工程中的显示和分类。
+        visible = {key: label for key, label in merged.items()
+                   if key and label and (key not in deleted or key in used)}
+        visible[category_presentation.FIXED_CABINET_CATEGORY] = category_presentation.FIXED_CABINET_LABEL
+        for key in sorted(used - visible.keys()):
+            if key:
+                visible[key] = key
+        order = self._category_keys_setting("glib", self.CATEGORY_ORDER_KEY)
+        order.extend(key for key in visible if key not in order)
+        CATEGORIES[:] = [(key, visible[key]) for key in order if key in visible]
+        CATEGORY_NAMES.clear()
+        CATEGORY_NAMES.update(visible)
+        for key in visible:
             TAG_PREFIX.setdefault(key, "P")
 
     def list_categories(self):
@@ -324,7 +640,26 @@ class Database:
             out.append((key, label or CATEGORY_NAMES.get(key, key)))
         return out
 
-    def add_custom_category(self, label):
+    def move_category(self, key, direction):
+        """将可见主类型上移或下移一位，保存在本机通用设备库。"""
+        visible = [type_key for type_key, _ in self.list_categories()]
+        if key not in visible:
+            return False
+        target = visible.index(key) + direction
+        if not 0 <= target < len(visible):
+            return False
+        order = self._category_keys_setting("glib", self.CATEGORY_ORDER_KEY)
+        order.extend(type_key for type_key in visible if type_key not in order)
+        source_index, target_index = order.index(key), order.index(visible[target])
+        order[source_index], order[target_index] = order[target_index], order[source_index]
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO glib.settings(key,value) VALUES(?,?)",
+                (self.CATEGORY_ORDER_KEY, json.dumps(order, ensure_ascii=False)))
+        self._load_custom_categories()
+        return True
+
+    def add_custom_category(self, label, *, scope="project", language=None):
         """新建自定义设备类型；同名类型直接复用。返回 (key, label)。"""
         label = (label or "").strip()
         if not label:
@@ -332,18 +667,259 @@ class Database:
         self._load_custom_categories()
         for key, lbl in CATEGORIES:
             if lbl == label:
+                if scope == "global":
+                    with self.conn:
+                        self._persist_global_category(key)
                 return key, lbl
-        key = "custom_%d" % int(__import__("time").time() * 1000)
-        data = self._read_custom_categories()
+        key = f"custom_{uuid4().hex}"
+        schema = "glib" if scope == "global" else "main"
+        data = (self._read_global_custom_categories() if schema == "glib"
+                else self._read_custom_categories())
         data[key] = label
-        self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
-                          (self.CUSTOM_CATEGORY_KEY,
-                           json.dumps(data, ensure_ascii=False)))
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(f"INSERT OR REPLACE INTO {schema}.settings(key, value) VALUES(?,?)",
+                              (self.CUSTOM_CATEGORY_KEY, json.dumps(data, ensure_ascii=False)))
         CATEGORIES.append((key, label))
         CATEGORY_NAMES[key] = label
         TAG_PREFIX.setdefault(key, "P")
+        if language:
+            from .category_presentation import remember_new
+            remember_new(key, label, language=language)
         return key, label
+
+    def rename_category(self, key, label):
+        if category_presentation.fixed_category(key):
+            raise ValueError(i18n.tr("柜子是固定类型，不能重命名或删除。"))
+        label = str(label or "").strip()
+        if not label:
+            raise ValueError(i18n.tr("设备类型名称不能为空。"))
+        if any(other != key and name == label for other, name in self.list_categories()):
+            raise ValueError(i18n.tr("已存在同名设备类型。"))
+        local = self._read_custom_categories()
+        shared = self._read_global_custom_categories()
+        is_shared = (key in dict(DEFAULT_CATEGORIES) or key in shared
+                     or self.conn.execute(
+                         "SELECT 1 FROM glib.devices WHERE category=? LIMIT 1",
+                         (key,)).fetchone() is not None)
+        changes = {"glib": shared} if is_shared else {}
+        if not is_shared or key in local:
+            changes["main"] = local
+        with self.conn:
+            for schema, data in changes.items():
+                data[key] = label
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO {schema}.settings(key,value) VALUES(?,?)",
+                    (self.CUSTOM_CATEGORY_KEY, json.dumps(data, ensure_ascii=False)))
+        self._load_custom_categories()
+
+    def delete_category(self, key):
+        """删除空主类型及其子类型清单，保留所有设备记录。"""
+        if category_presentation.fixed_category(key):
+            raise ValueError(i18n.tr("柜子是固定类型，不能重命名或删除。"))
+        with self.conn:
+            for schema in ("main", "glib"):
+                if self.conn.execute(f"SELECT 1 FROM {schema}.devices WHERE category=? LIMIT 1",
+                                     (key,)).fetchone():
+                    raise ValueError(i18n.tr("该类型下还有零部件。请先将这些零部件改为其他类型。"))
+            global_categories = self._read_global_custom_categories()
+            scope = "glib" if key in dict(DEFAULT_CATEGORIES) or key in global_categories else "main"
+            deleted = self._deleted_categories(scope) | {key}
+            self.conn.execute(f"INSERT OR REPLACE INTO {scope}.settings(key,value) VALUES(?,?)",
+                              (self.DELETED_CATEGORY_KEY, json.dumps(sorted(deleted))))
+            for schema in ("main", "glib"):
+                paths = self._read_subcategories(schema)
+                if paths.pop(key, None) is not None:
+                    self._write_subcategories(paths, schema)
+        self._load_custom_categories()
+
+    # ---------- 设备子类型 ----------
+    SUBCATEGORY_KEY = "categories/sub"
+
+    def _read_subcategories(self, schema="main"):
+        """读取指定设备库保存的子类型清单。"""
+        row = self.conn.execute(
+            f"SELECT value FROM {schema}.settings WHERE key=?", (self.SUBCATEGORY_KEY,)).fetchone()
+        if row is None:
+            return {}
+        try:
+            data = json.loads(row["value"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out = {}
+        for key, labels in data.items():
+            if not isinstance(labels, (list, tuple)):
+                continue
+            out[str(key)] = [str(x).strip() for x in labels if str(x).strip()]
+        return out
+
+    def _write_subcategories(self, data, schema="main"):
+        self.conn.execute(
+            f"INSERT OR REPLACE INTO {schema}.settings(key, value) VALUES(?,?)",
+            (self.SUBCATEGORY_KEY, json.dumps(data, ensure_ascii=False)))
+
+    def list_subcategories(self, parent_key):
+        """父类型下的子类型名（清单 + 设备上实际使用的名称，去重保序）。"""
+        parent_key = str(parent_key or "")
+        labels = set()
+        for p in ("main", "glib"):
+            labels.update(self._read_subcategories(p).get(parent_key, ()))
+            try:
+                rows = self.conn.execute(
+                    f"SELECT DISTINCT subcategory FROM {p}.devices "
+                    "WHERE category=? AND subcategory<>''", (parent_key,))
+            except sqlite3.DatabaseError:
+                continue
+            for r in rows:
+                label = str(r["subcategory"] or "").strip()
+                if label:
+                    labels.add(label)
+        paths = set(labels)
+        for label in labels:
+            parts = label.split("/")
+            paths.update("/".join(parts[:index]) for index in range(1, len(parts)))
+        return sorted(paths)
+
+    def add_subcategory(self, parent_key, label, parent_subcategory="", *, scope="project",
+                        language=None):
+        """在选中的分类下面创建子类型，路径以 / 分隔。"""
+        parent_key = str(parent_key or "")
+        label = str(label or "").strip()
+        if not parent_key:
+            raise ValueError(i18n.tr("请先选择父类型。"))
+        if not label or "/" in label:
+            raise ValueError(i18n.tr("请填写子类型名称，名称中不能包含 /。"))
+        path = "/".join(filter(None, (parent_subcategory, label)))
+        is_new = language and path not in self.list_subcategories(parent_key)
+        schema = "glib" if scope == "global" else "main"
+        data = self._read_subcategories(schema)
+        data[parent_key] = sorted(set(data.get(parent_key, ())) | {path})
+        with self.conn:
+            self._write_subcategories(data, schema)
+        if is_new:
+            from .category_presentation import remember_new
+            remember_new(parent_key, label, path=path, language=language)
+        return path
+
+    def _move_subcategory(self, parent_key, source, target):
+        labels = self.list_subcategories(parent_key)
+        def moved(path):
+            if path == source:
+                return target
+            if path.startswith(source + "/"):
+                return "/".join(filter(None, (target, path[len(source) + 1:])))
+            return path
+        with self.conn:
+            for schema in ("main", "glib"):
+                for path in labels:
+                    replacement = moved(path)
+                    if path != replacement:
+                        self.conn.execute(
+                            f"UPDATE {schema}.devices SET subcategory=? "
+                            "WHERE category=? AND subcategory=?", (replacement, parent_key, path))
+                data = self._read_subcategories(schema)
+                if parent_key in data:
+                    data[parent_key] = sorted(set(filter(None, map(moved, data[parent_key]))))
+                    self._write_subcategories(data, schema)
+
+    def rename_subcategory(self, parent_key, old_label, new_label):
+        new_label = str(new_label or "").strip()
+        if not new_label or "/" in new_label:
+            raise ValueError(i18n.tr("请填写子类型名称，名称中不能包含 /。"))
+        prefix = old_label.rpartition("/")[0]
+        target = "/".join(filter(None, (prefix, new_label)))
+        if target != old_label and target in self.list_subcategories(parent_key):
+            raise ValueError(i18n.tr("该位置已存在同名子类型。"))
+        self._move_subcategory(parent_key, old_label, target)
+        if target != old_label:
+            from .category_presentation import move_subcategory
+            move_subcategory(parent_key, old_label, target)
+        return target
+
+    def delete_subcategory(self, parent_key, label):
+        """删除分类层级，其下设备和子分类上移一级。"""
+        self._move_subcategory(parent_key, label, label.rpartition("/")[0])
+        from .category_presentation import move_subcategory
+        move_subcategory(parent_key, label, label.rpartition("/")[0], remove_root=True)
+
+    def copy_subcategory(self, category, source, scope):
+        """复制整个分类分支，以及当前设备库内该分支的设备。"""
+        paths = set(self.list_subcategories(category))
+        if not source or source not in paths:
+            raise ValueError(i18n.tr("源设备文件夹不存在。"))
+        parent, _, name = source.rpartition("/")
+        new_path = "/".join(filter(None, (parent, i18n.trf("{name}-副本", name=name))))
+        number = 2
+        while new_path in paths:
+            label = i18n.trf("{name}-副本{n}", name=name, n=number)
+            new_path = "/".join(filter(None, (parent, label)))
+            number += 1
+
+        prefix = source + "/"
+        branch = {path: new_path + path[len(source):]
+                  for path in paths if path == source or path.startswith(prefix)}
+        devices = [device for device in self.list_devices(scope=scope, summary=True)
+                   if device["category"] == category and device["subcategory"] in branch]
+        copies = []
+        try:
+            for device in devices:
+                name = self.unique_copy_name(device["name"], scope, across_libraries=True)
+                copies.append(self.copy_device_to_library(
+                    device["id"], scope, name, subcategory=branch[device["subcategory"]]))
+            schema = "glib" if scope == "global" else "main"
+            data = self._read_subcategories(schema)
+            data[category] = sorted(set(data.get(category, ())) | set(branch.values()))
+            with self.conn:
+                self._write_subcategories(data, schema)
+        except Exception:
+            self.conn.rollback()
+            for device_id in copies:
+                self.delete_device(device_id)
+            raise
+        return new_path
+
+    def copy_category(self, category, scope):
+        """复制主类型、全部子类型和当前库中的设备。"""
+        categories = dict(self.list_categories())
+        if category not in categories:
+            raise ValueError(i18n.tr("源设备类型不存在。"))
+        name = categories[category]
+        label = i18n.trf("{name}-副本", name=name)
+        number = 2
+        while label in categories.values():
+            label = i18n.trf("{name}-副本{n}", name=name, n=number)
+            number += 1
+
+        new_category = f"custom_{uuid4().hex}"
+        paths = self.list_subcategories(category)
+        schema = "glib" if scope == "global" else "main"
+        devices = self.list_devices(scope=scope, summary=True)
+        copies = []
+        try:
+            for device in devices:
+                if device["category"] == category:
+                    new_name = self.unique_copy_name(device["name"], scope, across_libraries=True)
+                    copies.append(self.copy_device_to_library(
+                        device["id"], scope, new_name, category=new_category))
+            types = (self._read_global_custom_categories() if scope == "global"
+                     else self._read_custom_categories())
+            types[new_category] = label
+            data = self._read_subcategories(schema)
+            data[new_category] = paths
+            with self.conn:
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO {schema}.settings(key,value) VALUES(?,?)",
+                    (self.CUSTOM_CATEGORY_KEY, json.dumps(types, ensure_ascii=False)))
+                self._write_subcategories(data, schema)
+        except Exception:
+            for device_id in copies:
+                self.delete_device(device_id)
+            raise
+        self._load_custom_categories()
+        from .category_presentation import remember_new
+        remember_new(new_category, label)
+        return new_category
 
     # ---------- 通用设备库（跨项目共享，ATTACH 为 glib） ----------
     def _attach_global(self):
@@ -355,12 +931,17 @@ class Database:
         CREATE TABLE IF NOT EXISTS glib.devices(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             category TEXT NOT NULL DEFAULT 'other',
+            subcategory TEXT NOT NULL DEFAULT '',
             name TEXT NOT NULL,
             part_number TEXT NOT NULL DEFAULT '',
             remark TEXT NOT NULL DEFAULT '',
             symbol TEXT NOT NULL DEFAULT '',
             symbol_variant TEXT NOT NULL DEFAULT 'auto',
-            connector_symbols TEXT NOT NULL DEFAULT '{}'
+            connector_symbols TEXT NOT NULL DEFAULT '{}',
+            layout_w REAL NOT NULL DEFAULT 0,
+            layout_h REAL NOT NULL DEFAULT 0,
+            layout_d REAL NOT NULL DEFAULT 0,
+            layout_rot REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS glib.connectors(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -379,6 +960,7 @@ class Database:
             name TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
             definition TEXT NOT NULL DEFAULT '',
+            remark TEXT NOT NULL DEFAULT '',
             sort_order INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS glib.attachments(
@@ -386,6 +968,10 @@ class Database:
             device_id INTEGER NOT NULL,
             filename TEXT NOT NULL,
             data BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS glib.settings(
+            key TEXT PRIMARY KEY,
+            value TEXT
         );
         """)
         # 旧通用库迁移：connectors 增加线束端型号列、插头序号列
@@ -401,6 +987,27 @@ class Database:
         if "definition" not in gpin_cols:
             self.conn.execute(
                 "ALTER TABLE glib.pins ADD COLUMN definition TEXT NOT NULL DEFAULT ''")
+        if "remark" not in gpin_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.pins ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
+        # 旧通用库迁移：设备增加布局图宽高（柜内布局按 mm 等比渲染）
+        gdev_cols = [r["name"] for r in self.conn.execute("PRAGMA glib.table_info(devices)")]
+        if "layout_w" not in gdev_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.devices ADD COLUMN layout_w REAL NOT NULL DEFAULT 0")
+        if "layout_h" not in gdev_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.devices ADD COLUMN layout_h REAL NOT NULL DEFAULT 0")
+        if "layout_d" not in gdev_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.devices ADD COLUMN layout_d REAL NOT NULL DEFAULT 0")
+        if "layout_rot" not in gdev_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.devices ADD COLUMN layout_rot REAL NOT NULL DEFAULT 0")
+        # 旧通用库迁移：设备增加子类型（父类型下的第二级分类）
+        if "subcategory" not in gdev_cols:
+            self.conn.execute(
+                "ALTER TABLE glib.devices ADD COLUMN subcategory TEXT NOT NULL DEFAULT ''")
         # 全局库自增 id 从 _GLOBAL_BASE 起步，避免与项目库 id 冲突
         for tbl in _GLOBAL_SEQ_TABLES:
             self.conn.execute(
@@ -424,29 +1031,47 @@ class Database:
 
     def _ensure_columns(self):
         specs = {
-            "devices": [("symbol", "TEXT NOT NULL DEFAULT ''"),
+            "devices": [("subcategory", "TEXT NOT NULL DEFAULT ''"),
+                        ("symbol", "TEXT NOT NULL DEFAULT ''"),
                         ("symbol_variant", "TEXT NOT NULL DEFAULT 'auto'"),
-                        ("connector_symbols", "TEXT NOT NULL DEFAULT '{}'")],
-            "pages": [("wires", "TEXT NOT NULL DEFAULT '[]'")],
+                        ("connector_symbols", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("layout_w", "REAL NOT NULL DEFAULT 0"),
+                        ("layout_h", "REAL NOT NULL DEFAULT 0"),
+                        ("layout_d", "REAL NOT NULL DEFAULT 0"),
+                        ("layout_rot", "REAL NOT NULL DEFAULT 0")],
+            "pages": [("wires", "TEXT NOT NULL DEFAULT '[]'"),
+                      ("frame", "TEXT NOT NULL DEFAULT '{}'")],
             "folders": [("parent_id", "INTEGER"), ("kind", "TEXT NOT NULL DEFAULT 'page'"),
                         ("cabinet_id", "INTEGER"), ("mounting", "TEXT")],
             "cabinets": [("code", "TEXT NOT NULL DEFAULT ''"),
                          ("attrs", "TEXT NOT NULL DEFAULT ''"),
                          ("symbol", "TEXT NOT NULL DEFAULT ''"),
-                         ("folder_id", "INTEGER"), ("doc_folder_id", "INTEGER")],
+                         ("folder_id", "INTEGER"), ("doc_folder_id", "INTEGER"),
+                         ("w", "REAL NOT NULL DEFAULT 0"),
+                         ("h", "REAL NOT NULL DEFAULT 0"),
+                         ("d", "REAL NOT NULL DEFAULT 0")],
             "project_parts": [("link_cabinet_id", "INTEGER"),
                               ("connector_id", "INTEGER"),
                               ("part_folder_id", "INTEGER"),
-                              ("quantity", "INTEGER")],
+                              ("quantity", "INTEGER"),
+                              ("pin_remarks", "TEXT NOT NULL DEFAULT '{}'"),
+                              ("text_color", "TEXT NOT NULL DEFAULT ''")],
             "connectors": [("symbol", "TEXT NOT NULL DEFAULT ''"),
                            ("image", "BLOB"),
                            ("model_wire", "TEXT NOT NULL DEFAULT ''"),
                            ("plug_no", "TEXT NOT NULL DEFAULT ''")],
-            "page_dividers": [("inside_side", "TEXT NOT NULL DEFAULT 'bottom'")],
-            "pins": [("definition", "TEXT NOT NULL DEFAULT ''")],
+            "page_dividers": [("inside_side", "TEXT NOT NULL DEFAULT 'bottom'"),
+                              ("color", "TEXT NOT NULL DEFAULT ''")],
+            "pins": [("definition", "TEXT NOT NULL DEFAULT ''"),
+                     ("remark", "TEXT NOT NULL DEFAULT ''")],
+            "cabinet_dims": [("style", "TEXT NOT NULL DEFAULT ''"),
+                             ("pt_a", "TEXT NOT NULL DEFAULT ''"),
+                             ("pt_b", "TEXT NOT NULL DEFAULT ''")],
         }
         for table, cols in specs.items():
             have = self._columns(table)
+            if not have:
+                continue   # 表尚未创建（如 cabinet_dims 由 CabinetStore 建），跳过
             for name, decl in cols:
                 if name not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
@@ -475,11 +1100,22 @@ class Database:
     def get_frame_settings(self):
         cfg = dict(FRAME_DEFAULTS)
         rows = self.conn.execute("SELECT key, value FROM settings WHERE key='frame'").fetchall()
+        raw = {}
         if rows:
             try:
-                cfg.update(json.loads(rows[0]["value"]))
+                raw = json.loads(rows[0]["value"])
+                if isinstance(raw, dict):
+                    cfg.update(raw)
             except (json.JSONDecodeError, TypeError):
-                pass
+                raw = {}
+        if "reviewer" not in raw:
+            # 旧工程键迁移：与线束图统一为 checker=校对、reviewer=审核
+            cfg["reviewer"] = str(raw.get("checker") or "")
+            cfg["checker"] = str(raw.get("proofreader") or "")
+            cfg["stage"] = str(raw.get("stage_mark") or "")
+            cfg["ratio"] = str(raw.get("scale") or cfg.get("ratio") or "1:1")
+            cfg["pages_total"] = str(raw.get("page_total")
+                                     or cfg.get("pages_total") or "1")
         return cfg
 
     def save_frame_settings(self, cfg):
@@ -490,8 +1126,47 @@ class Database:
                           (json.dumps(merged, ensure_ascii=False),))
         self.conn.commit()
 
+    # ---------- 图框内容（按图纸页独立） ----------
+    def get_page_frame(self, page_id):
+        """读取某页的图框内容；旧工程没有页面数据时回退到工程级旧内容。"""
+        content = dict(FRAME_CONTENT_DEFAULTS)
+        raw = {}
+        if page_id is not None:
+            row = self.conn.execute("SELECT frame FROM pages WHERE id=?",
+                                    (page_id,)).fetchone()
+            if row is not None:
+                try:
+                    raw = json.loads(row["frame"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    raw = {}
+        if isinstance(raw, dict) and raw:
+            for key in FRAME_CONTENT_KEYS:
+                if key in raw:
+                    content[key] = str(raw.get(key) or "")
+            return content
+        # 升级前的单份内容：作为所有旧页面的默认值
+        legacy = self.get_frame_settings()
+        for key in FRAME_CONTENT_KEYS:
+            content[key] = str(legacy.get(key, content[key]) or "")
+        return content
+
+    def save_page_frame(self, page_id, content):
+        """把图框内容写回单张图纸页（不影响其它页）。"""
+        data = {key: str((content or {}).get(key) or "")
+                for key in FRAME_CONTENT_KEYS}
+        self.conn.execute("UPDATE pages SET frame=? WHERE id=?",
+                          (json.dumps(data, ensure_ascii=False), page_id))
+        self.conn.commit()
+
+    def frame_cfg_for_page(self, page_id):
+        """尺寸（工程级）+ 内容（该页）合并成绘制用配置。"""
+        cfg = dict(self.get_frame_settings())
+        cfg.update(self.get_page_frame(page_id))
+        return cfg
+
     # ---------- 工程 ----------
     def save_as(self, path):
+        self.snapshot_project_devices()
         target = sqlite3.connect(path)
         self.conn.backup(target)
         target.commit()
@@ -501,6 +1176,255 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.path = path
         self._attach_global()   # 重连后重新挂载通用设备库
+
+    def _project_device_ids(self):
+        queries = ["SELECT device_id FROM project_parts"]
+        if self._columns("cabinet_layout_items"):
+            queries.append("SELECT device_id FROM cabinet_layout_items")
+        return {row[0] for row in self.conn.execute(" UNION ".join(queries))
+                if self._is_global(row[0])}
+
+    def _global_device_rows(self, device_id, with_assets):
+        device = self.conn.execute("SELECT * FROM glib.devices WHERE id=?",
+                                   (device_id,)).fetchone()
+        if device is None:
+            return None
+        args = (device_id,)
+        connector_columns = "*" if with_assets else "id, device_id, plug_no, model"
+        connectors = self.conn.execute(
+            f"SELECT {connector_columns} FROM glib.connectors WHERE device_id=? ORDER BY id",
+            args)
+        pins = self.conn.execute(
+            "SELECT * FROM glib.pins WHERE connector_id IN "
+            "(SELECT id FROM glib.connectors WHERE device_id=?) ORDER BY id", args)
+        rows = {"devices": [dict(device)], "connectors": list(map(dict, connectors)),
+                "pins": list(map(dict, pins))}
+        if with_assets:
+            rows["attachments"] = list(map(dict, self.conn.execute(
+                "SELECT * FROM glib.attachments WHERE device_id=? ORDER BY id", args)))
+        return rows
+
+    def _snapshot_project_device(self, device_id):
+        if not self._is_global(device_id):
+            return
+        rows = self._global_device_rows(device_id, with_assets=True)
+        if rows is None:
+            return
+        category = rows["devices"][0]["category"]
+        category_label = self._read_global_custom_categories().get(category)
+        for records in rows.values():
+            for record in records:
+                for field, value in record.items():
+                    if isinstance(value, bytes):
+                        record[field] = {"base64": base64.b64encode(value).decode("ascii")}
+        if category_label:
+            rows["category_label"] = category_label
+        self.conn.execute(
+            "INSERT INTO project_device_snapshots(device_id, data) VALUES(?,?) "
+            "ON CONFLICT(device_id) DO UPDATE SET data=excluded.data "
+            "WHERE project_device_snapshots.data<>excluded.data",
+            (device_id, json.dumps(rows, ensure_ascii=False)))
+
+    def snapshot_project_devices(self, only_missing=False):
+        """保存工程实际引用的通用设备定义，供其他电脑打开工程时恢复。"""
+        ids = self._project_device_ids()
+        if only_missing:
+            ids.difference_update(row[0] for row in self.conn.execute(
+                "SELECT device_id FROM project_device_snapshots"))
+        with self.conn:
+            for device_id in sorted(ids):
+                self._snapshot_project_device(device_id)
+
+    def _snapshot_project_device_if_needed(self, device_id):
+        if self._is_global(device_id) and not self.conn.execute(
+                "SELECT 1 FROM project_device_snapshots WHERE device_id=?",
+                (device_id,)).fetchone():
+            self._snapshot_project_device(device_id)
+
+    @staticmethod
+    def _same_device_binding(saved, current):
+        if current is None:
+            return False
+        old, new = saved["devices"][0], current["devices"][0]
+        if any(old.get(k) != new.get(k) for k in ("name", "part_number", "category")):
+            return False
+        for table, fields in (("connectors", ("id", "plug_no", "model")),
+                              ("pins", ("id", "connector_id", "number"))):
+            old_keys = {tuple(row[k] for k in fields) for row in saved[table]}
+            new_keys = {tuple(row[k] for k in fields) for row in current[table]}
+            if not old_keys <= new_keys:
+                return False
+        return True
+
+    def _insert_snapshot_rows(self, table, rows, parent_ids=None):
+        new_ids = {}
+        columns = self._columns(table)
+        for saved in rows:
+            row = {key: (base64.b64decode(value["base64"])
+                         if isinstance(value, dict) else value)
+                   for key, value in saved.items() if key != "id" and key in columns}
+            if parent_ids:
+                field, mapping = parent_ids
+                row[field] = mapping[row[field]]
+            cur = self.conn.execute(
+                f"INSERT INTO main.{table}({', '.join(row)}) "
+                f"VALUES({', '.join('?' for _ in row)})", tuple(row.values()))
+            new_ids[saved["id"]] = cur.lastrowid
+        return new_ids
+
+    @staticmethod
+    def _remap_snapshot_refs(value, ids):
+        """更新工程 JSON 中存储的设备、插头、引脚和附件引用。"""
+        reference_tables = {"device_id": "devices", "connector_id": "connectors",
+                            "pin_id": "pins", "attachment_id": "attachments"}
+
+        def remap_id(old, table):
+            if type(old) not in (int, str):
+                return old
+            try:
+                number = int(old)
+            except ValueError:
+                return old
+            mapping = ids[table]
+            if table == "connectors" and number < 0:
+                base, index = divmod(-number, 1000)
+                new = -(mapping[base] * 1000 + index) if base in mapping else number
+            else:
+                new = mapping.get(number, number)
+            return old if new == number else str(new) if isinstance(old, str) else new
+
+        def visit(obj):
+            if isinstance(obj, list):
+                return [visit(item) for item in obj]
+            if not isinstance(obj, dict):
+                return obj
+            result = {}
+            for key, item in obj.items():
+                if key in reference_tables:
+                    item = remap_id(item, reference_tables[key])
+                elif key == "text" and isinstance(item, str):
+                    item = re.sub(r"\{(pin|pin_def|pin_desc|pin_remark|point_remark):(\d+)\}",
+                                  lambda match: "{" + match[1] + ":" + remap_id(match[2], "pins") + "}",
+                                  item)
+                elif key == "pin" and "el" in obj:
+                    item = remap_id(item, "pins")
+                elif key == "pins_shown":
+                    encoded = isinstance(item, str)
+                    try:
+                        shown = json.loads(item or "null") if encoded else item
+                    except ValueError:
+                        shown = None
+                    if isinstance(shown, list):
+                        mapped = [remap_id(pin, "pins") for pin in shown]
+                        if mapped != shown:
+                            item = json.dumps(mapped) if encoded else mapped
+                elif key in ("pin_symbols", "pin_template_plugs", "connector_symbols") \
+                        and isinstance(item, dict):
+                    table = "pins" if key == "pin_symbols" else "connectors"
+                    item = {remap_id(k, table): visit(v) for k, v in item.items()}
+                elif key == "pin_remarks" and isinstance(item, dict):
+                    updated = {}
+                    for k, remark in item.items():
+                        connector, sep, pin = k.partition(":")
+                        if sep:
+                            k = point_remark_key(remap_id(connector, "connectors"),
+                                                 remap_id(pin, "pins"))
+                        updated[k] = remark
+                    item = updated
+                else:
+                    item = visit(item)
+                result[key] = item
+            return result
+
+        return visit(value)
+
+    def _restore_project_devices(self):
+        """本地通用库无法解析原引用时，复制设备到项目库并迁移引用。"""
+        referenced = self._project_device_ids()
+        ids = {table: {} for table in _GLOBAL_SEQ_TABLES}
+        categories = self._read_custom_categories()
+        restored_categories = dict(categories)
+        with self.conn:
+            for device_id in sorted(referenced):
+                snapshot = self.conn.execute(
+                    "SELECT data FROM project_device_snapshots WHERE device_id=?",
+                    (device_id,)).fetchone()
+                if snapshot is None:
+                    continue
+                rows = json.loads(snapshot["data"])
+                if self._same_device_binding(
+                        rows, self._global_device_rows(device_id, with_assets=False)):
+                    continue
+                devices = self._insert_snapshot_rows("devices", rows["devices"])
+                connectors = self._insert_snapshot_rows(
+                    "connectors", rows["connectors"], ("device_id", devices))
+                pins = self._insert_snapshot_rows(
+                    "pins", rows["pins"], ("connector_id", connectors))
+                attachments = self._insert_snapshot_rows(
+                    "attachments", rows["attachments"], ("device_id", devices))
+                if rows.get("category_label"):
+                    restored_categories.setdefault(rows["devices"][0]["category"],
+                                                   rows["category_label"])
+                for table, mapping in (("devices", devices), ("connectors", connectors),
+                                       ("pins", pins), ("attachments", attachments)):
+                    ids[table].update(mapping)
+                self.conn.execute(
+                    "DELETE FROM project_device_snapshots WHERE device_id=?", (device_id,))
+            if not ids["devices"]:
+                return
+            if restored_categories != categories:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
+                    (self.CUSTOM_CATEGORY_KEY, json.dumps(restored_categories, ensure_ascii=False)))
+            for old, new in ids["devices"].items():
+                self.conn.execute("UPDATE project_parts SET device_id=? WHERE device_id=?",
+                                  (new, old))
+                if self._columns("cabinet_layout_items"):
+                    self.conn.execute(
+                        "UPDATE cabinet_layout_items SET device_id=? WHERE device_id=?", (new, old))
+            for old, new in ids["connectors"].items():
+                self.conn.execute(
+                    "UPDATE project_parts SET connector_id=? WHERE connector_id=?", (new, old))
+                for table in ("cabinet_holes", "cabinet_layout_items"):
+                    if "part_id" in self._columns(table):
+                        self.conn.execute(
+                            f"UPDATE {table} SET part_id=? WHERE part_id=?", (-new, -old))
+            self._restore_device_json_refs(ids)
+
+    def _restore_device_json_refs(self, ids):
+        def update_json(table, key, row_id, field, raw, keyed=False):
+            try:
+                original = json.loads(raw)
+                if keyed:
+                    updated = self._remap_snapshot_refs({field: original}, ids)[field]
+                else:
+                    updated = self._remap_snapshot_refs(original, ids)
+            except (TypeError, ValueError):
+                return
+            if updated != original:
+                self.conn.execute(f"UPDATE {table} SET {field}=? WHERE {key}=?",
+                                  (json.dumps(updated, ensure_ascii=False), row_id))
+
+        for table, fields in (("devices", ("symbol", "connector_symbols")),
+                              ("connectors", ("symbol",))):
+            for row_id in ids[table].values():
+                row = self.conn.execute(
+                    f"SELECT {', '.join(fields)} FROM main.{table} WHERE id=?",
+                    (row_id,)).fetchone()
+                for field in fields:
+                    update_json(table, "id", row_id, field, row[field],
+                                keyed=field == "connector_symbols")
+        for table in ("pages", "page_archives"):
+            for row in self.conn.execute(f"SELECT id, elements, wires FROM {table}").fetchall():
+                for field in ("elements", "wires"):
+                    update_json(table, "id", row["id"], field, row[field])
+        for row in self.conn.execute(
+                "SELECT id, pin_remarks FROM project_parts WHERE pin_remarks <> '{}'").fetchall():
+            update_json("project_parts", "id", row["id"], "pin_remarks", row["pin_remarks"],
+                        keyed=True)
+        harness = self.get_setting("harness_state")
+        if harness:
+            update_json("settings", "key", "harness_state", "value", harness)
 
     # ---------- 工程设置 / 项目模式（有柜子 / 无柜子项目） ----------
     PROJECT_MODE_KEY = "project/mode"
@@ -607,6 +1531,23 @@ class Database:
         row = self.conn.execute("SELECT * FROM cabinets WHERE id=?", (cabinet_id,)).fetchone()
         return dict(row) if row else None
 
+    def update_cabinet_size(self, cabinet_id, w=None, h=None, d=None, name=None):
+        """柜体外形尺寸（mm）与名称；只更新传入的字段。"""
+        fields = {}
+        if w is not None:
+            fields["w"] = float(w)
+        if h is not None:
+            fields["h"] = float(h)
+        if d is not None:
+            fields["d"] = float(d)
+        if name is not None:
+            fields["name"] = name
+        if not fields:
+            return
+        sql = "UPDATE cabinets SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE id=?"
+        self.conn.execute(sql, list(fields.values()) + [cabinet_id])
+        self.conn.commit()
+
     def get_cabinet_attrs(self, cabinet):
         text = (cabinet or {}).get("attrs") or ""
         result = []
@@ -631,7 +1572,8 @@ class Database:
             (n, exclude_id if exclude_id is not None else -1)).fetchone()
         return bool(row["c"])
 
-    def create_cabinet(self, name, code="", remark="", attrs="", symbol="", device_id=None):
+    def create_cabinet(self, name, code="", remark="", attrs="", symbol="", device_id=None,
+                       pin_remarks=None, text_color=""):
         """新建柜子：自动创建图纸文件夹（含"零部件说明"子文件夹与默认页面）。
 
         device_id：设备库中 category='cabinet' 的柜体设备（从设备库调用现有柜子，
@@ -648,6 +1590,7 @@ class Database:
         self.conn.commit()
         self._ensure_cabinet_assets(cabinet_id)
         self._ensure_cabinet_device(cabinet_id, device_id=device_id)
+        self._save_cabinet_annotations(cabinet_id, remark, pin_remarks, text_color)
         return cabinet_id
 
     def _ensure_cabinet_device(self, cabinet_id, device_id=None):
@@ -676,6 +1619,14 @@ class Database:
         if device_id:
             dev = self.get_device_full(device_id)
             if dev and dev.get("category") == "cabinet":
+                previous = part_row["device_id"]
+                if previous and previous != device_id:
+                    schema = "glib" if self._is_global(previous) else "main"
+                    connectors = self.conn.execute(
+                        f"SELECT id FROM {schema}.connectors WHERE device_id=?",
+                        (previous,)).fetchall()
+                    for connector in connectors:
+                        self._clear_cabinet_connector_refs(connector["id"], cabinet_id)
                 self.conn.execute(
                     "UPDATE project_parts SET device_id=? WHERE id=?",
                     (device_id, part_row["id"]))
@@ -731,10 +1682,11 @@ class Database:
             "AND link_cabinet_id=? LIMIT 1", (cabinet_id, cabinet_id)).fetchone()
         if row is None:
             self.create_project_part(cab["name"], cabinet_id, "cabinet",
-                                     kind="cabinet", link_cabinet_id=cabinet_id)
+                                     kind="cabinet", link_cabinet_id=cabinet_id,
+                                     remark=cab.get("remark") or "")
 
     def update_cabinet(self, cabinet_id, name=None, code=None, remark=None, attrs=None,
-                       symbol=None, device_id=None):
+                       symbol=None, device_id=None, pin_remarks=None, text_color=None):
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -750,14 +1702,10 @@ class Database:
             sql = "UPDATE cabinets SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE id=?"
             self.conn.execute(sql, list(fields.values()) + [cabinet_id])
             self.conn.commit()
-        if device_id is not None:
-            self.conn.execute(
-                "UPDATE project_parts SET device_id=? WHERE kind='cabinet' "
-                "AND cabinet_id=? AND link_cabinet_id=?",
-                (device_id, cabinet_id, cabinet_id))
-            self.conn.commit()
         self._ensure_cabinet_assets(cabinet_id)
-        self._ensure_cabinet_device(cabinet_id)
+        self._ensure_cabinet_device(cabinet_id, device_id=device_id)
+        if any(value is not None for value in (remark, pin_remarks, text_color, device_id)):
+            self._save_cabinet_annotations(cabinet_id, remark, pin_remarks, text_color)
         if name is not None:
             self.conn.execute(
                 "UPDATE project_parts SET name=? WHERE kind='cabinet' AND cabinet_id=? "
@@ -771,6 +1719,24 @@ class Database:
                 "GROUP BY device_id HAVING COUNT(*)=1)",
                 (name, name, cabinet_id, cabinet_id))
             self.conn.commit()
+
+    def _save_cabinet_annotations(self, cabinet_id, remark, pin_remarks, text_color):
+        body = self.get_cabinet_body_part(cabinet_id)
+        if body is None:
+            return
+        with self.conn:
+            if remark is not None:
+                self.conn.execute(
+                    "UPDATE project_parts SET remark=? WHERE kind='cabinet' AND link_cabinet_id=?",
+                    (remark, cabinet_id))
+            if pin_remarks is not None:
+                self.conn.execute(
+                    "UPDATE project_parts SET pin_remarks=? WHERE id=?",
+                    (json.dumps(decode_point_remarks(pin_remarks), ensure_ascii=False), body["id"]))
+            if text_color is not None:
+                self.conn.execute("UPDATE project_parts SET text_color=? WHERE id=?",
+                                  (text_color, body["id"]))
+            self._snapshot_project_device_if_needed(body["device_id"])
 
     def delete_cabinet(self, cabinet_id):
         """删除柜子：只清理项目侧数据（零部件、柜本体引用、分界线与图纸文件夹）。
@@ -821,19 +1787,44 @@ class Database:
                               (self.PROJECT_MODE_KEY, "cabinet"))
         self.conn.commit()
 
-    def get_cabinet_body_device_id(self, cabinet_id):
-        """柜本体在设备库中关联的柜体设备 id（柜子引用零部件据此展示点位）。"""
+    def get_cabinet_body_part(self, cabinet_id):
         row = self.conn.execute(
-            "SELECT device_id FROM project_parts WHERE kind='cabinet' "
+            "SELECT * FROM project_parts WHERE kind='cabinet' "
             "AND cabinet_id=? AND link_cabinet_id=? LIMIT 1",
             (cabinet_id, cabinet_id)).fetchone()
-        return row["device_id"] if row else None
+        return dict(row) if row else None
+
+    def get_cabinet_body_device_id(self, cabinet_id):
+        """柜本体在设备库中关联的柜体设备 id（柜子引用零部件据此展示点位）。"""
+        return (self.get_cabinet_body_part(cabinet_id) or {}).get("device_id")
+
+    def list_cabinet_drawing_parts(self, cabinet_id):
+        """开孔图与柜内布局共用的柜内清单。柜本体的插头用负 ID 区分项目零件。"""
+        if cabinet_id is None:
+            return []
+        parts = self.list_project_parts(cabinet_id=cabinet_id, mounting="cabinet")
+        body = self.get_cabinet_body_part(cabinet_id) or {}
+        parts = [part for part in parts if part["id"] != body.get("id")]
+        device_id = body.get("device_id")
+        if not device_id:
+            return parts
+        schema = "glib" if self._is_global(device_id) else "main"
+        for index, connector in enumerate(self.conn.execute(
+            f"SELECT id, plug_no, model FROM {schema}.connectors "
+            "WHERE device_id=? ORDER BY sort_order, id", (device_id,)), 1):
+            name = i18n.trf("{cab} · 插头 {plug}", cab=body.get("name") or "",
+                            plug=connector["plug_no"] or index)
+            parts.append({"id": -int(connector["id"]), "category": "cabinet_connector",
+                          "name": name, "device_name": connector["model"] or "",
+                          "connector_id": connector["id"], "cabinet_id": cabinet_id})
+        return parts
 
     # ---------- 项目零部件（按柜子 + 柜内/柜外组织） ----------
     def list_project_parts(self, cabinet_id=None, mounting=None, search=""):
         """返回项目零部件（含设备型号/类别、所属柜子名、引用的柜子名，若指定了 connector 也带插头型号）。"""
         sql = ("SELECT p.*, d.part_number AS part_number, d.category AS category, "
-               "d.name AS device_name, c.name AS cabinet_name, lc.name AS link_cabinet_name, "
+               "d.name AS device_name, d.subcategory AS subcategory, "
+               "c.name AS cabinet_name, lc.name AS link_cabinet_name, "
                "conn.model AS conn_model "
                "FROM project_parts p "
                f"LEFT JOIN {_ALL_DEVICES_SQL} d ON p.device_id = d.id "
@@ -869,59 +1860,139 @@ class Database:
             (part_id,)).fetchone()
         return dict(row) if row else None
 
+    def project_part_name_exists(self, name, exclude_id=None):
+        """工程内是否已有同名零部件（忽略大小写与首尾空格）。
+
+        返回匹配到的 id；不存在返回 None。重名拦截在 UI 与数据层双重生效。
+        """
+        text = str(name or "").strip()
+        if not text:
+            return None
+        if exclude_id is None:
+            row = self.conn.execute(
+                "SELECT id FROM project_parts WHERE TRIM(name)=? COLLATE NOCASE "
+                "LIMIT 1", (text,)).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT id FROM project_parts WHERE TRIM(name)=? COLLATE NOCASE "
+                "AND id<>? LIMIT 1", (text, exclude_id)).fetchone()
+        return row["id"] if row else None
+
     def create_project_part(self, name, cabinet_id=None, mounting="cabinet", device_id=None,
                             kind="device", link_cabinet_id=None, remark="", connector_id=None,
-                            part_folder_id=None, quantity=None):
+                            part_folder_id=None, quantity=None, pin_remarks=None, text_color=""):
+        name = str(name or "").strip()
+        # 柜子引用柜子：被引用的柜子本身已有一条同名“柜本体”零部件，
+        # 这里允许引用条目沿用柜名，不按普通零部件做重名拦截。
+        if not (kind == "cabinet" and link_cabinet_id is not None):
+            exists = self.project_part_name_exists(name)
+            if exists is not None:
+                raise ValueError(i18n.trf("工程中已存在同名元件标识“{name}”，请更换名称。",
+                                          name=name))
         n = self.conn.execute(
             "SELECT COUNT(*) c FROM project_parts WHERE cabinet_id IS ? AND mounting IS ?",
             (cabinet_id, mounting)).fetchone()["c"]
         cur = self.conn.execute(
             "INSERT INTO project_parts(name, kind, device_id, cabinet_id, link_cabinet_id, "
-            "mounting, remark, sort_order, connector_id, part_folder_id, quantity) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "mounting, remark, sort_order, connector_id, part_folder_id, quantity, pin_remarks, "
+            "text_color) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (name, kind, device_id, cabinet_id, link_cabinet_id, mounting, remark, n,
-             connector_id, part_folder_id, quantity))
+             connector_id, part_folder_id, quantity,
+             json.dumps(decode_point_remarks(pin_remarks), ensure_ascii=False), text_color or ""))
+        self._snapshot_project_device_if_needed(device_id)
         self.conn.commit()
         return cur.lastrowid
 
     def update_project_part(self, part_id, **fields):
         keys = [k for k in fields if k in ("name", "kind", "device_id", "cabinet_id",
                                            "link_cabinet_id", "mounting", "remark",
-                                           "connector_id", "part_folder_id", "quantity")]
+                                           "connector_id", "part_folder_id", "quantity", "pin_remarks",
+                                           "text_color")]
         if not keys:
             return
+        if "name" in fields:
+            new_name = str(fields["name"] or "").strip()
+            exists = self.project_part_name_exists(new_name, exclude_id=part_id)
+            if exists is not None:
+                raise ValueError(i18n.trf("工程中已存在同名元件标识“{name}”，请更换名称。",
+                                          name=new_name))
+            fields["name"] = new_name
+        if "pin_remarks" in fields:
+            fields["pin_remarks"] = json.dumps(decode_point_remarks(fields["pin_remarks"]),
+                                               ensure_ascii=False)
+        if "text_color" in fields:
+            fields["text_color"] = fields["text_color"] or ""
         sql = "UPDATE project_parts SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
         self.conn.execute(sql, [fields[k] for k in keys] + [part_id])
+        self._snapshot_project_device_if_needed(fields.get("device_id"))
         self.conn.commit()
+
+    def _purge_cabinet_part_refs(self, part_id=None):
+        """清理指定元件的柜内放置与孔位关联，或清理旧工程里的孤立引用。"""
+        layout_table = "cabinet_layout_items"
+        hole_table = "cabinet_holes"
+        layout_columns = self._columns(layout_table)
+        hole_columns = self._columns(hole_table)
+        parameters = (part_id,) if part_id is not None else ()
+
+        def affected(table):
+            if part_id is not None:
+                return "part_id > 0 AND part_id=?"
+            return ("part_id > 0 AND NOT EXISTS (SELECT 1 FROM project_parts p "
+                    f"WHERE p.id={table}.part_id)")
+
+        if "part_id" in hole_columns:
+            fields = "part_id=0, part_item_id=0" if "part_item_id" in hole_columns else "part_id=0"
+            self.conn.execute(f"UPDATE {hole_table} SET {fields} WHERE {affected(hole_table)}",
+                              parameters)
+        if "part_id" in layout_columns:
+            condition = affected(layout_table)
+            if "part_item_id" in hole_columns:
+                self.conn.execute(
+                    f"UPDATE {hole_table} SET part_item_id=0 WHERE part_item_id IN "
+                    f"(SELECT id FROM {layout_table} WHERE {condition})", parameters)
+            self.conn.execute(f"DELETE FROM {layout_table} WHERE {condition}", parameters)
 
     def delete_project_part(self, part_id):
         """删除零部件，并清理所有页面中引用它的元素与相关连线。"""
-        for row in self.conn.execute("SELECT id, elements, wires FROM pages").fetchall():
-            try:
-                elements = json.loads(row["elements"] or "[]")
-                wires = json.loads(row["wires"] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                continue
-            gone = {e.get("uid") for e in elements if e.get("part_id") == part_id}
-            if not gone:
-                continue
-            elements = [e for e in elements if e.get("part_id") != part_id]
+        with self.conn:
+            for row in self.conn.execute("SELECT id, elements, wires FROM pages").fetchall():
+                try:
+                    elements = json.loads(row["elements"] or "[]")
+                    wires = json.loads(row["wires"] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                gone = {e.get("uid") for e in elements if e.get("part_id") == part_id}
+                if not gone:
+                    continue
+                elements = [e for e in elements if e.get("part_id") != part_id]
 
-            def _el(w):
-                ref = w.get("a") if isinstance(w.get("a"), dict) else {}
-                ref2 = w.get("b") if isinstance(w.get("b"), dict) else {}
-                return ref.get("el"), ref2.get("el")
-
-            wires = [w for w in wires
-                     if not (set(_el(w)) & gone)]
-            self.conn.execute("UPDATE pages SET elements=?, wires=? WHERE id=?",
-                              (json.dumps(elements, ensure_ascii=False),
-                               json.dumps(wires, ensure_ascii=False), row["id"]))
-        self.conn.execute("DELETE FROM project_parts WHERE id=?", (part_id,))
-        self.conn.commit()
+                preserved = []
+                for wire in wires:
+                    ends = [key for key in ("a", "b")
+                            if (wire.get(key) or {}).get("el") in gone]
+                    if ends and wire.get("aux_base"):
+                        continue
+                    geometry = wire.get("_geom") or wire.get("points") or []
+                    if ends and geometry:
+                        start = int("a" not in ends and bool(wire.get("a")) and bool(wire.get("_geom")))
+                        stop = -1 if "b" not in ends and wire.get("b") and wire.get("_geom") else None
+                        wire["points"] = geometry[start:stop]
+                    for key in ends:
+                        wire[key] = None
+                        for field in ("end_conn", "end_conn_pos"):
+                            if isinstance(wire.get(field), dict):
+                                wire[field].pop(key, None)
+                    preserved.append(wire)
+                wires = preserved
+                self.conn.execute("UPDATE pages SET elements=?, wires=? WHERE id=?",
+                                  (json.dumps(elements, ensure_ascii=False),
+                                   json.dumps(wires, ensure_ascii=False), row["id"]))
+            self._purge_cabinet_part_refs(part_id)
+            self.conn.execute("DELETE FROM project_parts WHERE id=?", (part_id,))
 
     def get_part_context(self, part_id):
-        """返回 (part, device_full)。柜子类零部件 device 为 None。
+        """返回 (part, device_full)，柜子引用共用被引用柜子的备注。
 
         端子排零部件（quantity 非空）不复制设备到项目设备库：这里按数量把
         设备库中的 1 片端子展开成 1..N 个虚拟端子序号（负 id，不会与真实库 id 冲突），
@@ -930,6 +2001,16 @@ class Database:
         part = self.get_project_part(part_id)
         if part is None:
             return None, None
+        if part.get("kind") == "cabinet" and (cabinet_id := part.get("link_cabinet_id")):
+            cabinet = self.get_cabinet(cabinet_id)
+            if cabinet is not None:
+                part["remark"] = cabinet.get("remark") or ""
+            if part.get("cabinet_id") != cabinet_id:
+                body = self.get_cabinet_body_part(cabinet_id)
+                if body is not None:
+                    part["pin_remarks"] = body["pin_remarks"]
+                    part["text_color"] = body["text_color"]
+                    part["device_id"] = body["device_id"]
         dev = self.get_device_full(part["device_id"]) if part.get("device_id") else None
         if dev is not None:
             dev = self.expand_terminal_block(part, dev)
@@ -993,8 +2074,14 @@ class Database:
                     if dev is None:
                         continue
                     mount = dev.get("mounting", "cabinet")
+                    base_name = dev["name"]
+                    part_name = base_name
+                    suffix = 2
+                    while self.project_part_name_exists(part_name):
+                        part_name = f"{base_name} {suffix}"
+                        suffix += 1
                     e["part_id"] = self.create_project_part(
-                        dev["name"], first, mount, device_id=dev["id"])
+                        part_name, first, mount, device_id=dev["id"])
                     changed = True
             if changed:
                 self.conn.execute("UPDATE pages SET elements=? WHERE id=?",
@@ -1009,19 +2096,19 @@ class Database:
             "WHERE d.page_id=? ORDER BY d.sort_order, d.id", (page_id,)).fetchall()
         return [dict(r) for r in rows]
 
-    def add_page_divider(self, page_id, cabinet_id=None, label="", y_pct=50.0,
-                         inside_side="bottom"):
+    def add_page_divider(self, page_id, cabinet_id=None, label="", y_pct=65.0,
+                         inside_side="top", color=""):
         n = self.conn.execute(
             "SELECT COUNT(*) c FROM page_dividers WHERE page_id=?", (page_id,)).fetchone()["c"]
         cur = self.conn.execute(
             "INSERT INTO page_dividers(page_id, cabinet_id, label, y_pct, inside_side, "
-            "sort_order) VALUES(?,?,?,?,?,?)",
-            (page_id, cabinet_id, label, float(y_pct), inside_side, n))
+            "color, sort_order) VALUES(?,?,?,?,?,?,?)",
+            (page_id, cabinet_id, label, float(y_pct), inside_side, color, n))
         self.conn.commit()
         return cur.lastrowid
 
     def update_page_divider(self, divider_id, **fields):
-        keys = [k for k in fields if k in ("cabinet_id", "label", "y_pct", "inside_side")]
+        keys = [k for k in fields if k in ("cabinet_id", "label", "y_pct", "inside_side", "color")]
         if not keys:
             return
         sql = "UPDATE page_dividers SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
@@ -1106,21 +2193,26 @@ class Database:
         self.conn.commit()
 
     # ---------- 设备库（纯设备，不分柜内柜外；通用库 + 项目库两层） ----------
-    def list_devices(self, search="", scope=None):
+    def list_devices(self, search="", scope=None, *, summary=False):
         """列出设备（通用库 + 项目库合并）；scope 可筛选 'global' / 'project'。"""
         kw = f"%{search.strip()}%"
         queries = []
+        # UNION ALL 按列位置对齐，旧库通过 ALTER TABLE 补过字段，物理列顺序可能不同。
+        columns = "id, name, part_number, category, subcategory"
+        if not summary:
+            columns += (", remark, symbol, symbol_variant, connector_symbols, "
+                        "layout_w, layout_h, layout_d, layout_rot")
         if scope in (None, "global"):
             queries.append(
-                "SELECT *, 'global' AS scope FROM glib.devices "
+                f"SELECT {columns}, 'global' AS scope FROM glib.devices "
                 "WHERE name LIKE :kw OR part_number LIKE :kw")
         if scope in (None, "project"):
             queries.append(
-                "SELECT *, 'project' AS scope FROM main.devices "
+                f"SELECT {columns}, 'project' AS scope FROM main.devices "
                 "WHERE name LIKE :kw OR part_number LIKE :kw")
         if not queries:
             return []
-        sql = " UNION ALL ".join(queries) + " ORDER BY category, name"
+        sql = " UNION ALL ".join(queries) + " ORDER BY category, subcategory, name"
         return [dict(r) for r in self.conn.execute(sql, {"kw": kw})]
 
     def get_device_full(self, device_id):
@@ -1148,24 +2240,74 @@ class Database:
         return dev
 
     def create_device(self, category, name, part_number="", remark="", symbol_variant="simple",
-                      scope="project"):
-        """新建设备；scope='global' 存入通用设备库（跨项目共享）。"""
+                      scope="project", layout_w=0, layout_h=0, layout_d=0,
+                      layout_rot=0, subcategory="", *, initialize_pins=False):
+        """新建设备；手动新建时可同时生成插头与引脚。"""
         p = "glib" if scope == "global" else "main"
-        cur = self.conn.execute(
-            f"INSERT INTO {p}.devices(category, name, part_number, remark, symbol_variant) "
-            "VALUES(?,?,?,?,?)",
-            (category, name, part_number, remark, symbol_variant))
-        self.conn.commit()
-        return cur.lastrowid
+        template = None
+        if initialize_pins:
+            from .device_templates import DEVICE_TEMPLATES
+            variant = "terminal" if category == "terminal" else resolve_variant(category, symbol_variant)
+            template = DEVICE_TEMPLATES[variant]
+        with self.conn:
+            if p == "glib":
+                self._persist_global_category(category)
+            device_id = self.conn.execute(
+                f"INSERT INTO {p}.devices(category, subcategory, name, part_number, remark, "
+                "symbol_variant, layout_w, layout_h, layout_d, layout_rot, symbol) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (category, subcategory, name, part_number, remark, symbol_variant,
+                 layout_w, layout_h, layout_d, layout_rot, "")).lastrowid
+            if template is not None:
+                self._apply_device_template(p, device_id, template,
+                                            name if category == "terminal" else "")
+        return device_id
+
+    def _apply_device_template(self, schema, device_id, template, terminal_name):
+        """新建时复制符号和点位布局，并在同一事务中重绑定点位。"""
+        refs = {"devices": {}, "connectors": {}, "pins": {}, "attachments": {}}
+        connector_symbols = {}
+        for index, connector in enumerate(template["connectors"]):
+            connector_id = self.conn.execute(
+                f"INSERT INTO {schema}.connectors(device_id, model, plug_no, sort_order) "
+                "VALUES(?,?,?,?)",
+                (device_id, terminal_name, terminal_name or connector["number"], index)).lastrowid
+            refs["connectors"][connector["id"]] = connector_id
+            for pin_index, (old_pin_id, number) in enumerate(connector["pins"]):
+                refs["pins"][old_pin_id] = self.conn.execute(
+                    f"INSERT INTO {schema}.pins(connector_id, number, sort_order) VALUES(?,?,?)",
+                    (connector_id, number, pin_index)).lastrowid
+            if connector["symbol"]:
+                connector_symbols[connector_id] = connector["symbol"]
+        for connector_id, symbol in connector_symbols.items():
+            self.conn.execute(f"UPDATE {schema}.connectors SET symbol=? WHERE id=?",
+                              (json.dumps(self._remap_snapshot_refs(symbol, refs), ensure_ascii=False),
+                               connector_id))
+        if template["symbol"]:
+            symbol = self._remap_snapshot_refs(template["symbol"], refs)
+            self.conn.execute(f"UPDATE {schema}.devices SET symbol=? WHERE id=?",
+                              (json.dumps(symbol, ensure_ascii=False), device_id))
 
     def update_device(self, device_id, **fields):
         p = "glib" if self._is_global(device_id) else "main"
-        keys = [k for k in fields if k in ("category", "name", "part_number", "remark", "symbol_variant")]
+        keys = [k for k in fields if k in ("category", "subcategory", "name", "part_number",
+                                           "remark", "symbol_variant", "layout_w", "layout_h",
+                                           "layout_d", "layout_rot")]
         if not keys:
             return
+        if "name" in keys:
+            name = fields["name"]
+            self.conn.execute(
+                f"UPDATE {p}.connectors SET model=?, plug_no=? WHERE device_id=? "
+                f"AND EXISTS (SELECT 1 FROM {p}.devices d WHERE d.id=? AND d.category='terminal' "
+                f"AND d.name={p}.connectors.model AND d.name={p}.connectors.plug_no) "
+                f"AND (SELECT COUNT(*) FROM {p}.connectors WHERE device_id=?)=1",
+                (name, name, device_id, device_id, device_id))
         sql = f"UPDATE {p}.devices SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
-        self.conn.execute(sql, [fields[k] for k in keys] + [device_id])
-        self.conn.commit()
+        with self.conn:
+            if p == "glib" and "category" in keys:
+                self._persist_global_category(fields["category"])
+            self.conn.execute(sql, [fields[k] for k in keys] + [device_id])
 
     def update_device_symbol(self, device_id, symbol):
         """symbol 为 dict；传 None 表示恢复自动布局。"""
@@ -1177,6 +2319,7 @@ class Database:
     def delete_device(self, device_id):
         p = "glib" if self._is_global(device_id) else "main"
         for c in self.conn.execute(f"SELECT id FROM {p}.connectors WHERE device_id=?", (device_id,)):
+            self._clear_cabinet_connector_refs(c["id"])
             self.conn.execute(f"DELETE FROM {p}.pins WHERE connector_id=?", (c["id"],))
         self.conn.execute(f"DELETE FROM {p}.connectors WHERE device_id=?", (device_id,))
         self.conn.execute(f"DELETE FROM {p}.attachments WHERE device_id=?", (device_id,))
@@ -1201,22 +2344,180 @@ class Database:
             (name, exclude_id if exclude_id is not None else -1)).fetchone()
         return dict(row) if row else None
 
-    def copy_device(self, device_id):
+    def copy_device(self, device_id, name=None):
         full = self.get_device_full(device_id)
         if full is None:
             return None
-        scope = "global" if self._is_global(device_id) else "project"
-        new_id = self.create_device(full["category"], full["name"] + " 副本",
-                                    full["part_number"], full["remark"],
-                                    full.get("symbol_variant", "auto"), scope=scope)
-        for conn in full["connectors"]:
-            cid = self.add_connector(new_id, conn["model"], allow_extra=True)
-            for p in conn["pins"]:
-                self.add_pin(cid, p["number"], p["name"], p["description"],
-                             p.get("definition", ""))
-        for a in full["attachments"]:
+        scope = self.device_scope(device_id)
+        return self.copy_device_to_library(
+            device_id, scope, name or self.unique_copy_name(full["name"], scope))
+
+    def device_name_in_scope(self, name, scope, exclude_id=None):
+        """目标库里是否已有同名设备（只看目标库，用于复制冲突判断）。"""
+        name = (name or "").strip()
+        if not name:
+            return None
+        p = "glib" if scope == "global" else "main"
+        row = self.conn.execute(
+            f"SELECT id, name FROM {p}.devices WHERE name=? AND id<>? LIMIT 1",
+            (name, exclude_id if exclude_id is not None else -1)).fetchone()
+        return dict(row) if row else None
+
+    def unique_copy_name(self, base, scope, *, across_libraries=False):
+        """按目标库的已有名称生成可用副本名。"""
+        base = (base or "").strip() or i18n.tr("未命名设备")
+
+        def available(name):
+            return (self.device_name_in_scope(name, scope) is None
+                    and (not across_libraries or self.other_library_device(name, scope) is None))
+
+        if available(base):
+            return base
+        candidate = i18n.trf("{name}-副本", name=base)
+        number = 2
+        while not available(candidate):
+            candidate = i18n.trf("{name}-副本{n}", name=base, n=number)
+            number += 1
+        return candidate
+
+    def library_ready(self, scope):
+        """目标库是否可写：通用库文件存在、可写且已建表；项目库始终可用。"""
+        if scope != "global":
+            return True
+        try:
+            self.conn.execute("SELECT 1 FROM glib.devices LIMIT 1").fetchone()
+        except sqlite3.DatabaseError:
+            return False
+        path = global_library_path()
+        return bool(path) and os.path.isfile(path) and os.access(path, os.W_OK)
+
+    def _register_custom_category(self, key, label, scope):
+        """确保目标库认识自定义类型；返回目标库里应写入的类型 key。"""
+        key = str(key or "")
+        label = str(label or "").strip()
+        if not key or not label:
+            return key
+        if scope == "project":
+            try:
+                nk, _nl = self.add_custom_category(label)
+                return nk
+            except Exception:
+                return key
+        data = self._read_global_custom_categories()
+        if key in data:
+            return key
+        for k, v in data.items():
+            if v == label:
+                return k
+        data[key] = label
+        try:
+            self._write_global_custom_categories(data)
+        except sqlite3.DatabaseError:
+            pass
+        return key
+
+    def copy_device_to_library(self, device_id, target_scope, name=None, *, subcategory=None,
+                               category=None):
+        """把设备完整复制到指定设备库，返回新设备 id。
+
+        复制内容：设备字段与符号、连接器（model/model_wire/plug_no/符号/图片）、
+        引脚（number/name/description/definition）、附件、自定义类型映射。
+        目标库同名会被拒绝（由调用方先用 unique_copy_name 生成可用名）。
+        """
+        full = self.get_device_full(device_id)
+        if full is None:
+            raise ValueError(i18n.tr("源设备不存在，可能已被删除。"))
+        target = "global" if target_scope == "global" else "project"
+        if not self.library_ready(target):
+            raise ValueError(i18n.tr("目标设备库不可用（文件不存在或只读）。"))
+        new_name = (name or full.get("name") or "").strip()
+        if not new_name:
+            raise ValueError(i18n.tr("设备名称为空，无法复制。"))
+        if self.device_name_in_scope(new_name, target) is not None:
+            raise ValueError(i18n.trf("目标库已存在同名设备“{name}”。", name=new_name))
+        cat = str(full.get("category") or "other")
+        variant = full.get("symbol_variant") or "auto"
+        custom = dict(self._read_global_custom_categories())
+        custom.update(self._read_custom_categories())
+        if category is not None:
+            variant = "terminal" if cat == "terminal" else resolve_variant(cat, variant)
+            cat = category
+        elif cat in custom and target != self.device_scope(device_id):
+            cat = self._register_custom_category(cat, custom[cat], target)
+        # 先读附件，读不到就不产生半成品
+        attachments = []
+        for a in full.get("attachments") or []:
             fn, blob = self.get_attachment(a["id"])
-            self.add_attachment(new_id, fn, blob)
+            if not fn:
+                raise ValueError(i18n.trf("附件“{name}”读取失败，已取消复制。",
+                                          name=a.get("filename") or "?"))
+            attachments.append((a["id"], fn, blob or b""))
+        try:
+            new_id = self.create_device(cat, new_name, full.get("part_number") or "",
+                                        full.get("remark") or "",
+                                        variant,
+                                        scope=target,
+                                        layout_w=full.get("layout_w") or 0,
+                                        layout_h=full.get("layout_h") or 0,
+                                        layout_d=full.get("layout_d") or 0,
+                                        layout_rot=full.get("layout_rot") or 0,
+                                        subcategory=(full.get("subcategory") or "")
+                                        if subcategory is None else subcategory)
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower():
+                raise ValueError(i18n.tr("目标设备库只读，无法写入。"))
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(i18n.trf("目标设备库写入失败：{err}", err=str(exc)))
+        try:
+            refs = {"devices": {device_id: new_id}, "connectors": {}, "pins": {}, "attachments": {}}
+            connector_symbols = {}
+            fixed = has_fixed_terminal_connector(full)
+            for conn in full.get("connectors") or []:
+                cid = self.add_connector(
+                    new_id, new_name if fixed else conn.get("model") or "",
+                    conn.get("model_wire") or "", allow_extra=True,
+                    plug_no=new_name if fixed else conn.get("plug_no", ""))
+                refs["connectors"][conn["id"]] = cid
+                sym = conn.get("symbol") or ""
+                if sym:
+                    try:
+                        obj = json.loads(sym) if isinstance(sym, str) else sym
+                        if isinstance(obj, dict):
+                            connector_symbols[cid] = obj
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                img = self.get_connector_image(conn["id"])
+                if img:
+                    self.set_connector_image(cid, img)
+                for pin in conn.get("pins") or []:
+                    refs["pins"][pin["id"]] = self.add_pin(
+                        cid, pin.get("number") or "", pin.get("name") or "",
+                        pin.get("description") or "", pin.get("definition") or "",
+                        pin.get("remark") or "")
+            for aid, fn, blob in attachments:
+                refs["attachments"][aid] = self.add_attachment(new_id, fn, blob)
+            for cid, symbol in connector_symbols.items():
+                self.set_connector_symbol(cid, self._remap_snapshot_refs(symbol, refs))
+            if isinstance(full.get("symbol"), dict):
+                self.update_device_symbol(new_id, self._remap_snapshot_refs(full["symbol"], refs))
+            legacy = full.get("connector_symbols")
+            if legacy:
+                try:
+                    decoded = json.loads(legacy)
+                except (ValueError, TypeError):
+                    decoded = None
+                if isinstance(decoded, dict):
+                    legacy = json.dumps(self._remap_snapshot_refs(
+                        {"connector_symbols": decoded}, refs)["connector_symbols"], ensure_ascii=False)
+                schema = "glib" if target == "global" else "main"
+                with self.conn:
+                    self.conn.execute(f"UPDATE {schema}.devices SET connector_symbols=? WHERE id=?",
+                                      (legacy, new_id))
+        except Exception:
+            # 复制失败不留半成品
+            self.delete_device(new_id)
+            raise
         return new_id
 
     # ---------- 设备库导入 / 导出（.oclib 共享文件） ----------
@@ -1237,12 +2538,15 @@ class Database:
     def export_library_payload(self, scopes=("global", "project"), device_ids=None):
         """构造 .oclib 的 JSON 内容（不落盘）；device_ids=None 表示整库。"""
         wanted = None if device_ids is None else {int(x) for x in device_ids}
+        categories = dict(self._read_global_custom_categories())
+        categories.update(self._read_custom_categories())
         payload = {
             "format": self.LIBRARY_FORMAT,
             "version": 1,
             "app": "OrangeCircuit",
             "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "categories": self._read_custom_categories(),
+            # 与软件分类树使用同一份映射：通用库 + 当前工程自定义类型。
+            "categories": categories,
             "devices": [],
         }
         for scope in scopes:
@@ -1266,6 +2570,7 @@ class Database:
                             "name": p.get("name", ""),
                             "description": p.get("description", ""),
                             "definition": p.get("definition", ""),
+                            "remark": p.get("remark", ""),
                             "pin_id": p["id"],
                         } for p in c.get("pins", [])],
                         "connector_id": c["id"],
@@ -1279,10 +2584,15 @@ class Database:
                 payload["devices"].append({
                     "scope": scope,
                     "category": full.get("category", "other"),
+                    "subcategory": full.get("subcategory") or "",
                     "name": full.get("name", ""),
                     "part_number": full.get("part_number", ""),
                     "remark": full.get("remark", ""),
                     "symbol_variant": full.get("symbol_variant", "auto"),
+                    "layout_w": full.get("layout_w") or 0,
+                    "layout_h": full.get("layout_h") or 0,
+                    "layout_d": full.get("layout_d") or 0,
+                    "layout_rot": full.get("layout_rot") or 0,
                     "symbol": full.get("symbol"),
                     "connectors": conns,
                     "attachments": atts,
@@ -1290,21 +2600,31 @@ class Database:
         return payload
 
     def import_library(self, path, conflict="skip"):
-        """导入 .oclib 设备库文件。
+        """导入设备库文件（.oclib JSON，或整库原样导出的 .ocdb SQLite）。
 
         conflict: skip=跳过同名 / overwrite=覆盖同名 / rename=自动改名后导入。
         scope 按文件里记录的值写回（通用库 / 当前项目库）。
         返回 {"added","replaced","skipped","failed"} 统计。
         """
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw[:16] == SQLITE_MAGIC:
+            payload = library_payload_from_sqlite(raw)
+        else:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                payload = None
         if not isinstance(payload, dict) or payload.get("format") != self.LIBRARY_FORMAT:
-            raise ValueError(i18n.tr("不是有效的设备库文件（.oclib）。"))
+            raise ValueError(i18n.tr("不是有效的设备库文件（.oclib / .ocdb）。"))
         # 自定义设备类型：按名称映射到当前工程已有的类型（没有则新建）
+        global_keys = {item.get("category") for item in payload.get("devices") or []
+                       if isinstance(item, dict) and item.get("scope") == "global"}
         cat_map = {}
         for key, label in (payload.get("categories") or {}).items():
             try:
-                nk, _nl = self.add_custom_category(label)
+                scope = "global" if key in global_keys else "project"
+                nk, _nl = self.add_custom_category(label, scope=scope)
                 cat_map[key] = nk
             except Exception:
                 continue
@@ -1333,15 +2653,23 @@ class Database:
                 did = self.create_device(
                     cat, name, str(item.get("part_number") or ""),
                     str(item.get("remark") or ""),
-                    str(item.get("symbol_variant") or "auto"), scope=scope)
-                sym = item.get("symbol")
-                if isinstance(sym, dict):
-                    self.update_device_symbol(did, sym)
-                elif isinstance(sym, str) and sym.strip():
+                    str(item.get("symbol_variant") or "auto"), scope=scope,
+                    layout_w=float(item.get("layout_w") or 0),
+                    layout_h=float(item.get("layout_h") or 0),
+                    layout_d=float(item.get("layout_d") or 0),
+                    layout_rot=float(item.get("layout_rot") or 0),
+                    subcategory=str(item.get("subcategory") or ""))
+                def read_symbol(value):
+                    if isinstance(value, dict):
+                        return value
                     try:
-                        self.update_device_symbol(did, json.loads(sym))
+                        parsed = json.loads(value) if isinstance(value, str) else None
                     except (json.JSONDecodeError, TypeError):
-                        pass
+                        return None
+                    return parsed if isinstance(parsed, dict) else None
+
+                refs = {"devices": {}, "connectors": {}, "pins": {}, "attachments": {}}
+                connector_symbols = {}
                 for c in item.get("connectors") or []:
                     if not isinstance(c, dict):
                         continue
@@ -1349,14 +2677,12 @@ class Database:
                         did, str(c.get("model") or ""),
                         str(c.get("model_wire") or ""), allow_extra=True,
                         plug_no=str(c.get("plug_no") or "") or None)
-                    raw = c.get("symbol")
-                    if isinstance(raw, dict):
-                        self.set_connector_symbol(cid, raw)
-                    elif isinstance(raw, str) and raw.strip():
-                        try:
-                            self.set_connector_symbol(cid, json.loads(raw))
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    old_connector = str(c.get("connector_id") or "")
+                    if old_connector.isdecimal():
+                        refs["connectors"][int(old_connector)] = cid
+                    symbol = read_symbol(c.get("symbol"))
+                    if symbol is not None:
+                        connector_symbols[cid] = symbol
                     if c.get("image_b64"):
                         try:
                             self.set_connector_image(
@@ -1366,10 +2692,19 @@ class Database:
                     for p in c.get("pins") or []:
                         if not isinstance(p, dict):
                             continue
-                        self.add_pin(cid, str(p.get("number") or ""),
-                                     str(p.get("name") or ""),
-                                     str(p.get("description") or ""),
-                                     str(p.get("definition") or ""))
+                        pin = self.add_pin(cid, str(p.get("number") or ""),
+                                           str(p.get("name") or ""),
+                                           str(p.get("description") or ""),
+                                           str(p.get("definition") or ""),
+                                           str(p.get("remark") or ""))
+                        old_pin = str(p.get("pin_id") or "")
+                        if old_pin.isdecimal():
+                            refs["pins"][int(old_pin)] = pin
+                for cid, symbol in connector_symbols.items():
+                    self.set_connector_symbol(cid, self._remap_snapshot_refs(symbol, refs))
+                symbol = read_symbol(item.get("symbol"))
+                if symbol is not None:
+                    self.update_device_symbol(did, self._remap_snapshot_refs(symbol, refs))
                 for a in item.get("attachments") or []:
                     if not isinstance(a, dict) or not a.get("filename"):
                         continue
@@ -1400,24 +2735,21 @@ class Database:
         return name
 
     # ---------- 端子排 ----------
-    def create_terminal_device(self, name="新端子排", part_number="", scope="project"):
+    def create_terminal_device(self, name="新端子排", part_number="", scope="project",
+                               subcategory=""):
         """设备库新建端子排：固定只有 1 个端子序号。
 
         端子序号里配置几个引脚就有几个点位（引脚名同时决定点位标号，
         例如引脚 A/B → 端子 1 的点位为 1A、1B）。多层端子请在引脚名里区分，
         不再单独设置“端子对数”。
         """
-        dev_id = self.create_device("terminal", name or "新端子排", part_number,
-                                    symbol_variant="auto", scope=scope)
-        cid = self.add_connector(dev_id, "端子")
-        for label in ("A", "B"):
-            self.add_pin(cid, label)
-        self.update_device_symbol(dev_id, {"pin_template": json.loads(
-            json.dumps(DEFAULT_PIN_TEMPLATE))})
-        return dev_id
+        return self.create_device("terminal", name or "新端子排", part_number,
+                                  symbol_variant="auto", scope=scope,
+                                  subcategory=subcategory, initialize_pins=True)
 
     def create_terminal_block(self, base_device_id, count, name="", cabinet_id=None,
-                              mounting="cabinet", part_folder_id=None):
+                              mounting="cabinet", part_folder_id=None, remark="", pin_remarks=None,
+                              text_color=""):
         """项目内新建端子排：直接引用设备库中的 1 片端子型号，并按数量展开 1..N。
 
         不在项目设备库中复制新设备（库只保存单个型号供调用）；端子数量保存在
@@ -1429,10 +2761,18 @@ class Database:
         if not (full.get("connectors") or []):
             raise ValueError(i18n.tr("该端子排型号还没有插头与点位，请先在设备库中定义。"))
         count = max(1, int(count))
+        explicit = bool((name or "").strip())
         label = (name or "").strip() or full["name"]
+        if not explicit:
+            base = label
+            suffix = 2
+            while self.project_part_name_exists(label):
+                label = f"{base} {suffix}"
+                suffix += 1
         return self.create_project_part(label, cabinet_id=cabinet_id, mounting=mounting,
                                         device_id=base_device_id, kind="device",
-                                        part_folder_id=part_folder_id, quantity=count)
+                                        part_folder_id=part_folder_id, quantity=count,
+                                        remark=remark, pin_remarks=pin_remarks, text_color=text_color)
 
     # ---------- 插头 ----------
     def add_connector(self, device_id, model="", model_wire="", allow_extra=False,
@@ -1441,9 +2781,10 @@ class Database:
         dev_row = self.conn.execute(
             f"SELECT category, symbol_variant FROM {p}.devices WHERE id=?",
             (device_id,)).fetchone()
-        n = self.conn.execute(
-            f"SELECT COUNT(*) c FROM {p}.connectors WHERE device_id=?",
-            (device_id,)).fetchone()["c"]
+        order = self.conn.execute(
+            f"SELECT COUNT(*) AS count, COALESCE(MAX(sort_order), -1) + 1 AS next_order "
+            f"FROM {p}.connectors WHERE device_id=?", (device_id,)).fetchone()
+        n = order["count"]
         if not allow_extra and dev_row:
             cat = dev_row["category"] or ""
             if cat == "terminal" and n >= 1:
@@ -1458,9 +2799,34 @@ class Database:
         cur = self.conn.execute(
             f"INSERT INTO {p}.connectors(device_id, model, model_wire, plug_no, sort_order) "
             "VALUES(?,?,?,?,?)",
-            (device_id, model, model_wire, plug_no, n))
+            (device_id, model, model_wire, plug_no, order["next_order"]))
         self.conn.commit()
         return cur.lastrowid
+
+    def move_connector(self, device_id, connector_id, step):
+        return self._move_device_rows("connectors", "device_id", device_id, {connector_id}, step)
+
+    def move_pins(self, connector_id, pin_ids, step):
+        return self._move_device_rows("pins", "connector_id", connector_id, set(pin_ids), step)
+
+    def _move_device_rows(self, table, parent_key, parent_id, selected, step):
+        """在同一插头或设备中调整排序，保留每一行的 ID。"""
+        if not selected or step not in (-1, 1):
+            return False
+        schema = "glib" if self._is_global(parent_id) else "main"
+        with self.conn:
+            ids = [row["id"] for row in self.conn.execute(
+                f"SELECT id FROM {schema}.{table} WHERE {parent_key}=? ORDER BY sort_order, id",
+                (parent_id,))]
+            if not selected.issubset(ids) or ids[0 if step < 0 else -1] in selected:
+                return False
+            indexes = range(1, len(ids)) if step < 0 else range(len(ids) - 2, -1, -1)
+            for index in indexes:
+                if ids[index] in selected and ids[index + step] not in selected:
+                    ids[index], ids[index + step] = ids[index + step], ids[index]
+            self.conn.executemany(
+                f"UPDATE {schema}.{table} SET sort_order=? WHERE id=?", enumerate(ids))
+        return True
 
     def update_connector(self, connector_id, model=None, model_wire=None, plug_no=None):
         p = "glib" if self._is_global(connector_id) else "main"
@@ -1522,28 +2888,39 @@ class Database:
                           (data, connector_id))
         self.conn.commit()
 
+    def _clear_cabinet_connector_refs(self, connector_id, cabinet_id=None):
+        where = " AND cabinet_id=?" if cabinet_id is not None else ""
+        params = (-int(connector_id),) if cabinet_id is None else (-int(connector_id), cabinet_id)
+        for table, sql in (
+            ("cabinet_holes", "UPDATE cabinet_holes SET part_id=0 WHERE part_id=?"),
+            ("cabinet_layout_items", "DELETE FROM cabinet_layout_items WHERE part_id=?"),
+        ):
+            if "part_id" in self._columns(table):
+                self.conn.execute(sql + where, params)
+
     def delete_connector(self, connector_id):
         p = "glib" if self._is_global(connector_id) else "main"
+        self._clear_cabinet_connector_refs(connector_id)
         self.conn.execute(f"DELETE FROM {p}.pins WHERE connector_id=?", (connector_id,))
         self.conn.execute(f"DELETE FROM {p}.connectors WHERE id=?", (connector_id,))
         self.conn.commit()
 
     # ---------- 引脚 ----------
-    def add_pin(self, connector_id, number, name="", description="", definition=""):
+    def add_pin(self, connector_id, number, name="", description="", definition="", remark=""):
         p = "glib" if self._is_global(connector_id) else "main"
         n = self.conn.execute(
-            f"SELECT COUNT(*) c FROM {p}.pins WHERE connector_id=?",
+            f"SELECT COALESCE(MAX(sort_order), -1) + 1 c FROM {p}.pins WHERE connector_id=?",
             (connector_id,)).fetchone()["c"]
         cur = self.conn.execute(
             f"INSERT INTO {p}.pins(connector_id, number, name, description, definition, "
-            "sort_order) VALUES(?,?,?,?,?,?)",
-            (connector_id, number, name, description, definition, n))
+            "remark, sort_order) VALUES(?,?,?,?,?,?,?)",
+            (connector_id, number, name, description, definition, remark, n))
         self.conn.commit()
         return cur.lastrowid
 
     def update_pin(self, pin_id, **fields):
         p = "glib" if self._is_global(pin_id) else "main"
-        keys = [k for k in fields if k in ("number", "name", "description", "definition")]
+        keys = [k for k in fields if k in ("number", "name", "description", "definition", "remark")]
         if not keys:
             return
         sql = f"UPDATE {p}.pins SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
@@ -1577,6 +2954,24 @@ class Database:
         p = "glib" if self._is_global(attachment_id) else "main"
         self.conn.execute(f"DELETE FROM {p}.attachments WHERE id=?", (attachment_id,))
         self.conn.commit()
+
+    def device_attachment_id(self, device_id, prefix):
+        """按文件名前缀取设备附件 id（柜内布局图 / STP 网格等）。"""
+        if not device_id:
+            return None
+        p = "glib" if self._is_global(device_id) else "main"
+        row = self.conn.execute(
+            f"SELECT id FROM {p}.attachments WHERE device_id=? AND filename LIKE ? "
+            "ORDER BY id DESC LIMIT 1", (device_id, prefix + "%")).fetchone()
+        return row["id"] if row else None
+
+    def device_layout_depth(self, device_id):
+        if not device_id:
+            return 0.0
+        p = "glib" if self._is_global(device_id) else "main"
+        row = self.conn.execute(
+            f"SELECT layout_d FROM {p}.devices WHERE id=?", (device_id,)).fetchone()
+        return float(row["layout_d"] or 0) if row else 0.0
 
     # ---------- 图片素材库（起始页 / 图纸导航中导入的图形，随工程保存） ----------
     def add_image_asset(self, name, blob):
@@ -1688,9 +3083,27 @@ class Database:
             sql += " AND mounting IS ?"
             args.append(mounting)
         sql += " ORDER BY sort_order, id"
-        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+        folders = [dict(row) for row in self.conn.execute(sql, args)]
+        by_id = {folder["id"]: folder for folder in folders}
+        for folder in folders:
+            names = [folder["name"]]
+            visited = {folder["id"]}
+            parent_id = folder["parent_id"]
+            while parent_id in by_id and parent_id not in visited:
+                parent = by_id[parent_id]
+                names.append(parent["name"])
+                visited.add(parent_id)
+                parent_id = parent["parent_id"]
+            folder["path"] = " / ".join(reversed(names))
+        return folders
 
     def create_part_folder(self, name, cabinet_id=None, mounting=None, parent_id=None):
+        if parent_id is not None:
+            parent = self.conn.execute(
+                "SELECT cabinet_id, mounting FROM folders WHERE id=? AND kind='part'",
+                (parent_id,)).fetchone()
+            if parent is None or (parent["cabinet_id"], parent["mounting"]) != (cabinet_id, mounting):
+                raise ValueError(i18n.tr("父文件夹不在当前柜子或安装位置中。"))
         return self.create_folder(name, parent_id=parent_id, kind="part",
                                   cabinet_id=cabinet_id, mounting=mounting)
 
@@ -1718,7 +3131,7 @@ class Database:
     def list_pages(self):
         """返回工程中所有页面（含 elements），用于跨页查找零部件。"""
         rows = self.conn.execute(
-            "SELECT id, name, elements, wires FROM pages ORDER BY id").fetchall()
+            "SELECT id, folder_id, name, elements, wires FROM pages ORDER BY id").fetchall()
         out = []
         for r in rows:
             d = dict(r)
@@ -1739,8 +3152,23 @@ class Database:
     def create_page(self, folder_id, name):
         n = self.conn.execute(
             "SELECT COUNT(*) c FROM pages WHERE folder_id IS ?", (folder_id,)).fetchone()["c"]
+        # 新页默认沿用同文件夹上一页的图框内容；没有则沿用工程级旧内容
+        prev = self.conn.execute(
+            "SELECT frame FROM pages WHERE folder_id IS ? ORDER BY sort_order DESC, id DESC LIMIT 1",
+            (folder_id,)).fetchone()
+        frame_json = None
+        if prev is not None:
+            frame_json = str(prev["frame"] or "").strip()
+            if frame_json in ("", "{}"):
+                frame_json = None
+        if frame_json is None:
+            legacy = self.get_frame_settings()
+            frame_json = json.dumps(
+                {key: str(legacy.get(key) or "") for key in FRAME_CONTENT_KEYS},
+                ensure_ascii=False)
         cur = self.conn.execute(
-            "INSERT INTO pages(folder_id, name, sort_order) VALUES(?,?,?)", (folder_id, name, n))
+            "INSERT INTO pages(folder_id, name, sort_order, frame) VALUES(?,?,?,?)",
+            (folder_id, name, n, frame_json))
         self.conn.commit()
         return cur.lastrowid
 
@@ -1870,9 +3298,10 @@ class Database:
         return result
 
     def list_all_pages(self):
-        """返回全部页面 [{id, name, folder_name}]。"""
+        """返回全部页面 [{id, name, folder_name, folder_kind}]。"""
         rows = self.conn.execute(
-            "SELECT p.id, p.name, f.name AS folder_name FROM pages p "
+            "SELECT p.id, p.name, f.name AS folder_name, f.kind AS folder_kind "
+            "FROM pages p "
             "LEFT JOIN folders f ON p.folder_id = f.id ORDER BY f.sort_order, p.sort_order, p.id"
         ).fetchall()
         return [dict(r) for r in rows]

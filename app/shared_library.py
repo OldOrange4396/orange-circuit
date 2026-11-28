@@ -7,10 +7,13 @@
 第一批体验改进：
 - 「记住密码」用 Windows DPAPI 加密保存（非 Windows 自动降级为不记住）；
 - 服务器地址统一在「设置 → 共享设备库」里配置，沿用 devlib/share_url；
+- 默认走 https://orangecircuit.cloud；域名解析/TLS/超时失败时自动改用备用 IP 重试一次，
+  并在窗口顶部明确提示当前用的是备用地址（不修改用户保存的地址）；
 - 支持多选零部件、按设备类型筛选后批量下载；上传可直接从本地设备库选择。
 """
 import base64
 import ctypes
+import gzip
 import hashlib
 import http.client
 import json
@@ -21,28 +24,37 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from functools import lru_cache
 from urllib.parse import quote, urlencode, urlsplit
+
+from . import APP_WEBSITE, category_icons, category_presentation, theme
+from .branch_tree import BranchTree, iter_tree_items
+from .db import global_library_path, library_payload_from_sqlite
 
 from PySide6.QtCore import (QBuffer, QByteArray, QSettings, QSize, Qt, QThread,
                             QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage, QPainter,
-                           QPixmap)
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog,
+                           QPainterPath, QPixmap)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-                               QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QInputDialog, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QScrollArea, QSizePolicy, QSplitter, QTableWidget,
-                               QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
+                               QTableWidgetItem, QTextEdit, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 SETTINGS_URL_KEY = "devlib/share_url"      # 与旧版菜单/设置页共用，老配置可直接读取
 SETTINGS_SID_KEY = "devlib/sid"
 SETTINGS_USER_KEY = "devlib/username"
+SETTINGS_NICK_KEY = "devlib/nickname"      # 展示名；为空回落账号名
 SETTINGS_CRED_KEY = "devlib/cred_enc"      # DPAPI 加密后的账号密码
 SETTINGS_AUTO_KEY = "devlib/auto_login"    # 是否记住密码并自动登录
 SETTINGS_GEOM_KEY = "devlib/dialog_geometry"  # 记住窗口上次大小/位置
 SETTINGS_SPLIT_KEY = "devlib/split_sizes"     # 卡片区/零件表上下分隔位置
 MAX_ATTACHMENT_MB = 5                      # 单个零部件附件上限（服务端配置可覆盖）
 LAYOUT_ATT_PREFIX = "__cabinet_layout__"   # 与 device_dialog 保持一致的柜内布局图前缀
+STP_MESH_PREFIX = "__stp_mesh__"           # STP 网格附件前缀
+LAYOUT_GEOM_PREFIX = "__layout_geom__"     # 手绘轮廓附件前缀
 CARD_COLUMNS = 4                           # 自适应列数的初始值（窗口变宽后自动增加）
 CARD_COLUMNS_MIN = 2                       # 最窄时至少 2 列
 CARD_COLUMNS_MAX = 6                       # 足够宽时最多 6 列
@@ -53,11 +65,93 @@ CARD_MIN_HEIGHT = 178                      # 上方卡片区最小高度：正�
 BOTTOM_MIN_HEIGHT = 120                    # 下方零件表最小可用高度（表头 + 1 行）
 SETTINGS_PART_COLS_KEY = "devlib/part_column_widths"   # 零部件表列宽记忆
 PART_COLUMN_DEFAULT_WIDTHS = (52, 72, 200, 140, 110, 150)  # 序号/预览/名称/型号/类型/引脚
-DEFAULT_SHARE_URL = "http://118.89.24.62:8765"
+DEFAULT_SHARE_URL = APP_WEBSITE
+# 域名连不上（DNS 解析不到 / TLS 失败 / 超时）时的备用地址，只用于本次运行内的自动重试
+FALLBACK_SHARE_URL = "http://118.89.24.62:8765"
 ALL_CATEGORIES_KEY = "\x00all"             # cat_list「全部」项标识；未分类用空字符串区分
 MAX_UPLOAD_BYTES = 120 * 1024 * 1024       # 与服务端默认 max_upload_mb=120 一致
 AVATAR_MAX_BYTES = 2 * 1024 * 1024         # 与服务端一致
 AVATAR_SIZE = 256
+
+
+class ShareSession:
+    """图库与共享设备库共用的登录会话（进程内唯一实例 SESSION）。
+
+    两个窗口都从这里取 sid / 账号 / 昵称，登录、退出、改头像或昵称后
+    通过回调互相通知；QSettings 只做持久化，不再各自维护一份登录判定。
+    """
+
+    def __init__(self):
+        self._subs = []
+        self.sid = ""
+        self.user = ""
+        self.nickname = ""
+        self.admin = False
+        self.reload()
+
+    def reload(self):
+        s = QSettings()
+        self.sid = str(s.value(SETTINGS_SID_KEY, "", type=str) or "")
+        self.user = str(s.value(SETTINGS_USER_KEY, "", type=str) or "")
+        self.nickname = str(s.value(SETTINGS_NICK_KEY, "", type=str) or "")
+        return self
+
+    @property
+    def display(self):
+        """展示名：昵称优先，没有昵称回落账号名。"""
+        return (self.nickname or "").strip() or self.user
+
+    def subscribe(self, fn):
+        if fn not in self._subs:
+            self._subs.append(fn)
+
+    def unsubscribe(self, fn):
+        try:
+            self._subs.remove(fn)
+        except ValueError:
+            pass
+
+    def _notify(self):
+        for fn in list(self._subs):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def set_login(self, sid, user, nickname="", admin=False):
+        s = QSettings()
+        s.setValue(SETTINGS_SID_KEY, str(sid or ""))
+        s.setValue(SETTINGS_USER_KEY, str(user or ""))
+        s.setValue(SETTINGS_NICK_KEY, str(nickname or ""))
+        s.sync()
+        self.sid = str(sid or "")
+        self.user = str(user or "")
+        self.nickname = str(nickname or "")
+        self.admin = bool(admin)
+        self._notify()
+
+    def set_profile(self, nickname=None, admin=None):
+        if nickname is not None:
+            self.nickname = str(nickname or "")
+            QSettings().setValue(SETTINGS_NICK_KEY, self.nickname)
+        if admin is not None:
+            self.admin = bool(admin)
+        self._notify()
+
+    def clear(self):
+        s = QSettings()
+        s.remove(SETTINGS_SID_KEY)
+        s.remove(SETTINGS_USER_KEY)
+        s.remove(SETTINGS_NICK_KEY)
+        s.sync()
+        self.sid = ""
+        self.user = ""
+        self.nickname = ""
+        self.admin = False
+        self._notify()
+
+
+SESSION = ShareSession()
 
 
 def avatar_cache_dir():
@@ -83,6 +177,59 @@ def avatar_hue(name):
     for ch in str(name or "公"):
         h = (h * 31 + ord(ch)) % 360
     return h
+
+
+def _derived_category_labels(parts):
+    """为历史上只剩 custom_ 键的库补可读名称。
+
+    优先使用用户已填写的子类型，其次使用零部件名称；多个名称有共同中文
+    前后缀时取共同部分，否则取第一个名称。不会改写原始 category 键。
+    """
+    grouped = {}
+    explicit = {}
+    for part in parts or []:
+        key = str((part or {}).get("category") or "").strip()
+        if not key:
+            continue
+        label = str(part.get("category_name") or "").strip()
+        if label and label != key:
+            explicit[key] = label
+            continue
+        sub = str(part.get("subcategory") or "").strip()
+        if sub:
+            candidate = sub.split("/", 1)[0].strip()
+        else:
+            name = str(part.get("name") or "").strip()
+            runs = re.findall(r"[\u4e00-\u9fff]{2,}", name)
+            candidate = max(runs, key=len) if runs else name
+        if candidate:
+            grouped.setdefault(key, []).append(candidate)
+
+    result = {}
+    for key, candidates in grouped.items():
+        if key in explicit:
+            continue
+        values = list(dict.fromkeys(candidates))
+        if len(values) == 1:
+            result[key] = values[0]
+            continue
+        suffix = os.path.commonprefix([value[::-1] for value in values])[::-1]
+        prefix = os.path.commonprefix(values)
+        if len(suffix) >= 2 and not suffix.isascii():
+            result[key] = suffix
+        elif len(prefix) >= 2 and not prefix.isascii():
+            result[key] = prefix
+        else:
+            result[key] = values[0]
+    return result
+
+
+def _category_source(part, names, derived):
+    key = str((part or {}).get("category") or "").strip()
+    custom = str((part or {}).get("category_name") or "").strip()
+    if custom and custom != key:
+        return custom
+    return names.get(key) or derived.get(key) or ("未分类" if not key else key)
 
 
 # ---------------- Windows DPAPI（无第三方依赖） ----------------
@@ -159,11 +306,6 @@ def saved_share_url():
     return url or DEFAULT_SHARE_URL
 
 
-def configured_share_url():
-    """只读取用户在「设置 → 共享设备库」里填写的地址，不套默认值。"""
-    return normalize_url(QSettings().value(SETTINGS_URL_KEY, "", type=str))
-
-
 def safe_filename(name, fallback="设备库"):
     name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(name or "")).strip() or fallback
     return name[:120]
@@ -226,8 +368,20 @@ def mb_text(num_bytes):
     return "%.1fMB" % (num_bytes / 1048576.0)
 
 
+def attachment_title(filename):
+    """附件的人话名称：柜内布局图 / STP 网格 / 手绘轮廓 / 普通附件。"""
+    name = str(filename or "")
+    if name.startswith(LAYOUT_ATT_PREFIX):
+        return "柜内布局图"
+    if name.startswith(STP_MESH_PREFIX):
+        return "STP 网格"
+    if name.startswith(LAYOUT_GEOM_PREFIX):
+        return "手绘轮廓"
+    return "附件「%s」" % (name or "未命名附件")
+
+
 def attachment_offender(devices, limit_bytes):
-    """返回第一个超限的普通附件提示；没有超限返回空串。"""
+    """返回第一个超限附件提示（点名是哪个附件、多大、上限多少）；没有返回空串。"""
     for dev in devices or []:
         if not isinstance(dev, dict):
             continue
@@ -236,19 +390,19 @@ def attachment_offender(devices, limit_bytes):
             if not isinstance(att, dict):
                 continue
             fname = str(att.get("filename") or "")
-            if fname.startswith(LAYOUT_ATT_PREFIX):
-                continue   # 布局图是库必备资源，走压缩而不是直接拒绝
             b64 = att.get("data_b64")
             size = b64_size(b64)
+            if size <= limit_bytes:
+                continue
+            # base64 估算会因补位略大于原始字节，超过时按真实长度复核
+            try:
+                size = len(base64.b64decode(str(b64 or "")))
+            except Exception:
+                pass
             if size > limit_bytes:
-                # base64 估算会因补位略大于原始字节，超过时按真实长度复核
-                try:
-                    size = len(base64.b64decode(str(b64 or "")))
-                except Exception:
-                    pass
-                if size > limit_bytes:
-                    return ("零部件「%s」的附件 %s，超过 %gMB 上限，请压缩后再上传"
-                            % (dev_name, mb_text(size), limit_bytes / 1048576.0))
+                return ("零部件「%s」的%s %s，超过 %gMB 上限，请压缩或替换后再上传"
+                        % (dev_name, attachment_title(fname), mb_text(size),
+                           limit_bytes / 1048576.0))
     return ""
 
 
@@ -288,10 +442,28 @@ def _compress_b64_image(b64, limit_bytes):
     return base64.b64encode(out).decode("ascii"), len(blob)
 
 
-def optimize_library_payload(payload, limit_mb):
-    """上传前处理必备图形资源。
+def _compress_b64_blob(b64, limit_bytes):
+    """文本类附件（STP 网格 / 手绘轮廓 JSON）gzip 后重新 base64。
 
-    普通附件超限直接报错；插头图片 / 柜内布局图先压缩，压不进上限才报错。
+    压完仍超过上限返回空串（由调用方给出明确提示）。
+    """
+    try:
+        blob = base64.b64decode(str(b64 or ""))
+    except Exception:
+        return ""
+    if not blob:
+        return ""
+    packed = gzip.compress(blob, 9)
+    if len(packed) < len(blob) and len(packed) <= limit_bytes:
+        return base64.b64encode(packed).decode("ascii")
+    return ""
+
+
+def optimize_library_payload(payload, limit_mb):
+    """上传前处理所有超限资源。
+
+    插头图片 / 柜内布局图先压缩；STP 网格与手绘轮廓 JSON 先 gzip。
+    压不进上限的普通附件直接点名报错（附件名 + 实际大小 + 5MB 上限）。
     返回 (payload, 压缩提示列表, 错误提示)；错误提示非空时不应继续上传。
     """
     limit_bytes = int(float(limit_mb or MAX_ATTACHMENT_MB) * 1024 * 1024)
@@ -318,23 +490,44 @@ def optimize_library_payload(payload, limit_mb):
             if not isinstance(att, dict):
                 continue
             fname = str(att.get("filename") or "")
-            if not fname.startswith(LAYOUT_ATT_PREFIX):
-                continue
             raw = att.get("data_b64")
             if not raw or b64_size(raw) <= limit_bytes:
                 continue
-            new_b64, old_size = _compress_b64_image(raw, limit_bytes)
+            try:
+                old_size = len(base64.b64decode(str(raw)))
+            except Exception:
+                old_size = b64_size(raw)
+            title = attachment_title(fname)
+            if fname.startswith(LAYOUT_ATT_PREFIX):
+                new_b64, _old = _compress_b64_image(raw, limit_bytes)
+            elif (fname.startswith(STP_MESH_PREFIX)
+                  or fname.startswith(LAYOUT_GEOM_PREFIX)):
+                new_b64 = _compress_b64_blob(raw, limit_bytes)
+            else:
+                new_b64 = ""
             if not new_b64:
                 return payload, notes, (
-                    "零部件「%s」的柜内布局图 %s，压缩后仍超过 %gMB 上限，请替换后再上传"
-                    % (dev_name, mb_text(old_size), limit_bytes / 1048576.0))
+                    "零部件「%s」的%s %s，超过 %gMB 上限，压缩后仍放不进，"
+                    "请精简或替换后再上传"
+                    % (dev_name, title, mb_text(old_size),
+                       limit_bytes / 1048576.0))
             att["data_b64"] = new_b64
-            notes.append("零部件「%s」的柜内布局图 %s → %s（已压缩）"
-                         % (dev_name, mb_text(old_size), mb_text(b64_size(new_b64))))
+            notes.append("零部件「%s」的%s %s → %s（已压缩）"
+                         % (dev_name, title, mb_text(old_size),
+                            mb_text(b64_size(new_b64))))
         bad = attachment_offender([dev], limit_bytes)
         if bad:
             return payload, notes, bad
     return payload, notes, error
+
+
+@lru_cache(maxsize=2)
+def _shared_ssl_context(insecure):
+    context = ssl.create_default_context()
+    if insecure:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 class SharedClient:
@@ -344,7 +537,7 @@ class SharedClient:
         self.base_url = normalize_url(base_url)
         if not self.base_url:
             raise ShareError("请先在「设置 → 共享设备库」填写服务器地址，"
-                             "例如 http://118.89.24.62:8765", kind="protocol")
+                             "例如 https://orangecircuit.cloud", kind="protocol")
         self.sid = str(sid or "")
         self.insecure = bool(insecure)
         self.timeout = int(timeout)
@@ -353,23 +546,51 @@ class SharedClient:
         self.categories = {}
         # 单个零部件附件上限（/api/config 下发，未取到时用默认 5MB）
         self.max_attachment_mb = MAX_ATTACHMENT_MB
+        # 本机系统代理偶尔会错误处理本站 TLS。首次失败后，本次客户端实例改用直连。
+        self._bypass_system_proxy = False
 
     # ---------- 基础设施 ----------
     def _ssl_context(self):
         if not self.base_url.lower().startswith("https://"):
             return None
-        if self.insecure:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            return ctx
-        return ssl.create_default_context()
+        return _shared_ssl_context(self.insecure)
 
-    def _opener(self):
+    def _opener(self, *, direct=False):
         ctx = self._ssl_context()
+        handlers = []
         if ctx is not None:
-            return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
-        return urllib.request.build_opener()
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        if direct or self._bypass_system_proxy:
+            # 显式传入空代理表，阻止 urllib 再读取 Windows 系统代理。
+            handlers.append(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(*handlers)
+
+    def _open(self, req, timeout):
+        """读取请求遇到连接重置时重试一次；系统代理故障时尝试直连。"""
+        try:
+            return self._opener().open(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            reset = isinstance(reason, (ConnectionResetError, http.client.RemoteDisconnected))
+            read_only = req.get_method() in ("GET", "HEAD")
+            using_proxy = (not self._bypass_system_proxy
+                           and urllib.request.getproxies().get(urlsplit(req.full_url).scheme))
+            proxy_tls = (isinstance(reason, ssl.SSLError)
+                         and not isinstance(reason, ssl.SSLCertVerificationError))
+            direct = bool(using_proxy and (proxy_tls or (reset and read_only)))
+            if not direct and not (reset and read_only):
+                raise
+            retry = urllib.request.Request(
+                req.full_url, data=req.data, headers=dict(req.header_items()),
+                origin_req_host=req.origin_req_host, unverifiable=req.unverifiable,
+                method=req.get_method())
+            retry.unredirected_hdrs.update(req.unredirected_hdrs)
+            response = self._opener(direct=direct).open(retry, timeout=timeout)
+            if direct:
+                self._bypass_system_proxy = True
+            return response
 
     def _headers(self, with_body):
         h = {"User-Agent": "OrangeCircuit-Desktop/1.0"}
@@ -418,7 +639,7 @@ class SharedClient:
         req = urllib.request.Request(url, data=data, method=method,
                                      headers=self._headers(data is not None))
         try:
-            with self._opener().open(req, timeout=timeout or self.timeout) as resp:
+            with self._open(req, timeout or self.timeout) as resp:
                 self._take_sid(resp.headers)
                 raw = resp.read()
                 try:
@@ -428,17 +649,19 @@ class SharedClient:
         except urllib.error.HTTPError as exc:
             raise self._error_from(exc.code, exc.read())
         except urllib.error.URLError as exc:
-            reason = exc.reason
-            text = str(reason)
-            if isinstance(reason, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in text \
-                    or "certificate" in text.lower():
-                raise ShareError(
-                    "HTTPS 证书校验失败：证书不是受信任机构签发，或域名与证书不匹配。\n"
-                    "如果是自签名证书，可在提示后选择“仍然继续”（仅本次运行有效）。",
-                    kind="ssl")
-            raise ShareError("无法连接服务器：%s\n请检查地址、端口、网络和防火墙。" % text)
+            raise self._connection_error(exc.reason)
         except (TimeoutError, OSError) as exc:
-            raise ShareError("连接超时或网络中断：%s" % exc)
+            raise self._connection_error(exc)
+
+    def _connection_error(self, reason):
+        detail = getattr(reason, "verify_message", None) or str(reason)
+        host = urlsplit(self.base_url).hostname
+        if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+            return ShareError("HTTPS 证书校验失败：%s\n校验信息：%s" % (host, detail),
+                              kind="ssl")
+        if isinstance(reason, ssl.SSLError):
+            return ShareError("HTTPS 连接失败：%s\n错误信息：%s" % (host, detail))
+        return ShareError("无法连接服务器 %s：%s" % (host, detail))
 
     # ---------- 账号 ----------
     def login(self, username, password):
@@ -511,13 +734,17 @@ class SharedClient:
     def upload_avatar(self, png_bytes):
         """上传头像（服务端居中裁方形并缩放为 256/64）。"""
         raw = bytes(png_bytes or b"")
-        if raw:
-            if len(raw) > AVATAR_MAX_BYTES:
-                raise ShareError("头像不能超过 2MB，请先压缩或裁剪。", kind="protocol")
-            data = base64.b64encode(raw).decode("ascii")
-        else:
-            data = ""
+        if not raw:
+            # 不再把空内容发给服务端，避免弹出「请选择一张图片」
+            raise ShareError("没有读取到图片内容，请重新选择一张。", kind="protocol")
+        if len(raw) > AVATAR_MAX_BYTES:
+            raise ShareError("头像不能超过 2MB，请先压缩或裁剪。", kind="protocol")
+        data = base64.b64encode(raw).decode("ascii")
         return self._request("/api/profile", {"image_b64": data})
+
+    def set_nickname(self, nickname):
+        """改昵称；空字符串表示清除昵称（回落账号名）。"""
+        return self._request("/api/profile", {"nickname": str(nickname or "")})
 
     def fetch_avatar(self, username, small=False):
         """下载头像 PNG 字节；没有头像时抛出 404 的 ShareError。"""
@@ -526,35 +753,47 @@ class SharedClient:
             path += "?size=s"
         return self._binary(path)
 
-    def _binary(self, path):
+    def fetch_public_avatar(self, username, small=True):
+        """游客可见的上传者头像（共享设备库 / 共享图库卡片用）。"""
+        path = "/avatar-pub/%s" % quote(str(username or ""), safe="")
+        if small:
+            path += "?size=s"
+        return self._binary(path)
+
+    def _binary(self, path, timeout=None):
         url = self.base_url + path
         req = urllib.request.Request(url, headers=self._headers(False))
         try:
-            with self._opener().open(req, timeout=self.timeout) as resp:
+            with self._open(req, timeout or self.timeout) as resp:
                 self._take_sid(resp.headers)
                 return resp.read()
         except urllib.error.HTTPError as exc:
             raise self._error_from(exc.code, exc.read())
         except urllib.error.URLError as exc:
-            if isinstance(exc.reason, ssl.SSLError) \
-                    or "CERTIFICATE_VERIFY_FAILED" in str(exc.reason):
-                raise ShareError("HTTPS 证书校验失败，无法获取头像。", kind="ssl")
-            raise ShareError("无法连接服务器：%s" % exc.reason)
+            raise self._connection_error(exc.reason)
+        except (TimeoutError, OSError) as exc:
+            raise self._connection_error(exc)
 
     # ---------- 设备库 ----------
-    def libraries(self, q="", sort="time"):
+    def libraries(self, q="", sort="time", review=False):
         params = {"sort": str(sort or "time")}
         if q:
             params["q"] = str(q)
+        if review:
+            params["review"] = "1"
         path = "/api/libraries?" + urlencode(params)
-        data = self._request(path)
+        data = self._request(path, timeout=min(self.timeout, 6))
         cats = data.get("categories")
         if isinstance(cats, dict) and cats:
             self.categories = dict(cats)
         return data.get("libraries") or []
 
-    def upload(self, path, progress=None, previews=None, note="", library_name=""):
-        """上传单个 .oclib；progress(percent: int) 为真实发送进度。"""
+    def upload(self, path, progress=None, previews=None, note="",
+               library_name="", mode=""):
+        """上传单个设备库文件（.oclib / .ocdb）；progress 为真实发送进度。
+
+        mode="whole"：服务端按原始字节保存，不重排、不合并（整库上传）。
+        """
         try:
             size = os.path.getsize(path)
         except OSError as exc:
@@ -577,6 +816,8 @@ class SharedClient:
                 raise ShareError(offender, 413, "http")
         payload = {"name": os.path.basename(path),
                    "data_b64": base64.b64encode(raw).decode("ascii")}
+        if mode:
+            payload["mode"] = str(mode)
         if note:
             payload["note"] = str(note)[:200]
         if library_name:
@@ -652,13 +893,26 @@ class SharedClient:
         """下载零部件预览图 PNG 字节；没有预览时抛 404 的 ShareError。"""
         path = "/preview/%s/%d?size=%s" % (quote(str(lid), safe=""), int(index),
                                            "s" if small else "l")
-        return self._binary(path)
+        return self._binary(path, timeout=min(self.timeout, 8))
+
+    def fetch_device_detail(self, lid, index, *, preview=False):
+        suffix = "/%s/%d" % (quote(str(lid), safe=""), int(index))
+        try:
+            payload = self._request("/api/device-detail" + suffix + ("?preview=1" if preview else ""))
+        except ShareError as exc:
+            if exc.status != 404:
+                raise
+            payload = json.loads(self._binary("/part" + suffix).decode("utf-8"))
+        devices = payload.get("devices") if isinstance(payload, dict) else None
+        if not devices or not isinstance(devices[0], dict):
+            raise ShareError("未找到零部件详情。", kind="protocol")
+        return devices[0]
 
     def _download(self, path, dest, progress=None):
         os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         req = urllib.request.Request(self.base_url + path, headers=self._headers(False))
         try:
-            with self._opener().open(req, timeout=120) as resp:
+            with self._open(req, 120) as resp:
                 self._take_sid(resp.headers)
                 if "text/html" in (resp.headers.get("Content-Type") or "").lower():
                     # 未登录时服务端会 302 到 /login，urllib 跟随后会拿到网页
@@ -724,18 +978,46 @@ class _ThumbWorker(QThread):
     done = Signal(object)
     failed = Signal(object)
 
-    def __init__(self, client, key, parent=None):
+    def __init__(self, client, key, parent=None, *, split=False):
         super().__init__(parent)
         self._client = client
+        self._split = split
         self._key = key                  # (lid, index, small)
 
     def run(self):
         lid, index, small = self._key
         try:
-            data = self._client.fetch_preview(lid, index, small=small)
+            try:
+                if self._split:
+                    data = self._client.fetch_device_detail(lid, index, preview=True)
+                else:
+                    data = self._client.fetch_preview(lid, index, small=small)
+            except ShareError as exc:
+                if exc.status != 404 or self._split:
+                    raise
+                data = self._client.fetch_device_detail(lid, index, preview=True)
             self.done.emit((self._key, data))
         except Exception as exc:
             self.failed.emit((self._key, exc))
+
+
+class _AvatarWorker(QThread):
+    """后台拉取上传者的公开头像；失败时保留首字母色块。"""
+
+    done = Signal(object)
+    failed = Signal(object)
+
+    def __init__(self, client, username, parent=None):
+        super().__init__(parent)
+        self._client = client
+        self._username = str(username or "")
+
+    def run(self):
+        try:
+            data = self._client.fetch_public_avatar(self._username, small=True)
+            self.done.emit((self._username, data))
+        except Exception as exc:
+            self.failed.emit((self._username, exc))
 
 
 class _UploadOptionsDialog(QDialog):
@@ -1107,10 +1389,40 @@ class _ElidedLabel(QLabel):
             self.setText(text)
 
 
+class _PreviewLabel(QLabel):
+    """右侧大图标签：保留原图，尺寸变化时重新等比缩放，避免图片被裁切。"""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._source = QPixmap()
+
+    def set_source(self, pixmap):
+        self._source = pixmap if isinstance(pixmap, QPixmap) else QPixmap()
+        self._rescale()
+
+    def clear_source(self):
+        self._source = QPixmap()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale()
+
+    def _rescale(self):
+        if self._source.isNull():
+            return
+        w = max(16, self.width() - 12)
+        h = max(16, self.height() - 12)
+        self.setText("")
+        QLabel.setPixmap(self, self._source.scaled(
+            w, h, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
+
+
 class _LibraryCard(QFrame):
-    """一个上传者的设备库卡片：突出作者，次要信息收进 tooltip。"""
+    """一个上传者的设备库卡片：头像作封面，正文只显示昵称与库信息。"""
 
     clicked = Signal(object)
+    double_clicked = Signal(object)
 
     def __init__(self, lib, parent=None):
         super().__init__(parent)
@@ -1125,52 +1437,51 @@ class _LibraryCard(QFrame):
         lay.setSpacing(6)
 
         self.cover = QLabel()
-        self.cover.setFixedSize(72, 50)
+        self.cover.setFixedSize(56, 56)
         self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover.setStyleSheet("border-radius:8px;background:#f4f5f7;")
         lay.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignVCenter)
+        owner = str(self.lib.get("owner") or "未知作者")
+        shown = str(self.lib.get("owner_name") or owner)
+        hue = avatar_hue(owner)
+        bg = QColor.fromHsl((hue * 255) // 360, 158, 230).name()
+        fg = QColor.fromHsl((hue * 255) // 360, 115, 82).name()
+        self.cover.setText((shown or owner)[:1].upper())
+        self.cover.setStyleSheet(
+            "border-radius:28px;background:%s;color:%s;"
+            "font-weight:700;font-size:20px;" % (bg, fg))
 
         col = QVBoxLayout()
         col.setSpacing(3)
         top = QHBoxLayout()
         top.setSpacing(6)
-        owner = str(self.lib.get("owner") or "未知作者")
-        hue = avatar_hue(owner)
-        bg = QColor.fromHsl((hue * 255) // 360, 158, 230).name()
-        fg = QColor.fromHsl((hue * 255) // 360, 115, 82).name()
-        self.avatar = QLabel(owner[:1].upper())
-        self.avatar.setFixedSize(20, 20)
-        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.avatar.setStyleSheet(
-            "border-radius:10px;background:%s;color:%s;font-weight:700;font-size:11px;"
-            % (bg, fg))
-        top.addWidget(self.avatar)
-        self.author_label = _ElidedLabel(owner)
+        self.author_label = _ElidedLabel(shown)
         self.author_label.setStyleSheet("font-weight:700;font-size:12.5px;")
         top.addWidget(self.author_label, 1)
         state = str(self.lib.get("status") or "approved")
         mine = bool(self.lib.get("mine"))
+        if state in ("pending", "rejected"):
+            self.setProperty("state", state)
         # 卡片只留上传人/库名/零件数；审核等异常状态才出小角标，其余进 tooltip
         reason = str(self.lib.get("status_reason") or "").strip()
-        if mine and state == "hidden" and reason:
+        if mine and state == "rejected" and reason:
             short = reason if len(reason) <= 14 else reason[:14] + "…"
             text = "审核未通过 · " + short
         else:
             labels = {"approved": "我的" if mine else "", "pending": "审核中",
-                      "hidden": "已下架", "deleted": "已删除"}
+                      "rejected": "审核未通过", "deleted": "已删除"}
             text = labels.get(state, state)
             if mine and state != "approved":
                 text = "我的 · " + text
         styles = {
-            "pending": "background:#fff4e6;color:#b45309;",
-            "hidden": "background:#fdecec;color:#c62828;",
+            "pending": "background:#dcfce7;color:#15803d;",
+            "rejected": "background:#fee2e2;color:#b91c1c;",
             "deleted": "background:#f1f3f5;color:#6b7280;",
         }
         self.badge = badge = QLabel(text)
         badge.setStyleSheet(
             "font-size:10.5px;font-weight:700;border-radius:7px;padding:1px 5px;"
             + styles.get(state, "background:#e8f6ee;color:#1f9254;"))
-        if state == "hidden" and self.lib.get("status_reason"):
+        if state == "rejected" and self.lib.get("status_reason"):
             badge.setToolTip("审核未通过 · 原因：%s" % self.lib.get("status_reason"))
         elif state == "deleted" and self.lib.get("status_reason"):
             badge.setToolTip("删除原因：%s" % self.lib.get("status_reason"))
@@ -1199,15 +1510,24 @@ class _LibraryCard(QFrame):
     def set_cover(self, pixmap):
         if isinstance(pixmap, QPixmap) and not pixmap.isNull():
             self.cover.setPixmap(pixmap.scaled(
-                72, 50, Qt.AspectRatioMode.KeepAspectRatio,
+                56, 56, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                 Qt.TransformationMode.SmoothTransformation))
-            self.cover.setStyleSheet("border-radius:8px;background:#f4f5f7;")
+            self.cover.setStyleSheet("border-radius:28px;background:transparent;")
         else:
             self.cover.setPixmap(QPixmap())
-            self.cover.setText("OC")
+            owner = str(self.lib.get("owner") or "?")
+            shown = str(self.lib.get("owner_name") or owner)
+            hue = avatar_hue(owner)
+            bg = QColor.fromHsl((hue * 255) // 360, 158, 230).name()
+            fg = QColor.fromHsl((hue * 255) // 360, 115, 82).name()
+            self.cover.setText((shown or owner)[:1].upper())
             self.cover.setStyleSheet(
-                "border-radius:8px;background:#f4f5f7;color:#8b95a3;"
-                "font-weight:700;font-size:13px;")
+                "border-radius:28px;background:%s;color:%s;"
+                "font-weight:700;font-size:20px;" % (bg, fg))
+
+    def set_avatar(self, pixmap):
+        """上传者头像直接作为卡片封面。"""
+        self.set_cover(pixmap)
 
     def set_tooltip(self, text):
         self.setToolTip(text)
@@ -1216,6 +1536,13 @@ class _LibraryCard(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.lib)
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.lib)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 class _AllLibrariesDialog(QDialog):
@@ -1279,7 +1606,8 @@ class _AllLibrariesDialog(QDialog):
         items = [lib for lib in self._all
                  if not query
                  or query in str(lib.get("name") or "").casefold()
-                 or query in str(lib.get("owner") or "").casefold()]
+                 or query in str(lib.get("owner") or "").casefold()
+                 or query in str(lib.get("owner_name") or "").casefold()]
         key = {"downloads": "download_count", "likes": "like_count"}.get(sort, "mtime")
         items.sort(key=lambda lib: int(lib.get(key) or 0), reverse=True)
         self._filtered = items
@@ -1288,7 +1616,7 @@ class _AllLibrariesDialog(QDialog):
         for row, lib in enumerate(items):
             self.table.insertRow(row)
             values = [str(lib.get("name") or "未命名设备库"),
-                      str(lib.get("owner") or "-"),
+                      str(lib.get("owner_name") or lib.get("owner") or "-"),
                       str(int(lib.get("count") or 0)),
                       human_time(lib.get("mtime")),
                       str(int(lib.get("download_count") or 0)),
@@ -1313,6 +1641,299 @@ class _AllLibrariesDialog(QDialog):
         self.accept()
 
 
+class ShareLoginPanel(QGroupBox):
+    """图库与共享设备库共用的登录区：布局 / 字段 / 按钮 / 提示完全一致。
+
+    窗口只负责连接信号，并把 apply_auth() 的状态传进来，避免两套登录样式。
+    """
+
+    login_clicked = Signal()
+    logout_clicked = Signal()
+    register_clicked = Signal()
+    account_clicked = Signal()
+
+    def __init__(self, title="共享设备库", parent=None):
+        super().__init__(title, parent)
+        self._dpapi = dpapi_available()
+        grid = QGridLayout(self)
+
+        self.avatar_label = QLabel("?")
+        self.avatar_label.setFixedSize(28, 28)
+        self.avatar_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar_label.setStyleSheet(
+            "border-radius:14px;background:#f4f5f7;color:#5b6675;font-weight:700;")
+        grid.addWidget(self.avatar_label, 0, 0)
+        self.site_label = QLabel(title)
+        self.site_label.setStyleSheet("font-size:15px;font-weight:700;")
+        grid.addWidget(self.site_label, 0, 1)
+        self.state_label = QLabel("未登录")
+        self.state_label.setStyleSheet("color:#5b6675;")
+        grid.addWidget(self.state_label, 0, 2)
+        self.btn_refresh = QPushButton("刷新列表")
+        grid.addWidget(self.btn_refresh, 0, 3)
+
+        grid.addWidget(QLabel("账号"), 1, 0)
+        self.user_edit = QLineEdit()
+        self.user_edit.setPlaceholderText("账号或邮箱")
+        grid.addWidget(self.user_edit, 1, 1, 1, 3)
+
+        grid.addWidget(QLabel("密码"), 2, 0)
+        self.pass_edit = QLineEdit()
+        self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pass_edit.setPlaceholderText("密码")
+        grid.addWidget(self.pass_edit, 2, 1)
+        self.chk_remember = QCheckBox("记住密码并自动登录")
+        if self._dpapi:
+            self.chk_remember.setToolTip(
+                "密码用 Windows DPAPI 加密后保存在本机，只有当前 Windows 账户能解密；退出登录时清除。")
+        else:
+            self.chk_remember.setEnabled(False)
+            self.chk_remember.setText("记住密码（当前系统不支持，已禁用）")
+            self.chk_remember.setToolTip("非 Windows 或系统未提供 DPAPI，出于安全不保存密码。")
+        grid.addWidget(self.chk_remember, 2, 2)
+        self.btn_login = QPushButton("登录")
+        grid.addWidget(self.btn_login, 2, 3)
+
+        self.btn_notice = QPushButton("通知")
+        self.btn_notice.setToolTip("查看管理员退回/删除等通知")
+        grid.addWidget(self.btn_notice, 3, 0)
+        # 自助注册已关闭：按钮保留但不显示，账号统一由管理员分配
+        self.btn_register = QPushButton("注册账号")
+        self.btn_register.setVisible(False)
+        self.btn_register.setEnabled(False)
+        grid.addWidget(self.btn_register, 3, 1)
+        self.btn_account = QPushButton("账号设置（昵称 / 头像）")
+        self.btn_account.setToolTip("修改昵称与头像；网页端与桌面客户端共用同一份资料")
+        grid.addWidget(self.btn_account, 3, 2)
+        self.btn_logout = QPushButton("退出登录")
+        grid.addWidget(self.btn_logout, 3, 3)
+
+        self.addr_hint = QLabel("尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
+        self.addr_hint.setStyleSheet("color:#b45309;font-size:12px;")
+        self.addr_hint.setVisible(False)
+        grid.addWidget(self.addr_hint, 4, 0, 1, 4)
+        grid.setColumnStretch(1, 1)
+
+        self.btn_login.clicked.connect(self.login_clicked)
+        self.btn_logout.clicked.connect(self.logout_clicked)
+        self.btn_register.clicked.connect(self.register_clicked)
+        self.btn_account.clicked.connect(self.account_clicked)
+
+    def set_address_ok(self, ok):
+        self.addr_hint.setVisible(not ok)
+
+    def apply_auth(self, logged, display="", admin=False, register_open=False,
+                   busy=False):
+        text = ("当前用户：%s%s" % (display, "（管理员）" if admin else "")
+                if logged else "未登录（仅可下载）")
+        self.state_label.setText(text)
+        self.btn_login.setEnabled(not logged and not busy)
+        self.btn_login.setVisible(not logged)
+        self.btn_logout.setEnabled(logged and not busy)
+        self.btn_account.setEnabled(logged and not busy)
+        self.btn_account.setToolTip(
+            "" if logged else "登录后可修改昵称与头像")
+        can_register = bool(register_open and not logged and not busy)
+        self.btn_register.setVisible(can_register)
+        self.btn_register.setEnabled(can_register)
+        self.user_edit.setEnabled(not logged and not busy)
+        self.pass_edit.setEnabled(not logged and not busy)
+        self.chk_remember.setEnabled(self._dpapi and not logged and not busy)
+
+
+class AccountDialog(QDialog):
+    """账号设置：改昵称 + 改头像（图库与设备库共用同一个入口）。"""
+
+    changed = Signal()
+
+    def __init__(self, client, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self.setWindowTitle("账号设置")
+        self.setMinimumWidth(440)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 12)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        self.avatar = QLabel("?")
+        self.avatar.setFixedSize(56, 56)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar.setStyleSheet(
+            "border-radius:28px;background:#f4f5f7;color:#5b6675;font-weight:700;"
+            "font-size:18px;")
+        head.addWidget(self.avatar)
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        self.lbl_user = QLabel("")
+        self.lbl_user.setStyleSheet("font-weight:700;font-size:14px;")
+        self.lbl_hint = QLabel("上传者卡片、图库与设备库优先显示昵称；没有昵称回落账号名。")
+        self.lbl_hint.setStyleSheet("color:#8b95a3;font-size:11.5px;")
+        self.lbl_hint.setWordWrap(True)
+        info.addWidget(self.lbl_user)
+        info.addWidget(self.lbl_hint)
+        head.addLayout(info, 1)
+        v.addLayout(head)
+
+        form = QGridLayout()
+        form.addWidget(QLabel("昵称"), 0, 0)
+        self.ed_nick = QLineEdit()
+        self.ed_nick.setMaxLength(20)
+        self.ed_nick.setPlaceholderText("2~20 个字；留空恢复账号名")
+        form.addWidget(self.ed_nick, 0, 1)
+        self.lbl_nick = QLabel("")
+        self.lbl_nick.setStyleSheet("color:#b45309;font-size:11.5px;")
+        form.addWidget(self.lbl_nick, 1, 1)
+        form.setColumnStretch(1, 1)
+        v.addLayout(form)
+
+        acts = QHBoxLayout()
+        self.btn_avatar = QPushButton("更换头像…")
+        self.btn_avatar.clicked.connect(self._pick_avatar)
+        self.btn_save = QPushButton("保存昵称")
+        self.btn_save.clicked.connect(self._save_nickname)
+        # 关键：不能让「更换头像…」成为默认按钮，否则在昵称框里回车会弹出选图
+        self.btn_avatar.setAutoDefault(False)
+        self.btn_avatar.setDefault(False)
+        self.btn_save.setAutoDefault(False)
+        self.btn_save.setDefault(False)
+        self.ed_nick.returnPressed.connect(self._save_nickname)
+        acts.addWidget(self.btn_avatar)
+        acts.addWidget(self.btn_save)
+        acts.addStretch(1)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_btn = box.button(QDialogButtonBox.StandardButton.Close)
+        close_btn.setText("关闭")
+        close_btn.setAutoDefault(False)
+        box.rejected.connect(self.reject)
+        acts.addWidget(box)
+        v.addLayout(acts)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color:#5b6675;font-size:11.5px;")
+        v.addWidget(self.lbl_status)
+        self._workers = []
+        self._load()
+
+    def _load(self):
+        self.lbl_user.setText(SESSION.display or "未登录")
+        self.ed_nick.setText(SESSION.nickname or "")
+        self._set_avatar_from_cache()
+
+    def _set_avatar_from_cache(self):
+        small, _ver = avatar_cache_paths(SESSION.user)
+        pm = QPixmap(small) if small else QPixmap()
+        if not pm.isNull():
+            self._apply_avatar(pm)
+            return
+        name = SESSION.display or "?"
+        self.avatar.setPixmap(QPixmap())
+        self.avatar.setText(name[:1].upper())
+        hue = avatar_hue(name)
+        bg = QColor.fromHsl((hue * 255) // 360, 158, 230).name()
+        fg = QColor.fromHsl((hue * 255) // 360, 115, 82).name()
+        self.avatar.setStyleSheet(
+            "border-radius:28px;background:%s;color:%s;font-weight:700;font-size:18px;"
+            % (bg, fg))
+
+    def _apply_avatar(self, pm):
+        out = QPixmap(56, 56)
+        out.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addEllipse(0, 0, 56, 56)
+        painter.setClipPath(path)
+        painter.drawPixmap(0, 0, pm.scaled(
+            56, 56, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation))
+        painter.end()
+        self.avatar.setText("")
+        self.avatar.setPixmap(out)
+
+    def _run(self, fn, done, busy=""):
+        if busy:
+            self.lbl_status.setText(busy)
+        worker = _Worker(fn, self)
+        worker.done.connect(done)
+        worker.failed.connect(self._fail)
+        worker.finished.connect(lambda w=worker: self._release(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _release(self, worker):
+        if worker in self._workers:
+            self._workers.remove(worker)
+        worker.deleteLater()
+
+    def _fail(self, exc):
+        self.lbl_status.setText("")
+        QMessageBox.warning(self, "账号设置",
+                            str(exc) if isinstance(exc, ShareError) else str(exc))
+
+    def _save_nickname(self):
+        text = self.ed_nick.text().strip()
+        if text:
+            if len(text) < 2 or len(text) > 20:
+                self.lbl_nick.setText("昵称需要 2~20 个字")
+                return
+            if re.search(r"[\x00-\x1f\x7f<>\"'\\]", text):
+                self.lbl_nick.setText("昵称不能包含引号、尖括号或控制字符")
+                return
+        self.lbl_nick.setText("")
+        self._run(lambda progress: self.client.set_nickname(text),
+                  self._on_saved, "正在保存昵称…")
+
+    def _on_saved(self, data):
+        data = data or {}
+        name = str(data.get("nickname") or "")
+        SESSION.set_profile(nickname=name)
+        self.lbl_status.setText("昵称已保存：%s" % (SESSION.display or ""))
+        self.lbl_user.setText(SESSION.display)
+        self.changed.emit()
+
+    def _pick_avatar(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if not path:
+            return
+        try:
+            if os.path.getsize(path) <= 0:
+                QMessageBox.warning(self, "账号设置", "这张图片是空文件，请换一张。")
+                return
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            QMessageBox.warning(self, "账号设置", "读取图片失败：%s" % exc)
+            return
+        self._run(lambda progress: self.client.upload_avatar(raw),
+                  self._on_avatar, "正在上传头像…")
+
+    def _on_avatar(self, data):
+        data = data or {}
+        url = str(data.get("avatar_url") or "")
+        self.lbl_status.setText("头像已更新，网页端同步生效。")
+        if not url:
+            return
+        self._run(lambda progress: self.client.fetch_avatar(SESSION.user, small=True),
+                  self._on_avatar_bytes, "正在刷新头像…")
+
+    def _on_avatar_bytes(self, raw):
+        pm = QPixmap()
+        if raw:
+            pm.loadFromData(raw)
+        if not pm.isNull():
+            self._apply_avatar(pm)
+        self.changed.emit()
+
+    def closeEvent(self, event):
+        for worker in list(self._workers):
+            if not worker.wait(1200):
+                worker.setParent(None)
+        self._workers = []
+        super().closeEvent(event)
+
+
 class SharedLibraryDialog(QDialog):
     library_changed = Signal()
 
@@ -1326,7 +1947,7 @@ class SharedLibraryDialog(QDialog):
         self._parts_all = []
         self._parts = []
         self._workers = []
-        self._pending = None          # (fn, on_done) 供自签名证书二次重试
+        self._pending = None          # (fn, on_done, worker)：自签名证书/备用地址二次重试用
         self._failed_uploads = []
         self._upload_previews = {}
         self._busy = False
@@ -1336,13 +1957,20 @@ class SharedLibraryDialog(QDialog):
         self._register_open = False
         self._max_attachment_mb = MAX_ATTACHMENT_MB
         self._dpapi = dpapi_available()
-        self._sid = str(QSettings().value(SETTINGS_SID_KEY, "", type=str) or "")
-        self._url = configured_share_url()          # 只认「设置 → 共享设备库」里的地址
-        self._site_name = "共享设备库"
+        # 登录态来自进程内共享会话（与「共享图库（在线）」同一份）
+        self._sid = SESSION.sid
+        self.user = SESSION.user
+        self._url = saved_share_url()               # 未配置时用默认域名，老用户保存的地址原样沿用
+        # 域名连不上时是否已自动切到备用 IP；只在本次窗口内有效，不写回设置
+        self._using_fallback = False
+        self._fallback_reason = ""
         self._thumbs = {}            # (lid, index, small) -> QPixmap
         self._thumb_pending = set()
         self._thumb_queue = []
         self._thumb_workers = []
+        self._avatars = {}           # 上传者 -> QPixmap / None（无头像）
+        self._avatar_pending = set()
+        self._avatar_workers = []
         self._ph_small = self._make_placeholder()
         self._ph_icon = QIcon(self._ph_small)
         self._upload_name = ""
@@ -1362,6 +1990,7 @@ class SharedLibraryDialog(QDialog):
         self._split_ready = False
         self._clamping = False
         self._cat_names = self._builtin_categories()   # 服务端映射兜底
+        self._derived_cat_names = {}
         self.setWindowTitle("共享设备库（在线）")
         self.setMinimumSize(900, 600)
         self.resize(1100, 760)
@@ -1369,25 +1998,62 @@ class SharedLibraryDialog(QDialog):
         self._build_ui()
         self._restore_fields()
         self._apply_auth_state()
+        SESSION.subscribe(self._on_shared_session)
         QTimer.singleShot(200, self._startup)
 
+    def _on_shared_session(self):
+        """另一个窗口登录 / 退出 / 改昵称后，用同一份会话更新本窗口。"""
+        sid, user = SESSION.sid, SESSION.user
+        if user and not self.user:
+            # 图库窗口刚登录：直接沿用同一个 sid，不要求在这里再登录一次
+            self.user = user
+            self._sid = sid
+            self.admin = bool(SESSION.admin)
+            if self.client is not None:
+                self.client.sid = sid
+                self.client.user = user
+            self._apply_auth_state()
+            self._restore_session()
+        elif not user and self.user:
+            self.user = ""
+            self._sid = ""
+            self.admin = False
+            if self.client is not None:
+                self.client.sid = ""
+                self.client.user = ""
+            self._apply_auth_state()
+            self._refresh()
+        elif user:
+            self._apply_auth_state()
+            self._render_cards()
+
     def _builtin_categories(self):
-        """本地内置类型映射，服务端尚未返回 categories 时兜底。"""
+        """当前软件的类型映射：本地自定义名称优先，内置名称兜底。"""
         try:
             from app.db import CATEGORY_NAMES
-            return dict(CATEGORY_NAMES)
+            names = dict(CATEGORY_NAMES)
         except Exception:
-            return {"relay": "继电器", "contactor": "接触器", "controller": "控制器",
-                    "sensor": "传感器", "switch": "开关/按钮", "breaker": "断路器",
-                    "power": "电源", "terminal": "端子", "cabinet": "柜子", "other": "其他"}
+            names = {"relay": "继电器", "contactor": "接触器", "controller": "控制器",
+                     "sensor": "传感器", "switch": "开关/按钮", "breaker": "断路器",
+                     "power": "电源", "terminal": "端子", "cabinet": "柜子",
+                     "other": "其他"}
+        try:
+            if self.db is not None:
+                names.update(dict(self.db.list_categories()))
+        except Exception:
+            pass
+        return names
 
     def _category_label(self, part):
-        """类型中文名：自定义名优先，其次服务端同一份映射，未知原样，空=未分类。"""
         key = str((part or {}).get("category") or "").strip()
-        custom = str((part or {}).get("category_name") or "").strip()
-        if custom and custom != key:
-            return custom
-        return self._cat_names.get(key, "") or ("未分类" if not key else key)
+        source = _category_source(part, self._cat_names, getattr(self, "_derived_cat_names", {}))
+        return category_presentation.label(key, source)
+
+    def _category_path_label(self, part):
+        category = str(part.get("category") or "")
+        return " / ".join(filter(None, (self._category_label(part),
+                                         category_presentation.display_path(
+                                             category, str(part.get("subcategory") or "")))))
 
     def _restore_geometry(self):
         size = QSettings().value(SETTINGS_GEOM_KEY, QSize(1100, 760))
@@ -1487,6 +2153,7 @@ class SharedLibraryDialog(QDialog):
             self._sync_card_layout()
 
     def closeEvent(self, event):
+        SESSION.unsubscribe(self._on_shared_session)
         self._save_geometry()
         super().closeEvent(event)
 
@@ -1500,65 +2167,30 @@ class SharedLibraryDialog(QDialog):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
-        head_box = QGroupBox("共享设备库")
-        grid = QGridLayout(head_box)
-        grid.addWidget(QLabel("账号"), 1, 0)
-        self.user_edit = QLineEdit()
-        self.user_edit.setPlaceholderText("账号或邮箱")
-        grid.addWidget(self.user_edit, 1, 1, 1, 3)
+        # 登录区与「共享图库（在线）」共用同一个组件，保证布局/字段/按钮/提示一致
+        self.account_panel = ShareLoginPanel("共享设备库（在线）", self)
+        self.user_edit = self.account_panel.user_edit
+        self.pass_edit = self.account_panel.pass_edit
+        self.chk_remember = self.account_panel.chk_remember
+        self.btn_login = self.account_panel.btn_login
+        self.btn_logout = self.account_panel.btn_logout
+        self.btn_register = self.account_panel.btn_register
+        self.btn_notice = self.account_panel.btn_notice
+        self.avatar_label = self.account_panel.avatar_label
+        self.site_label = self.account_panel.site_label
+        self.state_label = self.account_panel.state_label
+        self.btn_refresh = self.account_panel.btn_refresh
+        self.btn_avatar = self.account_panel.btn_account
+        self.addr_hint = self.account_panel.addr_hint
+        self.account_panel.set_address_ok(bool(self._url))
+        root.addWidget(self.account_panel)
 
-        grid.addWidget(QLabel("密码"), 2, 0)
-        self.pass_edit = QLineEdit()
-        self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pass_edit.setPlaceholderText("密码")
-        grid.addWidget(self.pass_edit, 2, 1)
-        self.chk_remember = QCheckBox("记住密码并自动登录")
-        if self._dpapi:
-            self.chk_remember.setToolTip(
-                "密码用 Windows DPAPI 加密后保存在本机，只有当前 Windows 账户能解密；退出登录时清除。")
-        else:
-            self.chk_remember.setEnabled(False)
-            self.chk_remember.setText("记住密码（当前系统不支持，已禁用）")
-            self.chk_remember.setToolTip("非 Windows 或系统未提供 DPAPI，出于安全不保存密码。")
-        grid.addWidget(self.chk_remember, 2, 2)
-        self.btn_login = QPushButton("登录")
-        grid.addWidget(self.btn_login, 2, 3)
-
-        self.avatar_label = QLabel("?")
-        self.avatar_label.setFixedSize(28, 28)
-        self.avatar_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.avatar_label.setStyleSheet(
-            "border-radius:14px;background:#f4f5f7;color:#5b6675;font-weight:700;")
-        grid.addWidget(self.avatar_label, 0, 0)
-        self.site_label = QLabel("共享设备库")
-        self.site_label.setStyleSheet("font-size:15px;font-weight:700;")
-        grid.addWidget(self.site_label, 0, 1)
-        self.state_label = QLabel("未登录")
-        self.state_label.setStyleSheet("color:#5b6675;")
-        grid.addWidget(self.state_label, 0, 2)
-        self.btn_refresh = QPushButton("刷新列表")
-        grid.addWidget(self.btn_refresh, 0, 3)
-
-        self.btn_logout = QPushButton("退出登录")
-        grid.addWidget(self.btn_logout, 3, 3)
-        self.btn_notice = QPushButton("通知")
-        self.btn_notice.setToolTip("查看管理员退回/删除等通知")
-        grid.addWidget(self.btn_notice, 3, 0)
-        # 自助注册已关闭：按钮保留但不显示，账号统一由管理员分配
-        self.btn_register = QPushButton("注册账号")
-        self.btn_register.setVisible(False)
-        self.btn_register.setEnabled(False)
-        self.btn_register.clicked.connect(self._register)
-        grid.addWidget(self.btn_register, 3, 1)
-        self.btn_avatar = QPushButton("更换头像")
-        self.btn_avatar.setToolTip("网页端与桌面客户端共用同一份头像")
-        grid.addWidget(self.btn_avatar, 3, 2)
-        self.addr_hint = QLabel("尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
-        self.addr_hint.setStyleSheet("color:#b45309;font-size:12px;")
-        self.addr_hint.setVisible(not self._url)
-        grid.addWidget(self.addr_hint, 4, 0, 1, 4)
-        grid.setColumnStretch(1, 1)
-        root.addWidget(head_box)
+        # 实际在用备用地址时，这里明确说明，避免设置页显示域名、状态栏却出现 IP 而互相矛盾
+        self.net_hint = QLabel("")
+        self.net_hint.setWordWrap(True)
+        self.net_hint.setStyleSheet("color:#b45309;font-size:12px;")
+        self.net_hint.setVisible(False)
+        root.addWidget(self.net_hint)
 
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
@@ -1573,6 +2205,15 @@ class SharedLibraryDialog(QDialog):
         self.cb_sort.addItem("下载次数", "downloads")
         self.cb_sort.addItem("点赞数", "likes")
         search_row.addWidget(self.cb_sort)
+        # 管理员审核筛选：与图库后台同一套措辞，默认「全部」
+        self.cb_lib_status = QComboBox()
+        for label, key in (("全部", ""), ("未审核", "pending"),
+                           ("已通过", "approved"), ("已拒绝", "rejected")):
+            self.cb_lib_status.addItem(label, key)
+        self.cb_lib_status.setToolTip("按审核状态筛选设备库（仅管理员可见）")
+        self.cb_lib_status.setVisible(False)
+        self.cb_lib_status.currentIndexChanged.connect(lambda *_: self._render_cards())
+        search_row.addWidget(self.cb_lib_status)
         root.addLayout(search_row)
 
         body = QSplitter(Qt.Orientation.Vertical)
@@ -1616,9 +2257,13 @@ class SharedLibraryDialog(QDialog):
         cat_lay.setContentsMargins(0, 0, 0, 0)
         cat_lay.setSpacing(4)
         cat_lay.addWidget(QLabel("设备类型"))
-        self.cat_list = QListWidget()
-        self.cat_list.setMinimumWidth(110)
-        self.cat_list.setMaximumWidth(140)
+        self.cat_list = BranchTree()
+        self.cat_list.setHeaderHidden(True)
+        self.cat_list.setIndentation(16)
+        self.cat_list.header().setStretchLastSection(False)
+        self.cat_list.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.cat_list.setMinimumWidth(145)
+        self.cat_list.setMaximumWidth(180)
         cat_lay.addWidget(self.cat_list, 1)
         bottom_lay.addWidget(cat_panel)
 
@@ -1632,6 +2277,7 @@ class SharedLibraryDialog(QDialog):
         self.part_table.setIconSize(QSize(58, 44))
         self.part_table.verticalHeader().setDefaultSectionSize(50)
         self._setup_part_columns()
+        self.part_table.itemDoubleClicked.connect(self._on_part_double_clicked)
         # 类型与引脚在右侧大预览里展示，窄列表不再重复占宽
         self.part_table.setColumnHidden(4, True)
         self.part_table.setColumnHidden(5, True)
@@ -1647,15 +2293,19 @@ class SharedLibraryDialog(QDialog):
         caption = QLabel("零部件预览")
         caption.setStyleSheet("font-size:11.5px;letter-spacing:1px;color:#8b95a3;font-weight:700;")
         detail_lay.addWidget(caption)
-        self.detail_image = QLabel("选择一个零部件\n这里显示大图")
+        self.detail_image = _PreviewLabel("选择一个零部件\n这里显示大图")
         self.detail_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.detail_image.setMinimumHeight(150)
+        # 只在空间充裕时撑大图片区：面板被分隔条压矮时允许收缩，
+        # 否则布局会按 150px 硬性回夹，标题/信息文字被顶到图片上重叠。
+        self.detail_image.setMinimumHeight(24)
+        self.detail_image.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                        QSizePolicy.Policy.Preferred)
         self.detail_image.setStyleSheet(
             "background:#f7f8fa;border:1px solid #e3e6ea;border-radius:8px;"
             "color:#8b95a3;font-size:12px;")
         detail_lay.addWidget(self.detail_image, 1)
-        self.detail_title = QLabel("未选择零部件")
-        self.detail_title.setWordWrap(True)
+        # 名称固定单行，超长中间省略，保证文字块高度恒定且永远在图片下方
+        self.detail_title = _ElidedLabel("未选择零部件")
         self.detail_title.setStyleSheet("font-size:14px;font-weight:700;")
         detail_lay.addWidget(self.detail_title)
         self.detail_meta = QLabel("在左侧零件列表点选一项，可查看型号、类型与引脚信息。")
@@ -1686,8 +2336,10 @@ class SharedLibraryDialog(QDialog):
 
         self.setStyleSheet(
             "QFrame#libCard{background:#ffffff;border:1px solid #e3e6ea;border-radius:10px;}"
+            "QFrame#libCard[state=\"pending\"]{border:2px solid #16a34a;}"
+            "QFrame#libCard[state=\"rejected\"]{border:2px solid #dc2626;}"
             "QFrame#libCard:hover{border-color:#f0b489;background:#fffaf6;}"
-            "QFrame#libCard[selected=\"true\"]{border-color:#e8611a;background:#fff5ed;}"
+            "QFrame#libCard[selected=\"true\"]{border:2px solid #e8611a;background:#fff5ed;}"
             "QFrame#detailBox{background:#ffffff;border:1px solid #e3e6ea;border-radius:10px;}")
 
         self.lib_state = QLabel("")
@@ -1697,9 +2349,13 @@ class SharedLibraryDialog(QDialog):
         root.addWidget(self.lib_state)
 
         actions = QHBoxLayout()
+        self.btn_upload_whole = QPushButton("上传整个本地库…")
+        self.btn_upload_whole.setToolTip(
+            "把本地通用设备库 .ocdb 整份原样上传（含全部附件与图片）")
         self.btn_upload_local = QPushButton("从本地设备库上传…")
-        self.btn_upload = QPushButton("上传 .oclib 文件…")
+        self.btn_upload = QPushButton("上传 .ocdb / .oclib 文件…")
         self.btn_retry = QPushButton("重试失败项")
+        actions.addWidget(self.btn_upload_whole)
         actions.addWidget(self.btn_upload_local)
         actions.addWidget(self.btn_upload)
         actions.addWidget(self.btn_retry)
@@ -1746,6 +2402,7 @@ class SharedLibraryDialog(QDialog):
         hint.setStyleSheet("color:#8b95a3;font-size:12px;")
         root.addWidget(hint)
 
+        self.btn_upload_whole.clicked.connect(self._choose_upload_whole)
         self.btn_upload_local.clicked.connect(self._choose_upload_local)
         self.btn_upload.clicked.connect(self._choose_upload)
         self.btn_retry.clicked.connect(self._retry_uploads)
@@ -1756,8 +2413,9 @@ class SharedLibraryDialog(QDialog):
         self.btn_delete.clicked.connect(self._delete_library)
         self.btn_approve.clicked.connect(lambda: self._admin_review("approve"))
         self.btn_reject.clicked.connect(lambda: self._admin_review("hide"))
-        self.btn_login.clicked.connect(self._login)
-        # 注册入口已隐藏，不再绑定点击事件
+        self.account_panel.login_clicked.connect(self._login)
+        self.account_panel.register_clicked.connect(self._register)
+        self.account_panel.account_clicked.connect(self._open_account)
         self.btn_notice.clicked.connect(self._show_notifications)
         self.btn_logout.clicked.connect(self._logout)
         self.btn_refresh.clicked.connect(self._refresh)
@@ -1768,9 +2426,13 @@ class SharedLibraryDialog(QDialog):
         self.search_edit.returnPressed.connect(self._refresh)
         self.search_edit.textChanged.connect(self._on_search_changed)
         self.part_table.itemSelectionChanged.connect(self._update_selection_label)
+        self._visible_thumb_timer = QTimer(self)
+        self._visible_thumb_timer.setSingleShot(True)
+        self._visible_thumb_timer.timeout.connect(self._request_visible_part_thumbs)
+        self.part_table.verticalScrollBar().valueChanged.connect(self._schedule_visible_thumbs)
+        self.part_table.verticalScrollBar().rangeChanged.connect(self._schedule_visible_thumbs)
         self.pass_edit.returnPressed.connect(self._login)
-        self.btn_avatar.clicked.connect(self._change_avatar)
-        self.cat_list.currentRowChanged.connect(self._apply_part_filter)
+        self.cat_list.currentItemChanged.connect(self._apply_part_filter)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(350)
@@ -1799,6 +2461,13 @@ class SharedLibraryDialog(QDialog):
         if not self._url:
             self.status.setText("尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
             return
+        # 图库窗口可能已经先登录：以共享会话为准，不要再用构造时的旧状态覆盖
+        SESSION.reload()
+        if SESSION.sid and not self._sid:
+            self._sid = SESSION.sid
+        if SESSION.user and not self.user:
+            self.user = SESSION.user
+            self.admin = bool(SESSION.admin)
         self._refresh_register_state()
         if self._sid:
             self._restore_session()
@@ -1837,7 +2506,7 @@ class SharedLibraryDialog(QDialog):
         if self.client is not None:
             self.client.sid = ""
             self.client.user = ""
-        QSettings().remove(SETTINGS_SID_KEY)
+        SESSION.clear()
         self._apply_auth_state()
         if reason:
             self.status.setText(reason)
@@ -1858,7 +2527,7 @@ class SharedLibraryDialog(QDialog):
     def _on_session_restored(self, data):
         if not data:
             self._sid = ""
-            QSettings().remove(SETTINGS_SID_KEY)
+            SESSION.clear()
             self._apply_auth_state()
             if self.chk_remember.isChecked() and self.pass_edit.text():
                 self._login(auto=True)
@@ -1867,17 +2536,16 @@ class SharedLibraryDialog(QDialog):
             return
         self.user = str(data.get("user") or "")
         self.admin = bool(data.get("admin"))
-        site = str(data.get("site_name") or "").strip()
-        if site:
-            self._site_name = site
-            self.site_label.setText(site)
+        # 左上角统一用「共享设备库（在线）」，不再显示站点名「橘子电气」
         cats = data.get("categories")
         if isinstance(cats, dict) and cats:
             self._cat_names.update(cats)
         self._avatar_url = str(data.get("avatar_url") or "")
         self._avatar_checked = False
         self.client.user = self.user
-        QSettings().setValue(SETTINGS_USER_KEY, self.user)
+        SESSION.set_login(self._sid, self.user,
+                          nickname=str(data.get("nickname") or ""),
+                          admin=self.admin)
         self._set_avatar_placeholder()
         self._apply_auth_state()
         self._refresh()
@@ -1885,29 +2553,18 @@ class SharedLibraryDialog(QDialog):
 
     def _apply_auth_state(self):
         logged = bool(self.user)
-        if logged:
-            text = "当前用户：%s%s" % (self.user, "（管理员）" if self.admin else "")
-        else:
-            text = "未登录（仅可下载）"
-        self.state_label.setText(text)
-        self.btn_login.setEnabled(not logged and not self._busy)
-        self.btn_login.setVisible(not logged)
-        self.btn_logout.setEnabled(logged and not self._busy)
-        self.btn_avatar.setEnabled(logged and not self._busy)
-        # 注册按钮只在后台开启自助注册且未登录时出现
-        can_register = bool(self._register_open and not logged and not self._busy)
-        self.btn_register.setVisible(can_register)
-        self.btn_register.setEnabled(can_register)
+        self.account_panel.apply_auth(logged, SESSION.display or self.user,
+                                      self.admin, self._register_open, self._busy)
         self.btn_notice.setEnabled(logged and not self._busy)
         self.btn_notice.setToolTip("" if logged else "登录后可查看通知")
+        self.cb_lib_status.setVisible(bool(logged and self.admin))
         self._update_notice_button(self._unread)
         if not logged:
             self._set_avatar_placeholder("")
-        self.user_edit.setEnabled(not logged and not self._busy)
-        self.pass_edit.setEnabled(not logged and not self._busy)
-        self.chk_remember.setEnabled(self._dpapi and not logged and not self._busy)
         self.btn_upload_local.setEnabled(logged and not self._busy)
         self.btn_upload_local.setToolTip("" if logged else "登录后可上传")
+        self.btn_upload_whole.setEnabled(logged and not self._busy)
+        self.btn_upload_whole.setToolTip("" if logged else "登录后可上传")
         self.btn_upload.setEnabled(logged and not self._busy)
         self.btn_upload.setToolTip("" if logged else "登录后可上传")
         can_browse = bool(self._url) and not self._busy
@@ -1982,13 +2639,17 @@ class SharedLibraryDialog(QDialog):
         painter.end()
         return pm
 
-    def _request_thumb(self, lid, index, small=True):
+    def _request_thumb(self, lid, index, small=True, priority=False):
         key = (str(lid), int(index), bool(small))
         if key in self._thumbs or key in self._thumb_pending or key in self._thumb_queue:
             return
-        if self.client is None or not self.user:
+        # 预览属于公开读接口：游客（未登录）也要加载，不能再用 self.user 拦掉
+        if self.client is None:
             return
-        self._thumb_queue.append(key)
+        if priority:
+            self._thumb_queue.insert(0, key)
+        else:
+            self._thumb_queue.append(key)
         self._pump_thumbs()
 
     def _pump_thumbs(self):
@@ -1997,7 +2658,11 @@ class SharedLibraryDialog(QDialog):
             if key in self._thumbs or key in self._thumb_pending:
                 continue
             self._thumb_pending.add(key)
-            worker = _ThumbWorker(self.client, key, self)
+            from .db import resolve_variant
+            part = next((part for lib in self._libraries if str(lib.get("id")) == key[0]
+                         for part in lib.get("parts", []) if part.get("index") == key[1]), {})
+            split = resolve_variant(part.get("category"), part.get("symbol_variant")) == "split"
+            worker = _ThumbWorker(self.client, key, self, split=split)
             self._thumb_workers.append(worker)
             worker.done.connect(self._on_thumb_done)
             worker.failed.connect(self._on_thumb_failed)
@@ -2008,15 +2673,40 @@ class SharedLibraryDialog(QDialog):
         key, data = payload
         self._thumb_pending.discard(key)
         pm = QPixmap()
-        ok = bool(data) and pm.loadFromData(bytes(data or b""), "PNG")
+        if isinstance(data, dict):
+            from .device_preview import _preview_target, render_device_image
+            width, height = (120, 70) if key[2] else (440, 300)
+            connector_id, pins_shown = _preview_target(data)
+            rendered = render_device_image(data, width, height, connector_id, pins_shown)
+            if rendered is not None:
+                pm = QPixmap.fromImage(rendered)
+        elif data:
+            pm.loadFromData(bytes(data), "PNG")
+        ok = not pm.isNull()
         self._thumbs[key] = pm if ok else None
-        self._apply_thumbs()
+        self._apply_thumb(key)
 
     def _on_thumb_failed(self, payload):
         key, _exc = payload
         self._thumb_pending.discard(key)
         self._thumbs[key] = None
-        self._apply_thumbs()
+        self._apply_thumb(key)
+
+    def _apply_thumb(self, key):
+        lid, index, small = key
+        pm = self._thumbs[key]
+        if small:
+            if lid == self._selected_id:
+                for row, part in enumerate(self._parts):
+                    if int(part.get("index", 0)) == index:
+                        item = self.part_table.item(row, 1)
+                        if item is not None:
+                            item.setIcon(QIcon(pm) if pm is not None else self._ph_icon)
+                        break
+        elif lid == self._selected_id:
+            selected = self._selected_parts()
+            if selected and int(selected[0].get("index", 0)) == index:
+                self._update_detail_preview()
 
     def _release_thumb(self, worker):
         if worker in self._thumb_workers:
@@ -2025,16 +2715,7 @@ class SharedLibraryDialog(QDialog):
         self._pump_thumbs()
 
     def _apply_thumbs(self):
-        """把已缓存的封面/缩略图贴到卡片、零件表与右侧大预览。"""
-        for lib in self._libraries:
-            card = self._cards.get(str(lib.get("id") or ""))
-            if card is None:
-                continue
-            cover = lib.get("cover")
-            pm = (self._thumbs.get((str(lib.get("id")), cover, True))
-                  if isinstance(cover, int) else None)
-            card.set_cover(pm)
-
+        """把已缓存的缩略图贴到零件表与右侧大预览；卡片封面固定用头像。"""
         lib = self._selected_library()
         if lib:
             lid = str(lib.get("id") or "")
@@ -2042,31 +2723,73 @@ class SharedLibraryDialog(QDialog):
                 item = self.part_table.item(row, 1)
                 if item is None:
                     continue
-                if part.get("has_preview"):
-                    pm = self._thumbs.get((lid, int(part.get("index", 0)), True))
-                    item.setIcon(QIcon(pm) if isinstance(pm, QPixmap) else self._ph_icon)
-                else:
-                    item.setIcon(self._ph_icon)
+                pm = self._thumbs.get((lid, int(part.get("index", 0)), True))
+                item.setIcon(QIcon(pm) if isinstance(pm, QPixmap) else self._ph_icon)
         self._update_detail_preview()
 
     def _ensure_client(self):
-        url = self._url
-        if not url:
+        if not self._url:
             QMessageBox.warning(self, "共享设备库",
                                 "尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
             self.status.setText("尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
             return False
-        if self.client is None or self.client.base_url != url:
-            self.client = SharedClient(url, sid=self._sid)
+        target = FALLBACK_SHARE_URL if self._using_fallback else self._url
+        if self.client is None or self.client.base_url != normalize_url(target):
+            self.client = SharedClient(target, sid=self._sid)
+            self.client.max_attachment_mb = self._max_attachment_mb
+        return True
+
+    def _update_net_hint(self):
+        """明确写出当前实际在用的地址，避免与「设置」页显示的地址互相矛盾。"""
+        if not self._using_fallback:
+            self.net_hint.setText("")
+            self.net_hint.setVisible(False)
+            return
+        lines = str(self._fallback_reason or "").strip().splitlines()
+        reason = lines[0][:120] if lines else "连接失败"
+        self.net_hint.setText(
+            "当前使用备用地址 %s（原地址 %s 连接失败：%s）。"
+            "域名恢复后重新打开本窗口会自动切回。" % (FALLBACK_SHARE_URL, self._url, reason))
+        self.net_hint.setToolTip(
+            "首次连接 %s 失败（DNS 解析不到 / 证书错误 / 超时），已自动改用备用 IP 重试。\n"
+            "「设置 → 共享设备库」里的地址没有被修改，下次打开窗口会重新优先尝试域名。" % self._url)
+        self.net_hint.setVisible(True)
+
+    def _switch_to_fallback(self, reason):
+        """切到备用 IP；只影响本次窗口，不写回 devlib/share_url。"""
+        old = self.client
+        self._using_fallback = True
+        self._fallback_reason = reason
+        self.client = SharedClient(FALLBACK_SHARE_URL,
+                                   sid=self._sid or (old.sid if old else ""),
+                                   insecure=bool(old.insecure) if old else False)
+        self.client.max_attachment_mb = self._max_attachment_mb
+        self._update_net_hint()
+
+    def _try_fallback(self, worker, exc):
+        """域名连不上（DNS / TLS / 超时）时，自动换备用 IP 重试一次。"""
+        pending = self._pending
+        if self._using_fallback or not pending or pending[2] is not worker:
+            return False
+        if not isinstance(exc, ShareError) or exc.status != 0:
+            return False
+        if exc.kind not in ("network", "ssl"):
+            return False
+        if normalize_url(self._url).lower() != DEFAULT_SHARE_URL.lower():
+            return False
+        fn, on_done = pending[0], pending[1]
+        self._pending = None
+        self._switch_to_fallback(str(exc))
+        self._run(fn, on_done, "原地址连接失败，正在改用备用地址重试…")
         return True
 
     # ---------------- 后台任务 ----------------
     def _run(self, fn, on_done, busy_text):
         if self._busy:
             return
-        self._pending = (fn, on_done)
         self._set_busy(True, busy_text)
         worker = _Worker(fn, self)
+        self._pending = (fn, on_done, worker)
         self._workers.append(worker)
         worker.progressed.connect(self._on_progress)
         worker.done.connect(lambda result: self._finish(worker, on_done, result))
@@ -2089,6 +2812,7 @@ class SharedLibraryDialog(QDialog):
 
     def _finish(self, worker, on_done, result):
         self._release(worker)
+        self._pending = None
         self._set_busy(False)
         self.status.setText("")
         if on_done:
@@ -2097,6 +2821,9 @@ class SharedLibraryDialog(QDialog):
     def _fail(self, worker, exc):
         self._release(worker)
         self._set_busy(False)
+        # 域名连不上时优先自动换备用地址，而不是直接弹错误框
+        if self._try_fallback(worker, exc):
+            return
         if isinstance(exc, ShareError) and exc.kind == "ssl" and self.client \
                 and not self.client.insecure and self._pending:
             answer = QMessageBox.question(
@@ -2106,7 +2833,7 @@ class SharedLibraryDialog(QDialog):
                 QMessageBox.StandardButton.No)
             if answer == QMessageBox.StandardButton.Yes:
                 self.client.insecure = True
-                fn, on_done = self._pending
+                fn, on_done = self._pending[0], self._pending[1]
                 self._pending = None
                 self._run(fn, on_done, "正在跳过证书校验重试…")
                 return
@@ -2118,6 +2845,9 @@ class SharedLibraryDialog(QDialog):
         if self._auto_mode:
             self._auto_mode = False
             self._enter_guest("自动登录失败：%s（已进入游客模式，仅可下载）" % msg)
+            return
+        if isinstance(exc, ShareError) and exc.kind == "network":
+            self.status.setText(msg)
             return
         QMessageBox.warning(self, "共享设备库", msg)
 
@@ -2147,8 +2877,7 @@ class SharedLibraryDialog(QDialog):
         self.user = str(data.get("user") or self.user_edit.text().strip())
         self.admin = False
         self._sid = self.client.sid
-        QSettings().setValue(SETTINGS_SID_KEY, self._sid)
-        QSettings().setValue(SETTINGS_USER_KEY, self.user)
+        SESSION.set_login(self._sid, self.user)
         self._save_credentials()
         self.pass_edit.clear()
         self.status.setText("登录成功。")
@@ -2370,7 +3099,7 @@ class SharedLibraryDialog(QDialog):
 
     # ---------------- 头像（网页端与客户端共用） ----------------
     def _set_avatar_placeholder(self, name=None):
-        name = str(name or self.user or "")
+        name = str(name or SESSION.display or self.user or "")
         self.avatar_label.setPixmap(QPixmap())
         if not name:
             self.avatar_label.setText("?")
@@ -2442,60 +3171,35 @@ class SharedLibraryDialog(QDialog):
         except OSError:
             pass
 
-    def _change_avatar(self):
-        if not self.user or self._busy or not self._ensure_client():
+    def _open_account(self):
+        """账号设置：昵称 + 头像（图库与设备库共用同一个对话框）。"""
+        if not self.user:
+            QMessageBox.information(self, "账号设置", "请先登录后再修改昵称与头像。")
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "更换头像", "", "图片 (*.png *.jpg *.jpeg *.webp)")
-        if not path:
+        if not self._ensure_client():
             return
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            QMessageBox.warning(self, "更换头像", "无法读取这个文件。")
-            return
-        if size > AVATAR_MAX_BYTES:
-            QMessageBox.warning(self, "更换头像", "图片不能超过 2MB，请先压缩或裁剪。")
-            return
-        img = QImage(path)
-        if img.isNull():
-            QMessageBox.warning(self, "更换头像", "图片无法识别，请换一张 JPG / PNG / WebP。")
-            return
-        side = min(img.width(), img.height())
-        if not side:
-            QMessageBox.warning(self, "更换头像", "图片尺寸无效。")
-            return
-        cropped = img.copy((img.width() - side) // 2, (img.height() - side) // 2,
-                           side, side).scaled(
-            AVATAR_SIZE, AVATAR_SIZE, Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.SmoothTransformation)
-        tmp = os.path.join(tempfile.gettempdir(),
-                           "oc_avatar_%d.png" % int(time.time() * 1000))
-        if not cropped.save(tmp, "PNG"):
-            QMessageBox.warning(self, "更换头像", "图片处理失败，请换一张试试。")
-            return
-        try:
-            with open(tmp, "rb") as f:
-                data = f.read()
-        except OSError:
-            data = b""
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        if not data:
-            QMessageBox.warning(self, "更换头像", "图片处理失败，请换一张试试。")
-            return
-        self._run(lambda progress: self.client.upload_avatar(data),
-                  self._on_avatar_uploaded, "正在上传头像…")
+        dlg = AccountDialog(self.client, self)
+        dlg.changed.connect(self._on_account_changed)
+        dlg.exec()
+        self._on_account_changed()
 
-    def _on_avatar_uploaded(self, data):
-        self._avatar_url = str((data or {}).get("avatar_url") or "")
+    def _on_account_changed(self):
+        if not self.user or not self.client:
+            return
+        self._run(lambda progress: self.client.profile(),
+                  self._on_profile_refreshed, "正在同步账号资料…")
+
+    def _on_profile_refreshed(self, data):
+        data = data or {}
+        nick = str(data.get("nickname") or "")
+        if nick != SESSION.nickname:
+            SESSION.set_profile(nickname=nick)
+        self._avatar_url = str(data.get("avatar_url") or "")
         self._avatar_checked = True
-        self.status.setText("头像已更新，网页端与客户端共用同一份。")
-        if self._avatar_url:
-            self._run(lambda progress: self.client.fetch_avatar(self.user),
-                      self._on_avatar_fetched, "正在刷新头像…")
+        self._sync_avatar(self._avatar_url)
+        self._apply_auth_state()
+        self._refresh()
+        self.status.setText("账号资料已更新：%s" % (SESSION.display or self.user))
 
     def _save_credentials(self):
         s = QSettings()
@@ -2530,7 +3234,7 @@ class SharedLibraryDialog(QDialog):
         self._sid = ""
         self._avatar_url = ""
         self._avatar_checked = False
-        QSettings().remove(SETTINGS_SID_KEY)
+        SESSION.clear()
         self._clear_credentials()
         self._clear_cards()
         self._selected_id = ""
@@ -2610,7 +3314,8 @@ class SharedLibraryDialog(QDialog):
             return
         q = self.search_edit.text().strip()
         sort = str(self.cb_sort.currentData() or "time")
-        self._run(lambda progress: self.client.libraries(q, sort), self._fill_libraries,
+        self._run(lambda progress: self.client.libraries(
+            q, sort, review=self.admin), self._fill_libraries,
                   "正在刷新列表…")
 
     def _library_tooltip(self, lib):
@@ -2620,7 +3325,7 @@ class SharedLibraryDialog(QDialog):
         status_text = {"approved": "已公开", "hidden": "已下架",
                        "pending": "审核中", "deleted": "已删除"}.get(status, status)
         lines = ["库名：%s" % (lib.get("name") or "未命名设备库"),
-                 "作者：%s" % (lib.get("owner") or "-"),
+                 "作者：%s" % (lib.get("owner_name") or lib.get("owner") or "-"),
                  "上传时间：%s" % human_time(lib.get("mtime")),
                  "零件数：%d" % int(lib.get("count") or 0),
                  "大小：%s" % human_size(lib.get("size")),
@@ -2632,7 +3337,8 @@ class SharedLibraryDialog(QDialog):
                  "状态：%s" % status_text]
         if status == "pending":
             lines.append("待审核：提交人 %s，提交时间 %s" % (
-                lib.get("owner") or "-", human_time(lib.get("mtime"))))
+                lib.get("owner_name") or lib.get("owner") or "-",
+                human_time(lib.get("mtime"))))
             lines.append("提示：审核通过后其他人才可见，可在「通知」查看结果。")
         if status in ("hidden", "deleted") and lib.get("status_reason"):
             lines.append("%s原因：%s"
@@ -2649,6 +3355,35 @@ class SharedLibraryDialog(QDialog):
 
     def _on_card_clicked(self, lib):
         self._select_library(lib)
+
+    def _on_card_double_clicked(self, lib):
+        self._select_library(lib)
+        parts = self._parts_all or []
+        if parts:
+            self._open_remote_device_review(parts[0])
+
+    def _on_part_double_clicked(self, item):
+        if item is None:
+            return
+        row = item.row()
+        if 0 <= row < len(self._parts):
+            self._open_remote_device_review(self._parts[row])
+
+    def _open_remote_device_review(self, part):
+        lib = self._selected_library()
+        if not lib or not self.client or not part or self._busy:
+            return
+        lid, index = lib["id"], int(part["index"])
+        category = self._category_path_label(part)
+
+        def show(device):
+            from .shared_device_detail import SharedDeviceDetailDialog
+            dialog = SharedDeviceDetailDialog(device, category, self)
+            dialog.exec()
+            dialog.deleteLater()
+
+        self._run(lambda progress: self.client.fetch_device_detail(lid, index),
+                  show, "正在读取零部件详情…")
 
     def _select_library(self, lib):
         lid = str((lib or {}).get("id") or "")
@@ -2675,31 +3410,51 @@ class SharedLibraryDialog(QDialog):
             self._selected_id = ""
             self._show_parts()
         self._apply_thumbs()
+        self._apply_avatars()
         for lib in self._libraries:
+            owner = str(lib.get("owner") or "")
+            if lib.get("owner_avatar"):
+                self._request_avatar(owner)
             cover = lib.get("cover")
             if isinstance(cover, int):
                 self._request_thumb(lib.get("id"), cover)
-        self.status.setText("共 %d 个设备库。" % len(self._libraries))
+        shown = len(self._filtered_libraries())
+        if shown != len(self._libraries):
+            self.status.setText("共 %d 个设备库（当前筛选显示 %d 个）。"
+                                % (len(self._libraries), shown))
+        else:
+            self.status.setText("共 %d 个设备库。" % len(self._libraries))
         self._apply_auth_state()
         if not self._avatar_checked:
             self._avatar_checked = True
             self._sync_avatar(self._avatar_url)
 
+    def _filtered_libraries(self):
+        """管理员按审核状态筛选后的列表；非管理员或选「全部」时原样返回。"""
+        status = self.cb_lib_status.currentData() if hasattr(self, "cb_lib_status") \
+            and self.cb_lib_status.isVisible() else ""
+        if not status:
+            return self._libraries
+        return [x for x in self._libraries
+                if str(x.get("status") or "approved") == status]
+
     def _render_cards(self):
         self._clear_cards()
         cols = max(1, self._card_columns)
-        visible = (self._libraries if self._show_all_cards
-                   else self._libraries[:self._card_limit])
+        libs = self._filtered_libraries()
+        visible = (libs if self._show_all_cards
+                   else libs[:self._card_limit])
         for idx, lib in enumerate(visible):
             card = _LibraryCard(lib, self.card_host)
             card.set_tooltip(self._library_tooltip(lib))
             card.clicked.connect(self._on_card_clicked)
+            card.double_clicked.connect(self._on_card_double_clicked)
             self._cards[str(lib.get("id") or "")] = card
             self._card_grid.addWidget(card, idx // cols, idx % cols)
         for col in range(CARD_COLUMNS_MAX):
             self._card_grid.setColumnStretch(col, 1 if col < cols else 0)
 
-        total = len(self._libraries)
+        total = len(libs)
         show_more = total > self._card_limit
         self.btn_more.setVisible(show_more)
         if show_more:
@@ -2708,11 +3463,57 @@ class SharedLibraryDialog(QDialog):
             else:
                 self.btn_more.setText("查看更多…（共 %d 个）" % total)
         self._apply_thumbs()
+        self._apply_avatars()
         if self.client is not None:
             for lib in visible:
+                owner = str(lib.get("owner") or "")
+                if lib.get("owner_avatar"):
+                    self._request_avatar(owner)
                 cover = lib.get("cover")
                 if isinstance(cover, int):
                     self._request_thumb(lib.get("id"), cover)
+
+    def _apply_avatars(self):
+        for lib in self._libraries:
+            card = self._cards.get(str(lib.get("id") or ""))
+            if card is None:
+                continue
+            owner = str(lib.get("owner") or "")
+            pm = self._avatars.get(owner)
+            if pm is not None:
+                card.set_avatar(pm)
+
+    def _request_avatar(self, owner):
+        owner = str(owner or "")
+        if not owner or owner in self._avatars or owner in self._avatar_pending:
+            return
+        if self.client is None:
+            return
+        self._avatar_pending.add(owner)
+        worker = _AvatarWorker(self.client, owner, self)
+        self._avatar_workers.append(worker)
+        worker.done.connect(self._on_avatar_done)
+        worker.failed.connect(self._on_avatar_failed)
+        worker.finished.connect(lambda _w=worker: self._release_avatar(_w))
+        worker.start()
+
+    def _on_avatar_done(self, payload):
+        owner, data = payload
+        self._avatar_pending.discard(owner)
+        pm = QPixmap()
+        ok = bool(data) and pm.loadFromData(bytes(data or b""), "PNG")
+        self._avatars[owner] = pm if ok else None
+        self._apply_avatars()
+
+    def _on_avatar_failed(self, payload):
+        owner, _exc = payload
+        self._avatar_pending.discard(owner)
+        self._avatars[owner] = None
+
+    def _release_avatar(self, worker):
+        if worker in self._avatar_workers:
+            self._avatar_workers.remove(worker)
+        worker.deleteLater()
 
     def _toggle_more_cards(self):
         """库太多时打开完整列表；选中后展开全部卡片并定位到该库。"""
@@ -2773,6 +3574,7 @@ class SharedLibraryDialog(QDialog):
     def _show_parts(self):
         lib = self._selected_library()
         self._parts_all = list((lib or {}).get("parts") or [])
+        self._derived_cat_names = _derived_category_labels(self._parts_all)
         if not lib:
             self._parts = []
             self.part_table.setRowCount(0)
@@ -2782,41 +3584,60 @@ class SharedLibraryDialog(QDialog):
             self._update_detail_preview()
             return
         current = self.cat_list.currentItem()
-        wanted = (str(current.data(Qt.ItemDataRole.UserRole) or "")
-                  if current else ALL_CATEGORIES_KEY)
-        counts, order, labels = {}, [], {}
+        role = Qt.ItemDataRole.UserRole
+        wanted = current.data(0, role) if current else ALL_CATEGORIES_KEY
+        expanded = {item.data(0, role): item.isExpanded()
+                    for item in iter_tree_items(self.cat_list) if item.childCount()}
+        counts, labels = {}, {}
         for part in self._parts_all:
-            key = str(part.get("category") or "")
-            if key not in counts:
-                counts[key] = 0
-                order.append(key)
-                labels[key] = self._category_label(part)
-            counts[key] += 1
+            category = str(part.get("category") or "")
+            subcategory = str(part.get("subcategory") or "")
+            pieces = subcategory.split("/") if subcategory else []
+            for depth in range(len(pieces) + 1):
+                path = "/".join(pieces[:depth])
+                key = (category, path)
+                if key not in counts:
+                    counts[key] = 0
+                    labels[key] = (
+                        category_presentation.subcategory_label(category, path)
+                        if depth else self._category_label(part))
+                counts[key] += 1
         self.cat_list.blockSignals(True)
         self.cat_list.clear()
-        all_item = QListWidgetItem("全部 (%d)" % len(self._parts_all))
-        all_item.setData(Qt.ItemDataRole.UserRole, ALL_CATEGORIES_KEY)
-        self.cat_list.addItem(all_item)
-        for key in order:
-            item = QListWidgetItem("%s (%d)" % (labels[key], counts[key]))
-            item.setData(Qt.ItemDataRole.UserRole, key)
-            self.cat_list.addItem(item)
-        target = 0
-        for row in range(self.cat_list.count()):
-            if str(self.cat_list.item(row).data(Qt.ItemDataRole.UserRole) or "") == wanted:
-                target = row
-                break
-        self.cat_list.setCurrentRow(target)
+        all_item = QTreeWidgetItem(self.cat_list, ["全部 (%d)" % len(self._parts_all)])
+        all_item.setData(0, role, ALL_CATEGORIES_KEY)
+        nodes = {}
+        target = all_item
+        for key in sorted(counts):
+            category, subcategory = key
+            parent = nodes[(category, subcategory.rpartition("/")[0])] if subcategory else self.cat_list
+            item = QTreeWidgetItem(parent, ["%s (%d)" % (labels[key], counts[key])])
+            nodes[key] = item
+            source = _category_source({"category": category}, self._cat_names, self._derived_cat_names)
+            item.setIcon(0, theme.folder_icon() if subcategory else category_icons.category_icon(
+                category, source))
+            item.setToolTip(0, self._category_path_label(
+                {"category": category, "subcategory": subcategory}))
+            item.setData(0, role, json.dumps(key, ensure_ascii=False))
+            if item.data(0, role) == wanted:
+                target = item
+        for item in nodes.values():
+            if item.childCount():
+                item.setExpanded(expanded.get(item.data(0, role), True))
+        self.cat_list.setCurrentItem(target)
         self.cat_list.blockSignals(False)
         self._apply_part_filter()
 
     def _apply_part_filter(self, *_args):
         item = self.cat_list.currentItem()
-        data = (str(item.data(Qt.ItemDataRole.UserRole) or "")
+        data = (str(item.data(0, Qt.ItemDataRole.UserRole) or "")
                 if item else ALL_CATEGORIES_KEY)
         cat = None if data == ALL_CATEGORIES_KEY else data
-        self._parts = [p for p in self._parts_all
-                       if cat is None or str(p.get("category") or "") == cat]
+        category, subcategory = json.loads(cat) if cat is not None else (None, "")
+        self._parts = [p for p in self._parts_all if category is None or (
+            str(p.get("category") or "") == category and (
+                not subcategory or str(p.get("subcategory") or "") == subcategory
+                or str(p.get("subcategory") or "").startswith(subcategory + "/")))]
         self.part_table.setRowCount(len(self._parts))
         for row, part in enumerate(self._parts):
             raw = str(part.get("name") or "").strip()
@@ -2829,7 +3650,7 @@ class SharedLibraryDialog(QDialog):
                       "",
                       shown,
                       model or "-",
-                      self._category_label(part),
+                      self._category_path_label(part),
                       "%d 个 / %d 脚" % (int(part.get("connectors") or 0),
                                         int(part.get("pins") or 0))]
             for col, val in enumerate(values):
@@ -2842,12 +3663,7 @@ class SharedLibraryDialog(QDialog):
         self.part_table.resizeRowsToContents()
         self.sel_label.setText("")
         self._apply_thumbs()
-        lib = self._selected_library()
-        if lib:
-            lid = lib.get("id")
-            for part in self._parts:
-                if part.get("has_preview"):
-                    self._request_thumb(lid, int(part.get("index", 0)))
+        self._schedule_visible_thumbs()
         self._update_detail_preview()
         self._apply_auth_state()
 
@@ -2857,6 +3673,19 @@ class SharedLibraryDialog(QDialog):
             return []
         rows = sorted({i.row() for i in model.selectedRows()})
         return [self._parts[r] for r in rows if 0 <= r < len(self._parts)]
+
+    def _schedule_visible_thumbs(self, *_):
+        self._visible_thumb_timer.start(0)
+
+    def _request_visible_part_thumbs(self):
+        lib = self._selected_library()
+        first = self.part_table.rowAt(0)
+        if lib is None or first < 0:
+            return
+        last = self.part_table.rowAt(self.part_table.viewport().height() - 1)
+        last = len(self._parts) - 1 if last < 0 else last
+        for part in self._parts[first:last + 3]:
+            self._request_thumb(lib["id"], int(part.get("index", 0)), priority=True)
 
     def _update_selection_label(self):
         parts = self._selected_parts()
@@ -2880,9 +3709,10 @@ class SharedLibraryDialog(QDialog):
         parts = self._selected_parts()
         part = parts[0] if parts else None
         if not lib or not part:
+            self.detail_image.clear_source()
             self.detail_image.setPixmap(QPixmap())
             self.detail_image.setText("选择一个零部件\n这里显示大图")
-            self.detail_title.setText("未选择零部件")
+            self.detail_title.set_full_text("未选择零部件")
             self.detail_meta.setText("在左侧零件列表点选一项，可查看型号、类型与引脚信息。")
             return
         lid = str(lib.get("id") or "")
@@ -2890,33 +3720,25 @@ class SharedLibraryDialog(QDialog):
         raw = str(part.get("name") or "").strip()
         model = str(part.get("model") or "").strip()
         shown = raw if raw and raw != "未命名设备" else (model or "未命名零部件")
-        self.detail_title.setText(shown)
+        self.detail_title.set_full_text(shown)
         extra = "　等 %d 个已选" % len(parts) if len(parts) > 1 else ""
         self.detail_meta.setText(
             "型号：%s\n类型：%s\n插头：%d 个　引脚：%d 个\n序号：%d　所属：%s%s"
-            % (model or "-", self._category_label(part),
+            % (model or "-", self._category_path_label(part),
                int(part.get("connectors") or 0), int(part.get("pins") or 0),
                index + 1, lib.get("name") or "-", extra))
-        if not part.get("has_preview"):
-            self.detail_image.setPixmap(QPixmap())
-            self.detail_image.setText("该零部件没有预览图")
-            return
         key = (lid, index, False)
         pm = self._thumbs.get(key)
         if isinstance(pm, QPixmap) and not pm.isNull():
-            w = max(220, self.detail_image.width() - 10)
-            h = max(160, self.detail_image.height() - 10)
-            self.detail_image.setText("")
-            self.detail_image.setPixmap(pm.scaled(
-                w, h, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation))
+            self.detail_image.set_source(pm)
         else:
+            self.detail_image.clear_source()
             self.detail_image.setPixmap(QPixmap())
             if key in self._thumbs:
                 self.detail_image.setText("预览加载失败")
             else:
                 self.detail_image.setText("正在加载预览…")
-                self._request_thumb(lid, index, small=False)
+                self._request_thumb(lid, index, small=False, priority=True)
 
     # ---------------- 上传 ----------------
     def _generate_previews(self, devices, title="共享设备库"):
@@ -2970,7 +3792,7 @@ class SharedLibraryDialog(QDialog):
         if notes:
             QMessageBox.information(
                 self, "共享设备库",
-                "以下图片超过 %gMB，已压缩后随库上传：\n%s"
+                "以下内容超过 %gMB，已压缩后随库上传：\n%s"
                 % (self._max_attachment_mb, "\n".join(notes)))
         name = safe_filename(dlg.result_name)
         if not name.lower().endswith(".oclib"):
@@ -2995,9 +3817,81 @@ class SharedLibraryDialog(QDialog):
                            library_name=dlg.result_library_name,
                            note=dlg.result_note)
 
+    def _whole_attachment_offender(self, devices):
+        """整库原样上传的附件预检：原样上传无法压缩，超限直接点名拦下。"""
+        limit = int(float(self._max_attachment_mb or MAX_ATTACHMENT_MB) * 1048576)
+        for dev in devices or []:
+            if not isinstance(dev, dict):
+                continue
+            dev_name = str(dev.get("name") or "").strip() or "未命名零部件"
+            for att in dev.get("attachments") or []:
+                if not isinstance(att, dict):
+                    continue
+                fname = str(att.get("filename") or "").strip() or "附件"
+                size = b64_size(att.get("data_b64"))
+                if size <= limit:
+                    continue
+                try:
+                    size = len(base64.b64decode(str(att.get("data_b64") or "")))
+                except Exception:
+                    pass
+                if size > limit:
+                    return ("零部件「%s」的%s %s，超过 %gMB 上限；"
+                            "整库原样上传不能压缩，请先在本地库替换或删除该附件。"
+                            % (dev_name, attachment_title(fname), mb_text(size),
+                               limit / 1048576.0))
+        return ""
+
+    def _choose_upload_whole(self):
+        """上传整个本地库：直接读 .ocdb 原始字节，原样上传，不重新拼装。"""
+        if self.db is None or not self._ensure_client():
+            return
+        path = global_library_path()
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "上传整个本地库",
+                                "没有找到本地通用设备库文件：\n%s" % path)
+            return
+        try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "上传整个本地库", "读取文件失败：%s" % exc)
+            return
+        if size > MAX_UPLOAD_BYTES:
+            QMessageBox.warning(
+                self, "上传整个本地库",
+                "本地库 %.2fMB，超过 %dMB 上限，请先精简附件。"
+                % (size / 1048576.0, MAX_UPLOAD_BYTES // 1048576))
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            payload = library_payload_from_sqlite(raw)
+        except Exception as exc:
+            QMessageBox.warning(self, "上传整个本地库", "解析本地库失败：%s" % exc)
+            return
+        devices = payload.get("devices") or []
+        if not devices:
+            QMessageBox.warning(self, "上传整个本地库", "本地库里没有零部件。")
+            return
+        offender = self._whole_attachment_offender(devices)
+        if offender:
+            QMessageBox.warning(self, "共享设备库", offender)
+            return
+        opts = _UploadOptionsDialog(self._my_library_name(), self)
+        if opts.exec() != QDialog.DialogCode.Accepted:
+            return
+        library_name, note = opts.values()
+        previews = self._generate_previews(devices, "上传整个本地库")
+        self._failed_uploads = []
+        self._upload_batch(
+            [path], previews_map={path: previews if previews else None},
+            library_name=library_name, note=note, modes={path: "whole"})
+        self.status.setText("正在原样上传本地库（%d 个零部件，%.2fMB）…"
+                            % (len(devices), size / 1048576.0))
+
     def _choose_upload(self):
         paths, _flt = QFileDialog.getOpenFileNames(
-            self, "选择要共享的设备库", "", "设备库文件 (*.oclib);;所有文件 (*)")
+            self, "选择要共享的设备库", "", "设备库文件 (*.oclib *.ocdb);;所有文件 (*)")
         if not paths:
             return
         ok_paths, too_big = [], []
@@ -3020,12 +3914,37 @@ class SharedLibraryDialog(QDialog):
             return
         library_name, note = opts.values()
         previews_map = {}
+        modes = {}
         send_paths = []
         for p in ok_paths:
             try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
+                with open(p, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            if raw[:16] == b"SQLite format 3\x00":
+                # .ocdb 整库：原样上传，字节不做任何重排
+                try:
+                    data = library_payload_from_sqlite(raw)
+                except ValueError as exc:
+                    QMessageBox.warning(self, os.path.basename(p), str(exc))
+                    continue
+                devices = list(data.get("devices") or [])
+                if not devices:
+                    continue
+                offender = self._whole_attachment_offender(devices)
+                if offender:
+                    QMessageBox.warning(self, os.path.basename(p), offender)
+                    continue
+                previews = self._generate_previews(devices, "上传 .ocdb 文件")
+                if previews:
+                    previews_map[p] = previews
+                modes[p] = "whole"
+                send_paths.append(p)
+                continue
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
                 continue
             if not isinstance(data, dict):
                 continue
@@ -3041,7 +3960,7 @@ class SharedLibraryDialog(QDialog):
             if notes:
                 QMessageBox.information(
                     self, "共享设备库",
-                    "%s：以下图片超过 %gMB，已压缩后随库上传：\n%s"
+                    "%s：以下内容超过 %gMB，已压缩后随库上传：\n%s"
                     % (os.path.basename(p), self._max_attachment_mb,
                        "\n".join(notes)))
                 try:
@@ -3062,7 +3981,7 @@ class SharedLibraryDialog(QDialog):
             return
         self._failed_uploads = []
         self._upload_batch(send_paths, previews_map=previews_map,
-                           library_name=library_name, note=note)
+                           library_name=library_name, note=note, modes=modes)
 
     def _retry_uploads(self):
         if not self._failed_uploads:
@@ -3071,12 +3990,14 @@ class SharedLibraryDialog(QDialog):
         self._failed_uploads = []
         self._upload_batch(paths, previews_map=self._upload_previews,
                            library_name=self._upload_name,
-                           note=self._upload_note)
+                           note=self._upload_note, modes=self._upload_modes)
 
-    def _upload_batch(self, paths, previews_map=None, library_name="", note=""):
+    def _upload_batch(self, paths, previews_map=None, library_name="", note="",
+                      modes=None):
         if not self._ensure_client():
             return
         self._upload_previews = dict(previews_map or {})
+        self._upload_modes = dict(modes or {})
         self._upload_name = str(library_name or "")[:60]
         self._upload_note = str(note or "")[:200]
         total = len(paths)
@@ -3097,7 +4018,8 @@ class SharedLibraryDialog(QDialog):
                         path, lambda pct, _sub=sub: _sub(pct),
                         previews=self._upload_previews.get(path),
                         note=self._upload_note,
-                        library_name=self._upload_name)
+                        library_name=self._upload_name,
+                        mode=self._upload_modes.get(path, ""))
                 except ShareError as exc:
                     results.append((path, None, str(exc)))
                 else:
@@ -3174,7 +4096,7 @@ class SharedLibraryDialog(QDialog):
             self.lib_state.setVisible(False)
             return
         status = str(lib.get("status") or "approved")
-        owner = str(lib.get("owner") or "-")
+        owner = str(lib.get("owner_name") or lib.get("owner") or "-")
         submitted = human_time(lib.get("mtime"))
         if status == "pending":
             text = "待审核 · 提交人：%s · 提交时间：%s" % (owner, submitted)
@@ -3276,7 +4198,7 @@ class SharedLibraryDialog(QDialog):
             QMessageBox.information(self, "共享设备库",
                                     "只有上传者本人或管理员可以删除设备库。")
             return
-        owner = str(lib.get("owner") or "-")
+        owner = str(lib.get("owner_name") or lib.get("owner") or "-")
         title = str(lib.get("name") or "设备库")
         answer = QMessageBox.question(
             self, "删除设备库",
@@ -3301,9 +4223,12 @@ class SharedLibraryDialog(QDialog):
         lib = self._selected_library()
         if not lib:
             return
+        ext = str(lib.get("file_ext") or ".oclib").lower()
+        if ext not in (".oclib", ".ocdb"):
+            ext = ".oclib"
         name = safe_filename(lib.get("name") or "设备库")
-        if not name.lower().endswith(".oclib"):
-            name += ".oclib"
+        if not name.lower().endswith(ext):
+            name += ext
         dest = os.path.join(self._temp_dir(), name)
         lid = lib.get("id")
 
@@ -3326,12 +4251,12 @@ class SharedLibraryDialog(QDialog):
         item = self.cat_list.currentItem()
         if item is None:
             return "全部类型"
-        text = item.text()
+        text = item.text(0)
         return text.rsplit(" (", 1)[0] if text.endswith(")") else text
 
     def _download_category(self):
         item = self.cat_list.currentItem()
-        if item is None or str(item.data(Qt.ItemDataRole.UserRole) or "") \
+        if item is None or str(item.data(0, Qt.ItemDataRole.UserRole) or "") \
                 == ALL_CATEGORIES_KEY:
             QMessageBox.information(self, "共享设备库",
                                     "请先在左侧「按设备类型浏览」里选择一个设备类型，"

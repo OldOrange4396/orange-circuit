@@ -3,11 +3,14 @@ from importlib import import_module
 
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QGroupBox,
-                               QLabel, QLineEdit, QListWidget, QMenu, QPlainTextEdit,
-                               QTabWidget, QTableWidget, QTextEdit, QTreeWidget, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox,
+                               QDialogButtonBox, QGroupBox, QLabel, QLineEdit,
+                               QListWidget, QMenu, QMessageBox, QPlainTextEdit,
+                               QTabWidget, QTableWidget, QTextEdit, QTreeWidget,
+                               QWidget)
 
 from .i18n_en import EN_MAP as _BASE_MAP
+from .i18n_en_recent import EN_MAP as _RECENT_MAP
 
 # 词典按模块拆分维护（主窗口 / 对话框 / 窗口与图形 / 动态模板），此处统一合并
 EN_MAP = dict(_BASE_MAP)
@@ -17,6 +20,7 @@ for _mod_name in ("i18n_en_dialogs", "i18n_en_windows", "i18n_en_data"):
         EN_MAP.update(getattr(_mod, "EN_MAP", {}) or {})
     except Exception:
         continue
+EN_MAP.update(_RECENT_MAP)
 
 
 def register_map(mapping) -> None:
@@ -33,6 +37,25 @@ LANG_ZH = "zh"
 LANG_EN = "en"
 
 _LANG = LANG_ZH          # 当前语言："zh" / "en"
+
+_STANDARD_BUTTON_ZH = (
+    (QDialogButtonBox.StandardButton.Yes, "是", {"yes"}),
+    (QDialogButtonBox.StandardButton.No, "否", {"no"}),
+    (QDialogButtonBox.StandardButton.Cancel, "取消", {"cancel"}),
+    (QDialogButtonBox.StandardButton.Ok, "确定", {"ok"}),
+    (QDialogButtonBox.StandardButton.Save, "保存", {"save"}),
+    (QDialogButtonBox.StandardButton.SaveAll, "全部保存", {"save all"}),
+    (QDialogButtonBox.StandardButton.Discard, "放弃", {"discard"}),
+    (QDialogButtonBox.StandardButton.Close, "关闭", {"close"}),
+    (QDialogButtonBox.StandardButton.Retry, "重试", {"retry"}),
+    (QDialogButtonBox.StandardButton.Ignore, "忽略", {"ignore"}),
+    (QDialogButtonBox.StandardButton.Abort, "中止", {"abort"}),
+    (QDialogButtonBox.StandardButton.Apply, "应用", {"apply"}),
+    (QDialogButtonBox.StandardButton.Reset, "重置", {"reset"}),
+    (QDialogButtonBox.StandardButton.RestoreDefaults, "恢复默认",
+     {"restore defaults", "restore default"}),
+    (QDialogButtonBox.StandardButton.Help, "帮助", {"help"}),
+)
 _KEY = "ui/language"     # QSettings 键
 _BUSY = False            # 递归保护：翻译过程中不再触发翻译
 _REVERSE = None          # 英文 → 中文 的反查表（用于恢复以 tr() 创建时的原文）
@@ -153,6 +176,8 @@ def _put_list(obj, cur_list, src_prop, last_prop):
 
 def _apply_combo(w):
     """QComboBox：逐项翻译（只精确命中词典，用户数据天然保持原文）。"""
+    if w.property("localizedCategoryLabels"):
+        return
     cur = [w.itemText(i) for i in range(w.count())]
     out = _put_list(w, cur, "i18n_items_src", "i18n_items_last")
     for i, text in enumerate(out):
@@ -181,6 +206,8 @@ def _apply_tabs(w):
 
 def _apply_headers(w):
     """QTreeWidget / QTableWidget：只翻表头，绝不碰单元格与节点内容。"""
+    if w.property("drawingLanguageHeaders"):
+        return
     if isinstance(w, QTreeWidget):
         hdr = w.headerItem()
         if hdr is None:
@@ -221,6 +248,30 @@ def _apply_action(act) -> None:
             setter(out)
 
 
+def _localize_standard_buttons(box) -> None:
+    """统一 Qt 标准按钮文案；不覆盖“上传/跳过”等业务自定义按钮。"""
+    if box is None:
+        return
+    for flag, zh_text, english_defaults in _STANDARD_BUTTON_ZH:
+        try:
+            if isinstance(box, QMessageBox):
+                button = box.button(flag)
+            else:
+                button = box.button(flag) if box.standardButtons() & flag else None
+        except (RuntimeError, TypeError, AttributeError):
+            continue
+        if button is None:
+            continue
+        src = button.property("i18n_standard_button_src")
+        if not isinstance(src, str):
+            src = button.text()
+            button.setProperty("i18n_standard_button_src", src)
+        normalized = src.replace("&", "").strip().lower()
+        out = zh_text if _LANG == LANG_ZH and normalized in english_defaults else src
+        if button.text() != out:
+            button.setText(out)
+
+
 def _apply_menu(menu) -> None:
     """QMenu：标题 + 全部动作（含子菜单，递归）。"""
     if not isinstance(menu, QMenu):
@@ -255,6 +306,8 @@ def apply_widget(w) -> None:
             _apply_headers(w)
         elif isinstance(w, QTableWidget):
             _apply_headers(w)
+        elif isinstance(w, (QMessageBox, QDialogButtonBox)):
+            _localize_standard_buttons(w)
         elif isinstance(w, QComboBox):
             _apply_combo(w)
         elif isinstance(w, QListWidget):
@@ -366,12 +419,6 @@ def retranslate_all() -> None:
             widgets = []
         for w in widgets:
             try:
-                if w.isWindow():
-                    _apply_tree(w)
-            except (RuntimeError, TypeError, AttributeError):
-                continue
-        for w in widgets:
-            try:
                 apply_widget(w)
                 _apply_actions_of(w)
             except (RuntimeError, TypeError, AttributeError):
@@ -401,7 +448,10 @@ class _LangFilter(QObject):
                 elif isinstance(obj, QMenu):
                     _apply_menu(obj)
                 elif isinstance(obj, QWidget):
-                    apply_tree(obj)
+                    if etype == QEvent.Type.Show and obj.isWindow():
+                        apply_tree(obj)
+                    else:
+                        apply_widget(obj)
         except (RuntimeError, TypeError, AttributeError):
             pass
         return False

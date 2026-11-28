@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__SITE__｜图库审核</title>
+<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+  :root{
+    --bg:#fbfaf8;--card:#ffffff;--card-2:#fbfcfd;--line:#e5e7eb;--line-soft:#f0f2f5;
+    --ink:#111827;--ink-2:#4b5563;--ink-3:#8b95a3;--brand:#f97316;--brand-soft:#fff3e9;
+    --brand-line:#f7c7a4;--ok:#15803d;--ok-bg:#f0fdf4;--warn:#b45309;--warn-bg:#fffbeb;
+    --bad:#b91c1c;--bad-bg:#fef2f2;--radius:14px;
+    --shadow:0 1px 2px rgba(16,24,40,.04),0 10px 30px -16px rgba(16,24,40,.22);
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f1115;--card:#161b23;--card-2:#141922;--line:#262d38;--line-soft:#1e242d;
+      --ink:#e8edf4;--ink-2:#a8b2c0;--ink-3:#78838f;--brand:#fb923c;--brand-soft:#2b1a0e;
+      --brand-line:#7c4419;--ok:#4ade80;--ok-bg:#0d2417;--warn:#fbbf24;--warn-bg:#2a2008;
+      --bad:#f87171;--bad-bg:#2a1010;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 14px 34px -18px rgba(0,0,0,.7);
+      color-scheme:dark;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  a{color:inherit}
+  .wrap{max-width:1240px;margin:0 auto;padding:0 22px}
+  .hidden{display:none !important}
+  .nav{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line)}
+  .nav-inner{height:62px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .brand{display:flex;align-items:center;gap:10px;text-decoration:none}
+  .brand .logo{width:34px;height:34px;border-radius:9px;overflow:hidden;display:grid;place-items:center;background:var(--card)}
+  .brand .logo img{width:100%;height:100%;object-fit:contain}
+  .brand b{display:block;font-size:16px}
+  .brand i{font-style:normal;font-size:10px;letter-spacing:1.2px;color:var(--ink-3);text-transform:uppercase}
+  .links{display:flex;align-items:center;gap:16px;font-size:13.5px;color:var(--ink-2)}
+  .links a{text-decoration:none}
+  .links a:hover{color:var(--brand)}
+  .hero{padding:28px 0 8px}
+  .tag{display:inline-block;font-size:11.5px;letter-spacing:.6px;color:var(--brand);background:var(--brand-soft);
+    border:1px solid var(--brand-line);border-radius:99px;padding:3px 10px}
+  .hero h1{margin:12px 0 6px;font-size:28px}
+  .hero p{margin:0;color:var(--ink-2);font-size:13.5px;line-height:1.7}
+  .panel{margin:18px 0;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:var(--shadow);padding:16px}
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+  .toolbar input,.toolbar select{height:38px;border:1px solid var(--line);border-radius:10px;background:var(--card-2);
+    color:var(--ink);font-size:13.5px;padding:0 12px;outline:none}
+  .toolbar input{flex:1 1 280px;min-width:200px}
+  .toolbar input:focus,.toolbar select:focus{border-color:var(--brand-line)}
+  .stats{font-size:12.5px;color:var(--ink-3);margin-left:auto;align-self:center}
+  .list{display:flex;flex-direction:column;gap:10px}
+  .item{display:grid;grid-template-columns:76px minmax(180px,1.2fr) minmax(300px,2fr) 220px;
+    gap:12px;align-items:center;border:1px solid var(--line);border-radius:12px;background:var(--card-2);padding:10px}
+  .thumb{width:92px;height:64px;border-radius:8px;border:1px solid var(--line-soft);background:var(--card);
+    display:grid;place-items:center;overflow:hidden}
+  .thumb img{width:100%;height:100%;object-fit:contain}
+  .thumb img.owner-photo{width:64px;height:64px;object-fit:cover;border-radius:50%}
+  .thumb .owner-letter{width:58px;height:58px;border-radius:50%;display:grid;
+    place-items:center;color:#fff;font-size:22px;font-weight:700}
+  .thumb span{font-size:11px;color:var(--ink-3)}
+  .nm{min-width:0}
+  .nm b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nm small{display:block;margin-top:4px;font-size:11.5px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell{font-size:12.5px;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell .folders small{display:block;margin-top:2px;font-size:10.5px;color:var(--ink-3);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .status{font-size:11.5px;padding:3px 9px;border-radius:99px;display:inline-block}
+  .s-pending{color:var(--warn);background:var(--warn-bg);border:1px solid var(--warn)}
+  .s-approved{color:var(--ok);background:var(--ok-bg);border:1px solid var(--ok)}
+  .s-rejected,.s-hidden{color:var(--bad);background:var(--bad-bg);border:1px solid var(--bad)}
+  /* 状态边框用 2px + !important，避免被 .item 基础 border / hover 覆盖 */
+  .item.st-pending{border:2px solid #16a34a !important;
+    box-shadow:0 0 0 3px rgba(34,197,94,.20) !important}
+  .item.st-rejected{border:2px solid #dc2626 !important;
+    box-shadow:0 0 0 3px rgba(239,68,68,.20) !important}
+  @media (prefers-color-scheme: dark){
+    .item.st-pending{box-shadow:0 0 0 2px rgba(34,197,94,.22)}
+    .item.st-rejected{box-shadow:0 0 0 2px rgba(239,68,68,.22)}
+  }
+  .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .item-info{display:grid;grid-template-columns:repeat(2,minmax(100px,1fr));gap:5px 14px;
+    font-size:12px;color:var(--ink-2);min-width:0}
+  .item-info span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .item-info .status-cell{white-space:normal}
+  button{font:inherit;font-size:12px;border-radius:8px;border:1px solid var(--line);background:var(--card);
+    color:var(--ink);padding:5px 9px;cursor:pointer}
+  button:hover{border-color:var(--brand-line)}
+  button.ok{border-color:var(--ok);color:var(--ok)}
+  button.bad{border-color:var(--bad);color:var(--bad)}
+  button.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .empty{padding:30px 8px;text-align:center;color:var(--ink-3);font-size:13px}
+  .toast{position:fixed;right:22px;bottom:22px;background:var(--card);border:1px solid var(--line);
+    border-radius:12px;box-shadow:var(--shadow);padding:12px 16px;font-size:13px;z-index:80;max-width:360px}
+  /* 逐张查看：左侧条目，右侧大图（图片看原图，DXF/STP 看服务端渲染预览） */
+  .viewer{position:fixed;inset:0;z-index:90;background:rgba(8,12,18,.6);
+    display:flex;align-items:center;justify-content:center;padding:22px}
+  .viewer-card{width:min(1100px,96vw);max-height:92vh;background:var(--card);border:1px solid var(--line);
+    border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.35);display:flex;flex-direction:column;overflow:hidden}
+  .viewer-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+    padding:12px 16px;border-bottom:1px solid var(--line)}
+  .viewer-head h3{margin:0;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .viewer-head small{display:block;margin-top:3px;font-size:11.5px;color:var(--ink-3);font-weight:400}
+  .viewer-body{display:grid;grid-template-columns:260px 1fr;gap:0;min-height:380px;overflow:hidden}
+  .viewer-list{border-right:1px solid var(--line);overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
+  .vitem{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:9px;
+    background:var(--card-2);padding:6px;cursor:pointer;text-align:left;font-size:12px;color:var(--ink)}
+  .vitem:hover{border-color:var(--brand-line)}
+  .vitem.selected{border-color:var(--brand);box-shadow:0 0 0 2px var(--brand-soft)}
+  .vitem .vthumb{width:56px;height:42px;flex:0 0 auto;border-radius:6px;overflow:hidden;
+    border:1px solid var(--line-soft);background:var(--card);display:grid;place-items:center}
+  .vitem .vthumb img{width:100%;height:100%;object-fit:contain}
+  .vitem .vthumb span{font-size:9px;color:var(--ink-3)}
+  .vitem .vmeta{min-width:0}
+  .vitem .vmeta b{display:block;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .vitem .vmeta small{display:block;margin-top:2px;font-size:10.5px;color:var(--ink-3)}
+  .vgroup-title,.vfolder-title{width:100%;text-align:left;border:1px solid var(--line);
+    background:var(--card-2);border-radius:7px;margin:5px 0;padding:6px 8px;
+    display:flex;justify-content:space-between;gap:8px}
+  .vgroup-title{font-size:12.5px;font-weight:700;color:var(--ink)}
+  .vfolder-title{font-size:11.5px;font-weight:600;color:var(--ink-2)}
+  .vgroup-body,.vfolder-body{display:flex;flex-direction:column;gap:6px}
+  .vgroup-body.hidden,.vfolder-body.hidden{display:none}
+  .vitem.folder-child{margin-left:12px}
+  .vitem.folder-child.depth-2{margin-left:24px}
+  .vitem.folder-child.depth-3{margin-left:36px}
+  .viewer-stage{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:10px;padding:16px;overflow:auto;background:var(--card-2)}
+  .viewer-stage img{max-width:100%;max-height:60vh;object-fit:contain;border-radius:10px;background:#fff}
+  .viewer-stage .ph{color:var(--ink-3);font-size:12.5px;padding:40px 10px}
+  .viewer-stage .vacts{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--ink-3)}
+  .viewer-stage .vacts a{color:var(--brand);font-weight:600}
+  .close-x{border:0;background:transparent;font-size:20px;line-height:1;cursor:pointer;color:var(--ink-3)}
+  @media (max-width:760px){.viewer-body{grid-template-columns:1fr}.viewer-list{max-height:180px;border-right:0;border-bottom:1px solid var(--line)}}
+  .head{display:grid;grid-template-columns:76px minmax(180px,1.2fr) minmax(300px,2fr) 220px;
+    gap:12px;padding:0 11px 8px;font-size:11.5px;color:var(--ink-3)}
+  @media (max-width:800px){.head{display:none}.item{grid-template-columns:70px 1fr}
+    .item-info,.acts{grid-column:1/-1}.acts{justify-content:flex-start}}
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="/">
+      <span class="logo"><img src="/logo.png" alt=""></span>
+      <span><b>__SITE__</b><i>__SITE_EN__</i></span>
+    </a>
+    <nav class="links">
+      <a href="/admin">返回后台</a>
+      <a href="/logout">退出登录</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="tag">后台</span>
+    <h1>图库审核</h1>
+    <p>审核用户上传的图库：通过、拒绝或删除。可查看上传者、上传时间、库名与说明。</p>
+  </section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="搜索库名 / 上传者 / 说明…" autocomplete="off">
+      <select id="status">
+        <option value="" selected>全部</option>
+        <option value="pending">未审核</option>
+        <option value="approved">已通过</option>
+        <option value="rejected">已拒绝</option>
+      </select>
+      <select id="type">
+        <option value="">全部类型</option>
+        <option value="image">图片</option>
+        <option value="dxf">DXF</option>
+        <option value="stp">STP</option>
+        <option value="pack">图库包</option>
+        <option value="other">其他</option>
+      </select>
+      <button id="reload" class="primary">刷新</button>
+      <span class="stats" id="stats"></span>
+    </div>
+    <div class="head" id="head">
+      <span>缩略图</span><span>库名 / 说明</span><span>分类与审核信息</span><span>操作</span>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="empty hidden" id="empty">没有符合条件的图库条目。</div>
+  </section>
+</main>
+
+<div class="viewer hidden" id="viewer" role="dialog" aria-modal="true" aria-labelledby="vTitle">
+  <div class="viewer-card">
+    <div class="viewer-head">
+      <div style="min-width:0">
+        <h3 id="vTitle">查看图库</h3>
+        <small id="vMeta"></small>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex:0 0 auto">
+        <button id="vExpand" type="button">全部展开</button>
+        <button id="vCollapse" type="button">全部折叠</button>
+        <button class="ok" id="vApprove" type="button">通过</button>
+        <button class="bad" id="vReject" type="button">拒绝</button>
+        <button class="close-x" id="vClose" type="button" aria-label="关闭">×</button>
+      </div>
+    </div>
+    <div class="viewer-body">
+      <div class="viewer-list" id="vList"></div>
+      <div class="viewer-stage" id="vStage"><div class="ph">正在读取图库内容…</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const STATUS_LABEL = {pending: '未审核', approved: '已通过', rejected: '已拒绝'};
+function fmtSize(n){
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+function fmtTime(ts){
+  if (!ts) return '-';
+  const d = new Date(ts * 1000), p = (x) => String(x).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg, bad){
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  if (bad) el.style.borderColor = 'var(--bad)';
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+function actions(it){
+  const a = ['<button data-act="view" data-id="' + esc(it.id) + '">查看内容</button>'];
+  if (it.status !== 'approved') a.push('<button class="ok" data-act="approve" data-id="' + esc(it.id) + '">通过</button>');
+  if (it.status !== 'rejected') a.push('<button class="bad" data-act="reject" data-id="' + esc(it.id) + '">拒绝</button>');
+  a.push('<button class="bad" data-act="delete" data-id="' + esc(it.id) + '">删除</button>');
+  return a.join('');
+}
+async function load(){
+  const qs = new URLSearchParams();
+  if ($('q').value.trim()) qs.set('q', $('q').value.trim());
+  if ($('status').value) qs.set('status', $('status').value);
+  if ($('type').value) qs.set('type', $('type').value);
+  try{
+    const r = await fetch('/api/admin/gallery?' + qs.toString(), {cache: 'no-store'});
+    if (r.status === 401) { location.href = '/admin'; return; }
+    const data = await r.json();
+    if (!data.ok) throw new Error(data.error || '加载失败');
+    const items = data.items || [];
+    itemsById = {};
+    items.forEach((it) => { itemsById[String(it.id)] = it; });
+    $('stats').textContent = '共 ' + items.length + ' 条';
+    $('empty').classList.toggle('hidden', items.length > 0);
+    $('list').innerHTML = items.map((it) => {
+      const initial = String(it.owner_initial || it.owner_name || it.owner || '?').slice(0, 1).toUpperCase();
+      const cover = it.owner_avatar
+        ? '<img class="owner-photo" src="' + esc(it.owner_avatar) + '" alt="">'
+        : '<span class="owner-letter" style="background:'
+          + esc(it.owner_color || '#4b5563') + '">' + esc(initial) + '</span>';
+      const reason = it.status_reason ? esc(it.status_reason) : '—';
+      const folders = (it.folders || []).slice(0, 4).map((f) =>
+        '<small title="' + esc(f.label) + '">' + esc(f.label) + ' '
+        + Number(f.count || 0) + '</small>').join('');
+      const info = '<div class="item-info">'
+        + '<span>类型：' + esc(it.type_label) + '</span>'
+        + '<span>大小：' + fmtSize(it.size) + '</span>'
+        + '<span>上传者：' + esc(it.owner_name || it.owner || '-') + '</span>'
+        + '<span>上传时间：' + fmtTime(it.created) + '</span>'
+        + '<span class="status-cell">状态：<span class="status s-'
+        + esc(it.status) + '">' + (STATUS_LABEL[it.status] || esc(it.status))
+        + '</span></span>'
+        + '<span title="' + reason + '">审核说明：' + reason + '</span>'
+        + (folders ? '<span style="grid-column:1/-1">分类：<span class="folders">'
+          + folders + '</span></span>' : '')
+        + '</div>';
+      return '<article class="item st-' + esc(it.status) + '" data-id="' + esc(it.id) + '">' +
+        '<div class="thumb" data-act="view" data-id="' + esc(it.id) + '" title="点击查看图库内容" style="cursor:zoom-in">' + cover + '</div>' +
+        '<div class="nm"><b title="' + esc(it.name) + '">' + esc(it.name) + '</b>' +
+        '<small title="' + esc(it.note) + '">' + (it.note ? esc(it.note) : '无说明') + '</small></div>' +
+        info +
+        '<div class="acts">' + actions(it) + '</div></article>';
+    }).join('');
+  }catch(e){
+    toast('加载失败：' + e, true);
+    $('empty').textContent = '加载失败：' + e;
+    $('empty').classList.remove('hidden');
+  }
+}
+async function act(id, action){
+  let reason = '';
+  if (action === 'reject' || action === 'delete'){
+    if (action === 'delete'){
+      if (!confirm('确定彻底删除该图库条目和原文件吗？不可恢复。')) return;
+    } else {
+      const v = prompt('拒绝原因（必填）', '');
+      if (v === null) return;
+      reason = v.trim();
+      if (!reason) { toast('请填写拒绝原因', true); return; }
+    }
+  }
+  try{
+    const r = await fetch('/api/admin/gallery', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, action, reason})
+    });
+    const data = await r.json();
+    if (!data.ok) throw new Error(data.error || '操作失败');
+    toast('操作成功');
+    load();
+  }catch(e){ toast('操作失败：' + e, true); }
+}
+// ---------- 逐张查看 ----------
+let itemsById = {};
+let viewerEntries = [];
+const viewerOpen = new Set();
+function stageSrc(e){
+  if (!e) return '';
+  if (e.type === 'image') return e.download_url;
+  return e.thumb_url || '';
+}
+function showEntry(idx){
+  const e = viewerEntries[idx];
+  if (!e) return;
+  document.querySelectorAll('#vList .vitem').forEach((el) => {
+    el.classList.toggle('selected', Number(el.dataset.idx) === idx);
+  });
+  const src = stageSrc(e);
+  const note = e.type === 'image' ? '原图' : '渲染预览（DXF / STP）';
+  const ph = e.type === 'image' ? '原图无法显示' : '该文件暂不支持预览，可直接下载查看';
+  $('vStage').innerHTML = (src
+      ? '<img id="vImg" alt="' + esc(e.name) + '" src="' + esc(src) + '">'
+      : '<div class="ph">' + ph + '</div>')
+    + '<div class="vacts"><span>' + esc(e.type_label || e.type) + ' · ' + fmtSize(e.size)
+      + ' · ' + note + '</span>'
+    + (e.download_url ? ' <a href="' + esc(e.download_url) + '" download>下载原文件</a>' : '')
+    + '</div>';
+}
+function viewerTreeHtml(entries){
+  const types = new Map();
+  entries.forEach((entry, idx) => {
+    const type = String(entry.type || 'other');
+    if (!types.has(type)) types.set(type, []);
+    types.get(type).push({entry, idx});
+  });
+  const typeOrder = ['image', 'dxf', 'stp', 'other'];
+  const ordered = [...types.keys()].sort((a, b) => {
+    const ia = typeOrder.indexOf(a), ib = typeOrder.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  return ordered.map((type) => {
+    const rows = types.get(type);
+    const folders = new Map();
+    rows.forEach((row) => {
+      const path = String(row.entry.path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+      const folder = path.slice(1, -1).join('/');
+      if (!folders.has(folder)) folders.set(folder, []);
+      folders.get(folder).push(row);
+    });
+    const body = [...folders.keys()].sort().map((folder) => {
+      const depth = folder ? Math.min(folder.split('/').length, 3) : 0;
+      const folderKey = 'folder:' + type + ':' + folder;
+      const title = folder
+        ? '<button type="button" class="vfolder-title" data-viewer-toggle="'
+          + esc(folderKey) + '" style="margin-left:' + (depth * 12) + 'px">'
+          + '<span>↳ ' + esc(folder.split('/').pop()) + '</span><span>'
+          + folders.get(folder).length + ' '
+          + (viewerOpen.has(folderKey) ? '▼' : '▶') + '</span></button>'
+        : '';
+      const items = folders.get(folder).map(({entry: e, idx}) => {
+        const t = e.type === 'image' ? e.download_url : (e.thumb_url || '');
+        const th = t ? '<img loading="lazy" alt="" src="' + esc(t) + '">'
+                     : '<span>' + esc(e.type_label || '文件') + '</span>';
+        return '<button type="button" class="vitem ' + (folder ? 'folder-child depth-' + depth : '') +
+          '" data-idx="' + idx + '">'
+          + '<span class="vthumb">' + th + '</span>'
+          + '<span class="vmeta"><b title="' + esc(e.name) + '">' + esc(e.name) + '</b>'
+          + '<small>' + esc(folder || e.type_label || e.type) + ' · ' + fmtSize(e.size)
+          + '</small></span></button>';
+      }).join('');
+      return title + (folder
+        ? '<div class="vfolder-body' + (viewerOpen.has(folderKey) ? '' : ' hidden')
+          + '">' + items + '</div>'
+        : items);
+    }).join('');
+    const label = rows[0].entry.type_label || type;
+    const groupKey = 'type:' + type;
+    return '<button type="button" class="vgroup-title" data-viewer-toggle="'
+      + esc(groupKey) + '"><span>' + esc(label) + '</span><span>'
+      + rows.length + ' ' + (viewerOpen.has(groupKey) ? '▼' : '▶')
+      + '</span></button><div class="vgroup-body'
+      + (viewerOpen.has(groupKey) ? '' : ' hidden') + '">' + body + '</div>';
+  }).join('');
+}
+function renderViewerList(){
+  $('vList').innerHTML = viewerTreeHtml(viewerEntries);
+}
+function expandViewerAll(){
+  viewerOpen.clear();
+  viewerEntries.forEach((entry) => {
+    const type = String(entry.type || 'other');
+    viewerOpen.add('type:' + type);
+    const parts = String(entry.path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+    const folders = parts.slice(1, -1);
+    for (let i = 1; i <= folders.length; i++) {
+      viewerOpen.add('folder:' + type + ':' + folders.slice(0, i).join('/'));
+    }
+  });
+  renderViewerList();
+}
+async function openViewer(it){
+  if (!it) return;
+  $('viewer').classList.remove('hidden');
+  $('vTitle').textContent = it.name || '查看图库';
+  $('vTitle').dataset.id = it.id;
+  $('vMeta').textContent = '上传者 ' + (it.owner_name || it.owner || '-') + ' · '
+    + fmtTime(it.created) + ' · ' + (it.type_label || '');
+  $('vList').innerHTML = '<div class="empty">加载中…</div>';
+  $('vStage').innerHTML = '<div class="ph">正在读取图库内容…</div>';
+  $('vApprove').style.display = it.status === 'approved' ? 'none' : '';
+  $('vReject').style.display = it.status === 'rejected' ? 'none' : '';
+  try{
+    const r = await fetch('/api/gallery/' + encodeURIComponent(it.id) + '/entries',
+                          {cache: 'no-store'});
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    viewerEntries = data.entries || [];
+    if (!viewerEntries.length){
+      // 单文件条目（不是图库包）：直接用原文件 / 封面预览
+      const base = '/gallery/' + encodeURIComponent(it.id);
+      viewerEntries = [{
+        name: it.name, type: it.type, type_label: it.type_label, size: it.size,
+        download_url: base + '/file', thumb_url: base + '/thumb'
+      }];
+    }
+    viewerOpen.clear();
+    renderViewerList();
+    showEntry(0);
+  }catch(e){
+    $('vList').innerHTML = '<div class="empty">读取失败</div>';
+    $('vStage').innerHTML = '<div class="ph">读取图库内容失败：' + esc(e) + '</div>';
+  }
+}
+function closeViewer(){ $('viewer').classList.add('hidden'); $('vStage').innerHTML = ''; }
+$('vList').addEventListener('click', (e) => {
+  const toggle = e.target.closest('[data-viewer-toggle]');
+  if (toggle){
+    const key = toggle.getAttribute('data-viewer-toggle');
+    if (viewerOpen.has(key)) viewerOpen.delete(key);
+    else viewerOpen.add(key);
+    renderViewerList();
+    return;
+  }
+  const el = e.target.closest('.vitem');
+  if (el) showEntry(Number(el.dataset.idx));
+});
+$('vClose').addEventListener('click', closeViewer);
+$('vExpand').addEventListener('click', expandViewerAll);
+$('vCollapse').addEventListener('click', () => {
+  viewerOpen.clear();
+  renderViewerList();
+});
+$('viewer').addEventListener('click', (e) => { if (e.target.id === 'viewer') closeViewer(); });
+$('vApprove').addEventListener('click', async () => {
+  const id = $('vTitle').dataset.id;
+  if (!id) return;
+  await act(id, 'approve');
+  closeViewer();
+});
+$('vReject').addEventListener('click', async () => {
+  const id = $('vTitle').dataset.id;
+  if (!id) return;
+  await act(id, 'reject');
+  closeViewer();
+});
+$('list').addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  if (el.dataset.act === 'view') {
+    const it = itemsById[String(el.dataset.id)];
+    if (it) openViewer(it);
+    return;
+  }
+  act(el.dataset.id, el.dataset.act);
+});
+$('q').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(load, 250); });
+$('status').addEventListener('change', load);
+$('type').addEventListener('change', load);
+$('reload').addEventListener('click', load);
+load();
+</script>
+</body>
+</html>

@@ -168,11 +168,6 @@
     box-shadow:none;cursor:not-allowed;pointer-events:none;
   }
   .dl-note{font-size:12px;color:var(--ink-3)}
-  .nav-dl-compact{display:none}
-  .nav-dl-compact .nav-dl{margin-left:0}
-  @media (max-width:980px){
-    .nav-dl-compact{display:inline-flex;align-items:center}
-  }
   .nav-right{margin-left:auto;display:flex;align-items:center;gap:10px}
   .icon-btn{
     width:34px;height:34px;border-radius:9px;border:1px solid var(--line);
@@ -442,12 +437,6 @@
   .libtitle{font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .libmeta{display:flex;align-items:center;gap:10px;margin-top:4px;font-size:12.2px;color:var(--ink-2);flex-wrap:wrap}
   .owner{display:inline-flex;align-items:center;gap:5px}
-  .owner .oav{
-    width:18px;height:18px;border-radius:50%;display:grid;place-items:center;
-    background:var(--btn-soft);color:var(--ink-2);font-size:10px;font-weight:700;text-transform:uppercase;
-    position:relative;overflow:hidden;flex:0 0 auto;
-  }
-  .owner .oav img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
   .dot{color:var(--ink-3);opacity:.5}
   .libacts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
   .btn{
@@ -481,6 +470,19 @@
   .prow .pnm{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .prow .pno,.prow .pmeta{font-size:12.2px;color:var(--ink-2);font-variant-numeric:tabular-nums}
   .prow .pact{display:flex;justify-content:flex-end}
+  .catblock{border-bottom:1px solid var(--line-soft)}
+  .catblock:last-child{border-bottom:0}
+  .catrow{
+    display:flex;align-items:center;gap:8px;padding:9px 18px;cursor:pointer;
+    background:var(--card-3);border-bottom:1px solid var(--line-soft);
+    font-size:12.2px;font-weight:600;color:var(--ink-2);user-select:none;
+  }
+  .catrow:hover{background:var(--hover)}
+  .catrow .catn{font-weight:400;color:var(--ink-3)}
+  .catrow .catarrow{margin-left:auto;font-size:10px;color:var(--ink-3);transition:transform .15s}
+  .catblock.closed .catarrow{transform:rotate(-90deg)}
+  .catblock.closed > .prow,
+  .catblock.closed > .catblock{display:none}
   .btn-partdl{
     border:1px solid var(--brand-line);background:var(--card);color:var(--brand);border-radius:8px;
     padding:6px 11px;font-size:12px;cursor:pointer;font-weight:600;transition:.15s;
@@ -489,7 +491,7 @@
   .btn-partdl:hover{background:var(--brand);color:#fff;border-color:var(--brand)}
 
   /* ---------- 缩略图 / 大图弹层 ---------- */
-  .pthumb{display:flex;align-items:center;justify-content:center}
+  .pthumb{display:flex;align-items:center;justify-content:center;cursor:zoom-in}
   .thumb{
     width:40px;height:30px;object-fit:contain;background:var(--card);
     border:1px solid var(--line);border-radius:5px;display:block;cursor:zoom-in;
@@ -526,6 +528,25 @@
     display:block;max-width:100%;max-height:calc(100vh - 210px);object-fit:contain;
     user-select:none;-webkit-user-drag:none;
   }
+  .part-detail{overflow:auto;max-height:calc(100vh - 360px);margin-top:12px;padding-right:4px}
+  .detail-sec{border:1px solid var(--line);border-radius:10px;background:var(--card-2);
+    padding:12px;margin-top:10px}
+  .detail-sec h4{margin:0 0 9px;font-size:13px;display:flex;align-items:center;gap:8px}
+  .detail-sec h4 small{font-size:11px;color:var(--ink-3);font-weight:400}
+  .conn-card{border:1px solid var(--line-soft);border-radius:9px;background:var(--card);
+    padding:10px;margin-top:9px}
+  .conn-head{display:flex;gap:10px;align-items:flex-start}
+  .conn-image{width:96px;height:72px;border:1px solid var(--line-soft);border-radius:7px;
+    background:var(--card);display:grid;place-items:center;overflow:hidden;flex:0 0 auto}
+  .conn-image img{width:100%;height:100%;object-fit:contain}
+  .conn-image span{font-size:10px;color:var(--ink-3)}
+  .conn-meta{font-size:12px;color:var(--ink-2);line-height:1.6;min-width:0}
+  .conn-meta b{display:block;color:var(--ink);font-size:12.5px}
+  .detail-pins{width:100%;border-collapse:collapse;margin-top:9px;font-size:11.5px}
+  .detail-pins th,.detail-pins td{border-bottom:1px solid var(--line-soft);
+    padding:6px 7px;text-align:left;vertical-align:top}
+  .detail-pins th{color:var(--ink-3);font-weight:600;background:var(--card-2)}
+  .detail-empty{font-size:12px;color:var(--ink-3);padding:8px 0}
 
   /* ---------- 个人资料 / 头像 ---------- */
   .profile-body{width:min(440px,calc(100vw - 36px))}
@@ -575,6 +596,15 @@
     margin-top:7px;border-left:3px solid #f0b394;background:var(--brand-soft);
     color:#8a4b16;font-size:12px;line-height:1.55;padding:7px 10px;border-radius:8px;
   }
+  .librejected{
+    margin-top:7px;border-left:3px solid #ef4444;background:#fef2f2;
+    color:#991b1b;font-size:12px;line-height:1.55;padding:7px 10px;border-radius:8px;
+  }
+  .lib.st-pending{border:2px solid #16a34a !important;box-shadow:0 0 0 3px rgba(34,197,94,.20) !important}
+  .lib.st-rejected{border:2px solid #dc2626 !important;box-shadow:0 0 0 3px rgba(239,68,68,.20) !important}
+  html[data-theme="dark"] .lib.st-pending{border:2px solid #22c55e !important;box-shadow:0 0 0 3px #14351f !important}
+  html[data-theme="dark"] .lib.st-rejected{border:2px solid #ef4444 !important;box-shadow:0 0 0 3px #3a1a1a !important}
+  html[data-theme="dark"] .librejected{background:#3a1a1a;color:#fca5a5;border-left-color:#b91c1c}
   html[data-theme="dark"] .libhidden{background:#2b1a0e;color:#fdba74;border-left-color:#7c4419}
   html[data-theme="dark"] .notice-type.hidden{background:#3a2412;color:#fbbf24}
   html[data-theme="dark"] .notice-type.deleted{background:#3a1a1a;color:#fca5a5}
@@ -662,7 +692,9 @@
     background:var(--brand-soft);border:1px solid var(--line);
     display:grid;place-items:center;color:var(--ink-3);font-size:11px;font-weight:700;
   }
-  .libcover img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
+  .libcover img{width:100%;height:100%;object-fit:cover;display:block}
+  .libcover.av-txt{color:#fff;font-size:22px;font-weight:700}
+  .libcover.av-img{background:var(--card)}
   .libnote{
     margin-top:4px;font-size:12.4px;line-height:1.55;color:var(--ink-2);
     max-width:680px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
@@ -700,7 +732,11 @@
 
   /* ================= 响应式 ================= */
   @media (max-width:980px){
-    .nav-links{display:none}
+    .nav-inner{height:auto;flex-wrap:wrap;padding-top:10px;padding-bottom:8px}
+    .nav{position:relative}
+    .nav-links{order:1;flex:1 0 100%;min-width:0;margin-left:0;flex-wrap:wrap}
+    .nav-links a{flex-shrink:0;white-space:nowrap}
+    .nav-right{flex-wrap:wrap;justify-content:flex-end}
     .hero-inner{grid-template-columns:1fr;gap:36px}
     .hero-art{max-width:620px;margin:0 auto;width:100%}
     .cards{grid-template-columns:repeat(2,1fr)}
@@ -737,6 +773,7 @@
     .brand-txt b{font-size:15.5px}
     .brand-txt i{font-size:9.5px}
   }
+{{PUBLIC_LINKS_STYLE}}
 </style>
 </head>
 <body data-page="{{PAGE}}">
@@ -758,7 +795,6 @@
       <a href="/manual">使用说明</a>
     </nav>
     <div class="nav-right">
-      <span class="nav-dl-compact home-only">{{DOWNLOAD_NAV}}</span>
       <button class="icon-btn" id="themeBtn" type="button" aria-label="切换深色模式" title="切换深色模式">
         <svg id="iconSun" width="17" height="17" viewBox="0 0 24 24" fill="none">
           <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="2"/>
@@ -771,7 +807,6 @@
       <div class="nav-login library-only" id="navLogin">{{LOGIN_NAV}}</div>
       <div class="who hidden library-only" id="navUser">
         <button class="notice" id="noticeBtn" type="button" title="通知">通知<span class="nb hidden" id="noticeBadge">0</span></button>
-        <a class="admin-link hidden" id="adminLink" href="/admin">管理后台</a>
         <button class="av" id="userAv" type="button" title="个人资料 / 更换头像" aria-label="个人资料 / 更换头像">
           <span id="userAvIni">?</span><img id="userAvImg" class="hidden" alt="">
         </button>
@@ -797,7 +832,7 @@
           端子排与控制器点位，一键导出 PDF / DXF。设备库可在软件内与同事共享，图纸和器件都能复用。
         </p>
         <div class="cta">
-          {{DOWNLOAD_HERO}}
+          {{HERO_LINKS}}
           <a class="btn-ghost" href="#features">了解功能</a>
         </div>
         <div class="hero-note">Windows 桌面端 · 本地保存 · 设备库可在软件内共享</div>
@@ -980,7 +1015,7 @@
         <div class="sec-head" style="margin-bottom:0">
           <span class="sec-tag">共享设备库</span>
           <h2>设备库入口</h2>
-          <p>管理设备库并下载共享零部件，接口与桌面客户端一致。</p>
+          <p>无需登录即可浏览与下载已公开设备库；上传、点赞、改名需登录。</p>
         </div>
         <div class="lib-stats hidden" id="libStats">
           <div class="st"><div class="k">设备库</div><div class="v" id="statCount">0</div></div>
@@ -989,7 +1024,7 @@
       </div>
 
       <!-- 未登录引导：不自动跳转 -->
-      <div class="gate" id="libGate">
+      <div class="gate hidden" id="libGate">
         <div class="lock">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
             <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" stroke="currentColor" stroke-width="2"/>
@@ -997,11 +1032,11 @@
             <circle cx="12" cy="15.4" r="1.3" fill="currentColor"/>
           </svg>
         </div>
-        <h3>请使用管理员账号登录后台</h3>
-        <p>设备库管理页面仅对管理员开放；普通账号仍可在桌面客户端登录上传。</p>
+        <h3>浏览共享设备库</h3>
+        <p>无需登录即可查看与下载已公开设备库；上传、点赞、改名需登录。</p>
         <div class="gate-btns">
-          <a class="btn-primary" href="/admin">打开管理后台</a>
-          <span class="dl-note">账号由管理员分配</span>
+          <a class="btn-primary" href="/">返回首页</a>
+          <span class="dl-note">直接向下浏览</span>
         </div>
       </div>
 
@@ -1053,6 +1088,11 @@
             <option value="downloads">下载次数</option>
             <option value="likes">点赞数</option>
           </select>
+          <select id="catFilter" class="sortsel" title="按分类筛选">
+            <option value="">全部分类</option>
+          </select>
+          <button class="btn-mini" id="expandCats" type="button">全部展开</button>
+          <button class="btn-mini" id="collapseCats" type="button">全部折叠</button>
           <button class="btn-mini" id="refresh">刷新</button>
         </div>
 
@@ -1165,6 +1205,7 @@
     <div class="modal-title" id="mvName"></div>
     <div class="modal-meta" id="mvMeta"></div>
     <div class="modal-imgwrap"><img id="mvImg" alt="零部件预览" draggable="false"></div>
+    <div class="part-detail" id="mvDetails"><div class="detail-empty">正在读取插头与引脚信息…</div></div>
   </div>
 </div>
 
@@ -1208,6 +1249,9 @@
   const libsEl   = document.getElementById('libs');
   const searchEl = document.getElementById('search');
   const sortEl   = document.getElementById('sort');
+  const catFilterEl = document.getElementById('catFilter');
+  const expandCatsEl = document.getElementById('expandCats');
+  const collapseCatsEl = document.getElementById('collapseCats');
   const dropEl   = document.getElementById('drop');
   const inputEl  = document.getElementById('fileInput');
   const refreshEl= document.getElementById('refresh');
@@ -1221,6 +1265,7 @@
   const mvImg    = document.getElementById('mvImg');
   const mvName   = document.getElementById('mvName');
   const mvMeta   = document.getElementById('mvMeta');
+  const mvDetails = document.getElementById('mvDetails');
   const gateEl   = document.getElementById('libGate');
   const appEl    = document.getElementById('libApp');
   const statsEl  = document.getElementById('libStats');
@@ -1234,13 +1279,13 @@
   const AVATAR_MAX = 2 * 1024 * 1024;
   const AVATAR_EXT = ['.jpg','.jpeg','.png','.webp'];
   const IS_LIBRARY = document.body.dataset.page === 'library';
+  const REVIEW_MODE = new URLSearchParams(location.search).get('review') === '1';
   const noticeEl    = document.getElementById('noticeModal');
   const noticeBtn   = document.getElementById('noticeBtn');
   const noticeBadge = document.getElementById('noticeBadge');
   const noticeList  = document.getElementById('noticeList');
   const noticeMeta  = document.getElementById('noticeMeta');
   const noticeMsg   = document.getElementById('noticeMsg');
-  const adminLink   = document.getElementById('adminLink');
 
   let notices = [];
   let noticeBusy = false;
@@ -1252,9 +1297,15 @@
   let pendingAvatar = '';
   let tab = 'all';
   let busy = false;
+  let catFilter = '';
+  const NOCAT = '__none__';        // 「未分类」在筛选下拉里的取值
   const expanded = new Set();
+  const openCats = new Set();      // 手动展开的分类，键为 `${库id}:${分类key}`
 
-  function goLogin(){ location.href = '/admin'; }
+  function goLogin(){
+    // 游客可浏览/下载；写操作需要登录（网页只保留管理员登录）
+    toast('上传、点赞、改名等操作需要登录；浏览与下载无需登录。', 'err');
+  }
 
   // ---------------- 头像（与桌面客户端共用服务端同一份） ----------------
   function hashHue(s){
@@ -1267,12 +1318,14 @@
     const s = String(name || '').trim();
     return (s ? s.slice(0, 1) : '?').toUpperCase();
   }
-  function avatarBadge(name, url){
-    const hue = hashHue(name);
-    const img = url
-      ? `<img src="${esc(url + (url.indexOf('?') >= 0 ? '&' : '?') + 'size=s')}" alt="" loading="lazy" onerror="this.remove()">`
-      : '';
-    return `<span class="oav" style="background:hsl(${hue} 62% 90%);color:hsl(${hue} 45% 32%)" title="${esc(name || '')}">${esc(initialOf(name))}${img}</span>`;
+  // 设备库卡片示意图统一为上传者头像：有头像用头像，没有就用首字母 + 确定性色块
+  function libCover(l){
+    const name = l.owner_name || l.owner || '历史共享';
+    if (l.owner_avatar){
+      return `<span class="libcover av-img" title="${esc(name)}"><img src="${esc(l.owner_avatar)}" alt="" loading="lazy" onerror="this.parentNode.textContent='${esc(initialOf(name))}'"></span>`;
+    }
+    const color = l.owner_color || `hsl(${hashHue(name)} 62% 52%)`;
+    return `<span class="libcover av-txt" style="background:${esc(color)};border-color:transparent" title="${esc(name)}">${esc(l.owner_initial || initialOf(name))}</span>`;
   }
   function setAvatar(url){
     avatarUrl = String(url || '');
@@ -1295,15 +1348,21 @@
     if (!me) setAvatar('');
   }
   function applyAuth(loggedIn){
-    gateEl.classList.toggle('hidden', loggedIn);
-    appEl.classList.toggle('hidden', !loggedIn);
-    statsEl.classList.toggle('hidden', !loggedIn);
+    // 游客也直接展示设备库（只读）；上传区与「我的上传」仅登录后出现
+    gateEl.classList.add('hidden');
+    appEl.classList.remove('hidden');
+    statsEl.classList.remove('hidden');
     navLogin.classList.toggle('hidden', loggedIn);
     navUser.classList.toggle('hidden', !loggedIn);
+    const upInfo = document.querySelector('.uplinfo');
+    if (upInfo) upInfo.classList.toggle('hidden', !loggedIn);
+    const upDrop = document.getElementById('drop');
+    if (upDrop) upDrop.classList.toggle('hidden', !loggedIn);
+    const mineTab = document.querySelector('.tabs button[data-tab="mine"]');
+    if (mineTab) mineTab.classList.toggle('hidden', !loggedIn);
     if (!loggedIn){
       notices = [];
       setNoticeBadge(0);
-      adminLink.classList.add('hidden');
       closeNotices();
     }
   }
@@ -1328,6 +1387,15 @@
   function esc(s){
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
+
+  // 分类键与中文名全部来自服务端 category_label / category_summary，前端不维护映射表
+  function partCat(p){ return [String((p && p.category) || '').trim(), String((p && p.subcategory) || '').trim()].filter(Boolean).join('/'); }
+  function matchesCat(p, key){ const path = partCat(p); return path === key || path.startsWith(key + '/'); }
+  function partCatName(p){
+    return [String((p && p.category_name) || p.category || '未分类').trim(), String((p && p.subcategory) || '').trim()].filter(Boolean).join(' / ');
+  }
+  function catValue(key){ return key ? key : NOCAT; }
+  function wantedCat(){ return catFilter === NOCAT ? '' : catFilter; }
   function toast(msg, type){
     const t = document.createElement('div');
     t.className = 'toast' + (type ? ' ' + type : '');
@@ -1342,20 +1410,86 @@
   }
 
   // ---------------- 预览大图 ----------------
-  function openPreview(l, p){
+  function imageDataUrl(b64){
+    const raw = String(b64 || '');
+    if (!raw) return '';
+    if (raw.startsWith('iVBOR')) return 'data:image/png;base64,' + raw;
+    if (raw.startsWith('/9j/')) return 'data:image/jpeg;base64,' + raw;
+    if (raw.startsWith('R0lGOD')) return 'data:image/gif;base64,' + raw;
+    if (raw.startsWith('UklGR')) return 'data:image/webp;base64,' + raw;
+    return 'data:image/png;base64,' + raw;
+  }
+  function pinTable(pins){
+    if (!pins || !pins.length) return '<div class="detail-empty">该插头没有引脚信息。</div>';
+    return '<table class="detail-pins"><thead><tr><th>针脚号</th><th>引脚类型</th>'
+      + '<th>引脚定义</th><th>备注</th></tr></thead><tbody>'
+      + pins.map(p => '<tr><td>' + esc(p.number || '—') + '</td><td>'
+        + esc(p.definition || p.type || '') + '</td><td>'
+        + esc(p.description || p.name || '') + '</td><td>'
+        + esc(p.remark || p.note || '') + '</td></tr>').join('')
+      + '</tbody></table>';
+  }
+  function renderDetail(d){
+    const layouts = (d.layout_images || []).map(img =>
+      '<div class="detail-sec"><h4>二维布局图</h4>'
+      + '<div class="modal-imgwrap"><img alt="二维布局图" src="'
+      + imageDataUrl(img.data_b64) + '"></div></div>').join('');
+    const terminal = String(d.category || '') === 'terminal';
+    const conns = (d.connectors || []).map((c, i) => {
+      const src = imageDataUrl(c.image_b64);
+      const imageLabel = terminal ? '端子说明图' : '线束端插头图示';
+      const image = src
+        ? '<span class="conn-image" title="' + imageLabel + '"><img alt="' + imageLabel
+          + '" src="' + src + '"></span>'
+        : '<span class="conn-image" title="' + imageLabel + '"><span>无图示</span></span>';
+      const meta = terminal
+        ? ('端子序号：' + esc(c.plug_no || c.model || c.name || (i + 1)))
+        : [
+            '插头序号：' + esc(c.plug_no || '—'),
+            '零件端插头型号：' + esc(c.model || '—'),
+            '线束端插头型号：' + esc(c.model_wire || '—'),
+          ].join('　');
+      return '<div class="conn-card"><div class="conn-head">' + image
+        + '<div class="conn-meta"><b>' + esc(c.name || ('插头 ' + (i + 1)))
+        + ' · ' + (c.pins || []).length + ' 引脚</b>' + meta
+        + '</div></div>' + pinTable(c.pins) + '</div>';
+    }).join('');
+    mvDetails.innerHTML = layouts
+      + '<div class="detail-sec"><h4>插头与引脚定义 <small>与软件设备库数据一致</small></h4>'
+      + (conns || '<div class="detail-empty">该零部件没有插头/引脚信息。</div>')
+      + '</div>';
+  }
+  async function openPreview(l, p){
     const base = `/preview/${encodeURIComponent(l.id)}/${encodeURIComponent(p.index)}`;
     const small = base + '?size=s';
-    mvImg.onerror = () => { mvImg.onerror = null; mvImg.src = small; };
-    mvImg.src = base + '?size=l';
+    if (p.has_preview === true){
+      mvImg.style.display = '';
+      mvImg.onerror = () => { mvImg.onerror = null; mvImg.src = small; };
+      mvImg.src = base + '?size=l';
+    }else{
+      mvImg.style.display = 'none';
+      mvImg.removeAttribute('src');
+    }
     mvName.textContent = String(p.name || '（未命名零部件）');
     const bits = [];
     if (p.model) bits.push('型号 ' + String(p.model));
     const cat = p.category_name || p.category;
     if (cat) bits.push('类型 ' + String(cat));
     mvMeta.textContent = bits.join(' · ') || '—';
+    mvDetails.innerHTML = '<div class="detail-empty">正在读取插头与引脚信息…</div>';
     modalEl.classList.add('on');
     modalEl.setAttribute('aria-hidden', 'false');
     document.body.style.overflow = 'hidden';
+    try{
+      const r = await fetch('/api/browse/' + encodeURIComponent(l.id) + '/'
+        + encodeURIComponent(p.index), {cache:'no-store'});
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      renderDetail(data);
+    }catch(e){
+      mvDetails.innerHTML = '<div class="detail-empty">插头与引脚信息读取失败：'
+        + esc(e.message || e) + '</div>';
+    }
   }
   function closePreview(){
     if (!modalEl.classList.contains('on')) return;
@@ -1363,6 +1497,7 @@
     modalEl.setAttribute('aria-hidden', 'true');
     mvImg.onerror = null;
     mvImg.removeAttribute('src');
+    mvImg.style.display = '';
     document.body.style.overflow = '';
   }
 
@@ -1372,14 +1507,14 @@
     const base = (l.name + ' ' + l.owner + ' ' + (l.note || '')).toLowerCase();
     if (base.includes(q)) return true;
     return (l.parts || []).some(p =>
-      (String(p.name) + ' ' + String(p.model) + ' ' + String(p.category_name)).toLowerCase().includes(q));
+      (String(p.name) + ' ' + String(p.model) + ' ' + String(p.category_name) + ' ' + String(p.subcategory || '')).toLowerCase().includes(q));
   }
 
   function partRow(l, p){
     const hasPreview = p.has_preview === true;
     const thumb = hasPreview
       ? `<img class="thumb" src="/preview/${encodeURIComponent(l.id)}/${encodeURIComponent(p.index)}?size=s"
-             data-act="preview" data-index="${esc(p.index)}" alt="" loading="lazy" draggable="false">`
+             alt="" loading="lazy" draggable="false">`
       : '<span class="thumb-ph">OC</span>';
     const rawName = String(p.name || '').trim();
     const hasName = rawName && rawName !== '未命名设备';
@@ -1388,10 +1523,11 @@
     return `
       <div class="prow">
         <div class="pno">${p.index + 1}</div>
-        <div class="pthumb">${thumb}</div>
+        <div class="pthumb" data-act="preview" data-index="${esc(p.index)}"
+             title="点击查看零部件详情">${thumb}</div>
         <div class="pnm" title="${esc(shownName)}"><span class="pnm-t">${esc(shownName)}</span>${nameWarn}</div>
         <div class="pmeta" title="${esc(p.model || '')}">${esc(p.model || '—')}</div>
-        <div class="pmeta">${esc(p.category_name || p.category || '—')}</div>
+        <div class="pmeta">${esc(partCatName(p))}</div>
         <div class="pmeta">${p.connectors} 插头 / ${p.pins} 引脚</div>
         <div class="pact">
           <a class="btn-partdl" href="/part/${encodeURIComponent(l.id)}/${p.index}">
@@ -1404,36 +1540,75 @@
       </div>`;
   }
 
+  // 展开后的零部件按分类分区；顺序取服务端 categories（未分类固定最后）
+  function partRows(l, parts, forceOpen){
+    function renderGroup(path, name, members, depth){
+      const exact = members.filter(p => partCat(p) === path);
+      const children = new Map();
+      members.forEach(p => {
+        const rest = partCat(p).slice(path.length + 1);
+        if (!rest || partCat(p) === path) return;
+        const label = rest.split('/')[0], key = path + '/' + label;
+        if (!children.has(key)) children.set(key, {label, parts: []});
+        children.get(key).parts.push(p);
+      });
+      const closed = !forceOpen && !openCats.has(l.id + ':' + path) ? ' closed' : '';
+      return '<div class="catblock' + closed + '" style="margin-left:' + (depth ? 16 : 0) + 'px">' +
+        '<div class="catrow" data-act="cat" data-cat="' + esc(path) + '" data-lib="' + esc(l.id) + '">' +
+        '<span>' + esc(name) + '</span><span class="catn">' + members.length + ' 个</span><span class="catarrow">▼</span></div>' +
+        exact.map(p => partRow(l,p)).join('') +
+        Array.from(children, ([key, group]) => renderGroup(key, group.label, group.parts, depth+1)).join('') + '</div>';
+    }
+    const roots = new Map();
+    parts.forEach(p => {
+      const key = String(p.category || '').trim();
+      if (!roots.has(key)) roots.set(key, []);
+      roots.get(key).push(p);
+    });
+    return Array.from(roots, ([key, members]) =>
+      renderGroup(key, members[0].category_name || key || '未分类', members, 0)).join('');
+  }
+
+  function categoryPaths(lib){
+    const paths = new Set();
+    (lib.parts || []).forEach(p => {
+      const category = String(p.category || '').trim();
+      const pieces = String(p.subcategory || '').split('/').filter(Boolean);
+      paths.add(category);
+      for (let i = 1; i <= pieces.length; i++) {
+        paths.add([category].concat(pieces.slice(0, i)).join('/'));
+      }
+    });
+    return paths;
+  }
+
   function libCard(l, q){
-    const open = !!q || expanded.has(l.id);
+    const open = !!q || !!catFilter || expanded.has(l.id);
     const mine = l.mine;
-    const parts = (l.parts || []);
-    const rows = open ? parts.map(p => partRow(l, p)).join('') : '';
+    const all = (l.parts || []);
+    const parts = catFilter ? all.filter(p => matchesCat(p, wantedCat())) : all;
+    const rows = open ? partRows(l, parts, !!q || !!catFilter) : '';
     const dl = Number(l.download_count) || 0;
     const likes = Number(l.like_count) || 0;
     const dislikes = Number(l.dislike_count) || 0;
     const myVote = Number(l.my_vote) || 0;
-    const cover = (typeof l.cover === 'number') ? l.cover : null;
-    const coverHtml = cover !== null
-      ? `<img src="/preview/${encodeURIComponent(l.id)}/${cover}?size=s"
-             data-act="preview" data-index="${cover}" alt="" loading="lazy" draggable="false">`
-      : '<span>OC</span>';
+    const coverHtml = libCover(l);
     return `
-      <div class="lib" data-id="${esc(l.id)}">
+      <div class="lib st-${esc(l.status || 'approved')}" data-id="${esc(l.id)}">
         <div class="libhead">
-          <div class="libcover">${coverHtml}</div>
+          ${coverHtml}
           <div class="badge">OCLIB</div>
           <div class="libmain">
             <div class="libtitle" title="${esc(l.name)}">${esc(l.name)}${mine ? '<span class="mine-tag">我的库</span>' : ''}</div>
             ${l.note ? `<div class="libnote" title="${esc(l.note)}">备注：${esc(l.note)}</div>` : ''}
             <div class="libmeta">
-              <span class="owner">${avatarBadge(l.owner || '历史共享', l.owner_avatar)}${esc(l.owner || '历史共享')}</span>
+              <span class="owner">${esc(l.owner_name || l.owner || '历史共享')}</span>
               <span class="dot">·</span><span>${fmtTime(l.mtime)}</span>
               <span class="dot">·</span><span>${fmtSize(l.size)}</span>
               <span class="dot">·</span><span>${l.count} 个零部件</span>
               <span class="dot">·</span><span>下载 ${dl} · 赞 ${likes} · 踩 ${dislikes}</span>
             </div>
-            ${l.status === 'hidden' ? `<div class="libhidden">已下架，仅你本人可见：${esc(l.status_reason || '管理员已退回，可修改后重新上传')}</div>` : ''}
+            ${l.status === 'rejected' ? `<div class="librejected">审核未通过：${esc(l.status_reason || '管理员已拒绝，可修改后重新上传')}</div>` : ''}
           </div>
           <div class="libacts">
             <button class="btn btn-part" data-act="toggle">${open ? '收起零部件' : '零部件 (' + l.count + ')'}</button>
@@ -1448,6 +1623,10 @@
             <button class="btn btn-vote down${myVote === -1 ? ' active' : ''}" data-act="vote"
                     data-id="${esc(l.id)}" data-value="-1">踩 ${dislikes}</button>
             ${mine ? '<button class="btn" data-act="rename">改名</button>' : ''}
+            ${admin && l.status !== 'approved'
+              ? '<button class="btn" data-act="approve">审核通过</button>' : ''}
+            ${admin && l.status !== 'rejected'
+              ? '<button class="btn" data-act="reject">拒绝</button>' : ''}
             ${(mine || admin) ? `<button class="btn btn-del" data-act="del">删除</button>` : ''}
           </div>
         </div>
@@ -1461,9 +1640,38 @@
       </div>`;
   }
 
+  function buildCatFilter(){
+    const names = {}, order = [];
+    allLibs.forEach(l => {
+      (l.parts || []).forEach(p => {
+        const category = String(p.category || '').trim();
+        const pieces = String(p.subcategory || '').split('/').filter(Boolean);
+        for (let depth = 0; depth <= pieces.length; depth++) {
+          const sub = pieces.slice(0, depth).join('/');
+          const key = [category, sub].filter(Boolean).join('/');
+          if (!(key in names)) {
+            names[key] = [p.category_name || category || '未分类', sub].filter(Boolean).join(' / ');
+            order.push(key);
+          }
+        }
+      });
+    });
+    const none = order.indexOf('');
+    if (none >= 0) { order.splice(none, 1); order.push(''); }
+    catFilterEl.innerHTML = '<option value="">全部分类</option>' + order.map(k =>
+      `<option value="${esc(catValue(k))}">${esc(names[k])}</option>`).join('');
+    const keep = order.some(k => catValue(k) === catFilter);
+    catFilterEl.value = keep ? catFilter : '';
+    catFilter = catFilterEl.value;
+  }
+
   function render(){
     const q = searchEl.value.trim().toLowerCase();
     let list = allLibs.filter(l => tab === 'mine' ? l.mine : true).filter(l => matchLib(l, q));
+    if (catFilter){
+      const want = wantedCat();
+      list = list.filter(l => (l.parts || []).some(p => matchesCat(p, want)));
+    }
 
     document.getElementById('cAll').textContent = allLibs.length;
     document.getElementById('cMine').textContent = allLibs.filter(l => l.mine).length;
@@ -1477,7 +1685,7 @@
             <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="var(--ink-3)" stroke-width="1.6"/>
             <path d="M3.5 9h17M8 4.5v15" stroke="var(--ink-3)" stroke-width="1.6"/>
           </svg>
-          <div>${q ? '没有匹配的设备库或零部件' : (tab === 'mine' ? '你还没有上传设备库，先上传一个吧' : '还没有共享设备库，先上传一个吧')}</div>
+          <div>${catFilter ? '该分类下没有零部件' : (q ? '没有匹配的设备库或零部件' : (tab === 'mine' ? '你还没有上传设备库，先上传一个吧' : '还没有共享设备库，先上传一个吧'))}</div>
         </div>`;
       return;
     }
@@ -1488,20 +1696,22 @@
     if (!IS_LIBRARY) return;
     try{
       const params = new URLSearchParams({sort: sortEl.value || 'time'});
+      if (REVIEW_MODE) params.set('review', '1');
       const r = await fetch('/api/libraries?' + params.toString(), {cache:'no-store'});
       if (r.status === 401){ applyAuth(false); setUser(''); return; }
       const j = await r.json();
       if (!j.ok) throw new Error(j.error || '读取失败');
-      setUser(j.user, j.avatar_url || '');
+      setUser(j.display_name || j.nickname || j.user, j.avatar_url || '');
       admin = !!j.admin;
-      adminLink.classList.toggle('hidden', !admin);
       allLibs = j.libraries || [];
+      buildCatFilter();
       refreshNotices();
       if (!libNameInit){
         const mineLib = allLibs.find(x => x.mine);
         if (mineLib && mineLib.name){ libNameEl.value = mineLib.name; libNameInit = true; }
       }
-      applyAuth(true);
+      if (!j.user && tab === 'mine'){ tab = 'all'; syncTabs(); }
+      applyAuth(!!j.user);
       render();
     }catch(e){
       if (showErr) toast('读取设备库失败：' + e.message, 'err');
@@ -1622,6 +1832,19 @@
   searchEl.addEventListener('input', render);
   refreshEl.addEventListener('click', () => { load(true); toast('已刷新'); });
   sortEl.addEventListener('change', () => { load(true); });
+  catFilterEl.addEventListener('change', () => { catFilter = catFilterEl.value; render(); });
+  expandCatsEl.addEventListener('click', () => {
+    allLibs.forEach(lib => {
+      expanded.add(lib.id);
+      categoryPaths(lib).forEach(path => openCats.add(lib.id + ':' + path));
+    });
+    render();
+  });
+  collapseCatsEl.addEventListener('click', () => {
+    expanded.clear();
+    openCats.clear();
+    render();
+  });
 
   modalEl.addEventListener('click', e => {
     if (e.target.closest('[data-close]')) closePreview();
@@ -1870,6 +2093,12 @@
       if (part) openPreview(lib, part);
       return;
     }
+    if (act.dataset.act === 'cat'){
+      const key = (act.dataset.lib || id) + ':' + (act.dataset.cat || '');
+      if (openCats.has(key)) openCats.delete(key); else openCats.add(key);
+      render();
+      return;
+    }
     if (act.dataset.act === 'toggle'){
       if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
       render();
@@ -1921,6 +2150,31 @@
         await load(false);
       }catch(err){
         toast('改名失败：' + err.message, 'err');
+      }
+      return;
+    }
+    if (act.dataset.act === 'approve' || act.dataset.act === 'reject'){
+      let reason = '';
+      if (act.dataset.act === 'reject'){
+        const value = prompt('审核不通过原因（必填，1～200 字）：', '');
+        if (value === null) return;
+        reason = value.trim();
+        if (!reason){ toast('请填写审核不通过原因', 'err'); return; }
+      }
+      act.disabled = true;
+      try{
+        const r = await fetch('/api/admin/library', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({id, action: act.dataset.act, reason})
+        });
+        if (r.status === 401){ goLogin(); return; }
+        const j = await r.json();
+        if (!j.ok) throw new Error(j.error || '审核失败');
+        toast(act.dataset.act === 'approve' ? '已通过审核' : '已拒绝', 'ok');
+        await load(false);
+      }catch(err){
+        act.disabled = false;
+        toast('审核失败：' + err.message, 'err');
       }
       return;
     }

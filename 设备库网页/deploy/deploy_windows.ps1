@@ -6,7 +6,8 @@
     适用：腾讯云 Windows Server 2016/2019/2022，已安装 Python 3.8+（含 3.8.6）。
     做这些事：
       1) 以绝对路径定位 python.exe，校验版本 >= 3.8，并验证 SYSTEM 账号能执行它；
-      2) 把 server.py / store.py / index.html 复制到 C:\oclibrary（不动 data/uploads/backups/logs）；
+      2) 把 server.py / store.py / index.html / library.html / browse.html 复制到 C:\oclibrary
+         （不动 data/uploads/previews/avatars/backups/logs/certs）；
       3) 生成或沿用 config.json（端口 8765、监听 0.0.0.0、备份保留 7 天、HTTPS 默认关闭）；
       4) 用 Python 3.8 解释器编译并 import 检查 server.py / store.py；
       5) 创建/复用 admin 账号；
@@ -78,7 +79,7 @@ if (-not $DryRun) {
 }
 function Test-SourceDir([string]$dir) {
     if (-not $dir -or -not (Test-Path $dir)) { return $false }
-    foreach ($f in @("server.py", "store.py", "index.html", "library.html")) {
+    foreach ($f in @("server.py", "store.py", "index.html", "library.html", "browse.html")) {
         if (-not (Test-Path (Join-Path $dir $f))) { return $false }
     }
     return $true
@@ -115,13 +116,15 @@ foreach ($c in $candidates) {
 if (-not $resolved) {
     Write-Host ""
     Warn "只复制了 deploy_windows.ps1，服务文件还没在服务器上。"
-    Info "部署需要「设备库网页」里的 4 个文件：server.py、store.py、index.html、deploy\deploy_windows.ps1"
+    Info "部署需要「设备库网页」里的 server.py、store.py、index.html、library.html、browse.html"
+    Info "以及本脚本 deploy\deploy_windows.ps1（可选：logo.png、deploy\TERMS.md、images\ 目录）。"
     Info "做法（任选一种）："
     Info "  A) 把整个「设备库网页」文件夹复制到服务器（推荐），再在文件夹里运行本脚本；"
-    Info "  B) 只把 server.py / store.py / index.html 传上来，然后用 -SourceDir 指向它们所在目录。"
+    Info "  B) 只把这 5 个文件传上来，再用 -SourceDir 指向它们所在目录。"
     Info "已查找过："
     foreach ($c in $candidates) { if ($c) { Info ("  - " + $c) } }
-    Die ("找不到 server.py / store.py / index.html。请用 -SourceDir 指定「设备库网页」目录，例如：" +
+    Die ("找不到 server.py / store.py / index.html / library.html / browse.html。" +
+         "请用 -SourceDir 指定「设备库网页」目录，例如：" +
          " -SourceDir 'C:\Users\Administrator\Desktop\设备库网页'")
 }
 $SourceDir = $resolved
@@ -181,7 +184,7 @@ foreach ($d in @($InstallDir, (Join-Path $InstallDir "data"), (Join-Path $Instal
     }
 }
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-foreach ($f in @("server.py", "store.py", "index.html", "library.html")) {
+foreach ($f in @("server.py", "store.py", "index.html", "library.html", "browse.html")) {
     $src = Join-Path $SourceDir $f
     $dst = Join-Path $InstallDir $f
     if (Test-Path $dst) {
@@ -209,6 +212,16 @@ if (Test-Path $logoSrc) {
     Ok "已复制 logo.png"
 } else {
     Info "源目录没有 logo.png，页面 LOGO 会 404（可从软件根目录手工复制）"
+}
+# 首页功能展示图（可选：缺失时 6 个展示位显示「截图待补充」）
+$imagesSrc = Join-Path $SourceDir "images"
+if (Test-Path $imagesSrc) {
+    $imagesDst = Join-Path $InstallDir "images"
+    if (-not (Test-Path $imagesDst)) { New-Item -ItemType Directory -Path $imagesDst -Force | Out-Null }
+    Copy-Item (Join-Path $imagesSrc "*") $imagesDst -Force -ErrorAction SilentlyContinue
+    Ok "已复制 images 目录"
+} else {
+    Info "源目录没有 images 目录，功能展示位会显示「截图待补充」"
 }
 
 # ---------------------------------------------------------------- 3. SYSTEM 可执行性

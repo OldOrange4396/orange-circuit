@@ -1,0 +1,6 @@
+1.打开app/__init__.py 找到第五行
+2.修改版本号与日期
+3.release安装说明需要改就改一下，不需要就算了
+4.在powershell中运行cd D:\laojuzhitu-codex（这个根据实际源代码目录），之后在运行powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer\build_release.ps1
+5.上述完成后会出现Successful compile (51.906 sec). Resulting Setup program filename is:D:\laojuzhitu-codex\release\OrangeCircuit-0.1.2-安装程序.exe
+6.之后会生成新的安装包与新的version.json，把安装包与version.json放到服务器的C:\wwwroot\orangecircuit.cloud\updates就行了（根据不同服务器需要不同修改）
