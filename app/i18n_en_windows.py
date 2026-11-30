@@ -232,6 +232,8 @@ EN_MAP = {
     "连接到导线": "Connect to Wire",
     "点位 “{key}” 与一根导线重叠但尚未连接，\n是否将该点位连接到这根导线上？":
         "Pin “{key}” overlaps a wire but is not connected.\nConnect this pin to that wire?",
+    "引脚 “{key}” 与一根导线重叠但尚未连接，\n是否将该引脚连接到这根导线上？":
+        "Component pin “{key}” overlaps a wire but is not connected.\nConnect this pin to that wire?",
 
     # ---------- 数据层提示 ----------
     "设备类型名称不能为空。": "Device type name cannot be empty.",

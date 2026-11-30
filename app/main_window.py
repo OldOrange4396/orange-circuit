@@ -2709,6 +2709,8 @@ class SettingsDialog(QDialog):
             conflict = labels["redo"]
         if conflict is None and key == "repeat_connect" and seq[0] == QKeySequence("Ctrl+C")[0]:
             conflict = "复制线束和图形"
+        if conflict is None and seq[0] == QKeySequence("Ctrl+X")[0]:
+            conflict = "剪切零部件"
         if conflict is not None:
             self.lb_shortcut_warn.setText(i18n.trf(
                 "快捷键 {shortcut} 已被「{label}」占用，请重新录制",
@@ -5852,6 +5854,7 @@ class MainWindow(QMainWindow):
         self._schematic_clipboard = None
         self._schematic_clipboard_source = None
         self._schematic_paste_count = 0
+        self._cut_schematic_parts = []
         # 主题配色（六套）与快捷键均可通过“设置”修改并持久化
         self._theme_key = theme.load_key()
         self._dark = theme.is_dark(self._theme_key)
@@ -6648,7 +6651,10 @@ class MainWindow(QMainWindow):
         m_edit.addSeparator()
         self._add(m_edit, "复制线束、图形和文字", self._copy_schematic_selection,
                   QKeySequence("Ctrl+C"))
-        self._add(m_edit, "粘贴线束、图形和文字", self._paste_schematic_selection,
+        cut = self._add(m_edit, "剪切零部件", self._cut_schematic_selection, QKeySequence("Ctrl+X"))
+        cut.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.view.addAction(cut)
+        self._add(m_edit, "粘贴", self._paste_schematic_selection,
                   QKeySequence("Ctrl+V"))
 
         m_view = mb.addMenu("视图")
@@ -6738,6 +6744,18 @@ class MainWindow(QMainWindow):
         self._toolbar_actions = []
         self._icon_buttons = list(getattr(self, "_asset_icon_buttons", []))  # 切换底色时统一重绘
         mirror_btn_keys = {}        # 镜像按钮 → 排序 key
+
+        for kind, action in (("undo", self.act_undo), ("redo", self.act_redo)):
+            action.setIcon(self._tool_icon(kind))
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setIconSize(QSize(20, 20))
+            button.setFixedSize(28, 28)
+            button.setAutoRaise(True)
+            tb.addWidget(button)
+            tb.set_widget_key(button, kind)
+            self._icon_buttons.append((button, kind))
 
         # 画线 / 跨接 / 查找：三个按钮同高、图标同尺寸、四角圆角一致。
         # 再次点击同一个按钮即退出该模式（浅红色表示选中）。
@@ -7071,6 +7089,7 @@ class MainWindow(QMainWindow):
             "rect": "shape", "ellipse": "shape", "arrow": "shape",
             "import_img": "media",
             "import_gallery": "media",
+            "undo": "history", "redo": "history",
             "rotate": "transform", "mirror_h": "transform", "mirror_v": "transform",
             "delete": "view", "zoom_in": "view", "zoom_out": "view", "fit": "view",
             "align_h": "align", "align_v": "align",
@@ -7131,7 +7150,9 @@ class MainWindow(QMainWindow):
     def _refresh_tool_icons(self):
         """程序底色变化后重绘删除/缩放/适应/旋转/排列等图标。"""
         for b, kind in getattr(self, "_icon_buttons", []):
-            if kind == "rotate":
+            if kind in ("undo", "redo"):
+                b.defaultAction().setIcon(self._tool_icon(kind))
+            elif kind == "rotate":
                 b.setIcon(self._rotate_icon())
             elif kind in ("mirror_h", "mirror_v"):
                 b.setIcon(self._mirror_icon(kind))
@@ -8666,8 +8687,8 @@ class MainWindow(QMainWindow):
         return f"{act.text()}（{seq}）" if seq else act.text()
 
     def _sync_undo_buttons(self):
-        """按历史记录更新编辑菜单的撤销/重做条目。"""
-        ro = self._archive_view is not None
+        """按历史记录更新编辑菜单及操作栏的撤销/重做。"""
+        ro = self._archive_view is not None or bool(getattr(self, "_find_lock_stage", None))
         can_undo = bool(self._undo_stack) and not ro
         can_redo = bool(self._redo_stack) and not ro
         if getattr(self, "act_undo", None) is not None:
@@ -9241,8 +9262,8 @@ class MainWindow(QMainWindow):
             self.db.set_page_elements(page_id, data.get("elements", []))
             self.db.set_page_wires(page_id, data.get("wires", []))
             if self.current_page_id == page_id:
-                self.scene.load_elements(data.get("elements", []), self._resolve_part,
-                                         data.get("wires", []))
+                self.scene.load_elements(deepcopy(data.get("elements", [])), self._resolve_part,
+                                         deepcopy(data.get("wires", [])))
                 self.scene.select_uids(data.get("selected"))
                 self.refresh_device_list()
                 self._reload_dividers()
@@ -9255,8 +9276,8 @@ class MainWindow(QMainWindow):
             data = rec["after"] if reverse else rec["before"]
             pid = data.get("page_id")
             if pid is None or pid == self.current_page_id:
-                self.scene.load_elements(data.get("elements", []), self._resolve_part,
-                                         data.get("wires", []))
+                self.scene.load_elements(deepcopy(data.get("elements", [])), self._resolve_part,
+                                         deepcopy(data.get("wires", [])))
                 self.scene.select_uids(data.get("selected"))
                 self.refresh_device_list()
                 self._reload_dividers()
@@ -9385,6 +9406,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 工程生命周期 ----------
     def _after_db_change(self):
+        self._cut_schematic_parts = []
         self.scene.drawing_languages = drawing_languages.for_project(self.db)
         # 打开/新建工程时关闭查找窗口（它绑定的是旧数据库）
         if self._find_win is not None:
@@ -10006,15 +10028,89 @@ class MainWindow(QMainWindow):
         groups = {}
         ancestry = {}
         paths_by_page = {}
+        changed = set()
+        restored_trunks = {}
+        main_fields = ("wire_designation", "annot_width", "annot_color", "annot_prefix")
+        main_annotations = {wire["wire_designation"]: wire for page in pages
+                            for wire in page.get("wires") or []
+                            if wire.get("wire_designation") and not wire.get("branch_parent")
+                            and not wire.get("aux_base")}
+
+        def restore_trunk(pid, wire, main):
+            for field in ("branch_parent", "branch_child_end", "cross_annot_inherited"):
+                wire.pop(field, None)
+            for field in main_fields:
+                if field in main:
+                    wire[field] = main[field]
+                else:
+                    wire.pop(field, None)
+            changed.add(pid)
+
         for page in pages:
-            paths_by_page[page["id"]] = MainWindow._branch_paths(page.get("wires") or [])
+            pid = page["id"]
+            paths = paths_by_page[pid] = MainWindow._branch_paths(page.get("wires") or [])
+            # 跨页干线在 T 接点处直行。跨接点可以在接点两侧的任一段上。
+            for wire, path in paths:
+                parent = wire.get("branch_parent")
+                if (not parent or wire.get("locked") or wire.get("a") or wire.get("b")
+                        or len(path) < 2):
+                    continue
+                if wire.get("cross_ref") and parent in main_annotations:
+                    # 跨接段也可能与相邻干线一起被误标。多个同级支路接入其直行段，
+                    # 可以确认它属于父线，即使接点另一侧的线段也已误标。
+                    taps = set()
+                    for branch, branch_path in paths:
+                        if (branch.get("branch_parent") != parent or len(branch_path) < 2
+                                or branch.get("wire_designation") == wire.get("wire_designation")):
+                            continue
+                        for point in (branch_path[0], branch_path[-1]):
+                            rays = wire_rays_at(path, point)
+                            if len(rays) != 2 or len({axis for axis, _ in rays}) != 1:
+                                continue
+                            group = wire_contact_group(wire, point, paths)
+                            if any(other is branch and directions - rays for other, directions in group):
+                                taps.add((point.x(), point.y()))
+                        if len(taps) >= 2:
+                            restore_trunk(pid, wire, main_annotations[parent])
+                            restored_trunks[wire["cross_ref"], parent] = wire
+                            break
+                    if not wire.get("branch_parent"):
+                        continue
+                for point in (path[0], path[-1]):
+                    rays = wire_rays_at(path, point)
+                    if len(rays) != 1:
+                        continue
+                    axis, sign = next(iter(rays))
+                    if not wire.get("cross_ref") and any(
+                            abs((p.y() - point.y()) if axis == 0 else (p.x() - point.x())) > 0.8
+                            for p in path):
+                        continue
+                    group = wire_contact_group(wire, point, paths)
+                    if not any(ray_axis != axis for _, directions in group for ray_axis, _ in directions):
+                        continue
+                    main = next((other for other, directions in group
+                                 if (wire.get("cross_ref") or other.get("cross_ref"))
+                                 and not other.get("branch_parent")
+                                 and other.get("wire_designation") == parent
+                                 and (axis, -sign) in directions), None)
+                    if main is not None:
+                        restore_trunk(pid, wire, main)
+                        if wire.get("cross_ref"):
+                            restored_trunks[wire["cross_ref"], parent] = wire
+                        break
+        for page in pages:
+            pid = page["id"]
             for wire in page.get("wires") or []:
+                # 旧版可能把错误子线号沿接收页传播到多段主线，甚至另一个跨接点。
+                source = restored_trunks.get((wire.get("cross_annot_inherited"),
+                                              wire.get("branch_parent")))
+                if source is not None and not wire.get("locked"):
+                    restore_trunk(pid, wire, source)
                 if wire.get("wire_designation") and wire.get("branch_parent"):
                     ancestry[wire["wire_designation"]] = wire["branch_parent"]
                 name = wire.get("cross_ref")
                 if name:
                     groups.setdefault(name, []).append((page["id"], wire))
-        changed = set()
         fields = ("wire_designation", "branch_parent", "annot_width", "annot_color", "annot_prefix")
         for name, group in groups.items():
             if len({pid for pid, _ in group}) < 2:
@@ -10519,6 +10615,8 @@ class MainWindow(QMainWindow):
                 if key in visited or not key[1]:
                     continue
                 other_wire = other.get("wire") or {}
+                if other_wire.get("wire_designation") and not other_wire.get("branch_parent"):
+                    continue
                 if designation is not None and other_wire.get("wire_designation") not in (
                         None, "", designation):
                     continue
@@ -11241,8 +11339,8 @@ class MainWindow(QMainWindow):
         """Restore saved orders, falling back to the current shipped arrangement."""
         defaults = (
             (self.main_toolbar, "ui/toolbar_order_main",
-             "line repeat_connect cross annotate wire_join sepx3 terminal cabinet_term sepx5 find sepx0 "
-             "ortho divider sepx1 text rect ellipse arrow import_img import_gallery undo redo "
+             "undo redo line repeat_connect cross annotate wire_join sepx3 terminal cabinet_term sepx5 find sepx0 "
+             "ortho divider sepx1 text rect ellipse arrow import_img import_gallery "
              "sepx4 wire_color wire_width wire_type wire_spacing"),
             (self.main_toolbar_row2, "ui/toolbar_order_main2",
              "rotate mirror_h mirror_v position_lock sepx2 delete zoom_in zoom_out fit sepx0 "
@@ -11254,6 +11352,9 @@ class MainWindow(QMainWindow):
         for toolbar, key, default in defaults:
             saved = settings.value(key, default.split())
             orders[toolbar] = [saved] if isinstance(saved, str) and saved else list(saved or [])
+        history = [key for key in ("undo", "redo")
+                   if not any(key in order for order in orders.values())]
+        orders[self.main_toolbar][:0] = history
         if not any("repeat_connect" in order for order in orders.values()):
             for order in orders.values():
                 if "line" in order:
@@ -14489,6 +14590,79 @@ class MainWindow(QMainWindow):
                 result[wire.wire.get("uid")] = wire
         return list(result.values())
 
+    def _cut_schematic_selection(self):
+        if self.scene.read_only or self.db is None or self.current_page_id is None:
+            return
+        items = [item for item in reversed(self.scene.items())
+                 if isinstance(item, DeviceItem) and item.isSelected()]
+        if not items:
+            self.statusBar().showMessage(i18n.tr("请先选中要剪切的零部件"), 3000)
+            return
+        records = [dict(deepcopy(item.element), x=item.pos().x(), y=item.pos().y()) for item in items]
+        self.scene.set_mode("select")
+        self.scene.remove_selected(items=items, label="剪切零部件")
+        self._cut_schematic_parts = records
+        self._schematic_clipboard = None
+        self._save_current_page()
+        self.statusBar().showMessage(i18n.trf("已剪切 {n} 个零部件，将鼠标移到图纸上按 Ctrl+V 粘贴",
+                                               n=len(records)), 5000)
+
+    def _place_cut_schematic_parts(self, position):
+        records = self._cut_schematic_parts
+        if not records or self.scene.read_only or self.db is None or self.current_page_id is None:
+            return
+        placed = list(self._placement_occurrences(self._all_pages_with_current()))
+        anchor = records[0]
+        delta = self.scene._snap(position) - QPointF(anchor["x"], anchor["y"])
+        items = []
+        for original in records:
+            part_id = original.get("part_id")
+            part, device = self._resolve_part(part_id)
+            if part is None:
+                self.statusBar().showMessage(i18n.tr("剪切的零部件已从工程中删除"), 4000)
+                return
+            new = {"part_id": part_id, "connector_id": original.get("connector_id"),
+                   "pin_id": self._placement_pin_id(original)}
+            for occurrence in placed:
+                if occurrence.get("uid") == original["uid"] or self._placement_blocked(new, occurrence):
+                    self.statusBar().showMessage(self._placement_conflict_text(new, occurrence), 5000)
+                    return
+            data = deepcopy(original)
+            data.update(x=original["x"] + delta.x(), y=original["y"] + delta.y())
+            for note in self.scene._element_xref_notes(data):
+                for field, shift in (("x", delta.x()), ("y", delta.y())):
+                    if note.get(field) is not None:
+                        note[field] = float(note[field]) + shift
+            if data.get("xref_note") and not data.get("xref_notes"):
+                for field, shift in (("xref_note_x", delta.x()), ("xref_note_y", delta.y())):
+                    if data.get(field) is not None:
+                        data[field] = float(data[field]) + shift
+            item = DeviceItem(part, device, data, scene_ref=self.scene)
+            if (item._clamp_to_frame(item.pos(), snap_to_grid=False) - item.pos()).manhattanLength() > 0.1:
+                self.statusBar().showMessage(i18n.tr("请在图框内选择能容纳全部零部件的位置"), 4000)
+                return
+            if item._pin_crossing_hit() is not None:
+                self.statusBar().showMessage(i18n.tr("引脚不能放在导线交叉处，请选择其他位置"), 4000)
+                return
+            items.append(item)
+
+        before = self.scene.page_state()
+        self.scene.clearSelection()
+        for item in items:
+            self.scene.addItem(item)
+            for note in self.scene._element_xref_notes(item.element):
+                self.scene._add_xref_note_item(item, item.element, note)
+            item.setSelected(True)
+        self._cut_schematic_parts = []
+        self.scene.set_mode("select")
+        self.scene.invalidate_wire_crossings()
+        self.scene.mark_dirty()
+        self.scene.push_page_undo(before, "粘贴零部件")
+        self.scene.elements_changed.emit()
+        self._save_current_page()
+        self.view.setFocus()
+        self.statusBar().showMessage(i18n.trf("已粘贴 {n} 个零部件", n=len(items)), 3000)
+
     def _copy_schematic_selection(self):
         """复制选中的导线、图形和文字备注，并同时提供纯文字剪贴板。"""
         wires = [{"points": [[p.x(), p.y()] for p in item._points],
@@ -14505,6 +14679,7 @@ class MainWindow(QMainWindow):
                  if isinstance(item, TextNoteItem) and item.isSelected()]
         if not wires and not shapes and not texts:
             return
+        self._cut_schematic_parts = []
         self._schematic_clipboard = (wires, shapes, texts)
         self._schematic_clipboard_source = (id(self.db), self.current_page_id)
         self._schematic_paste_count = 0
@@ -14516,8 +14691,16 @@ class MainWindow(QMainWindow):
             i18n.trf("已复制 {n} 个图元", n=len(wires) + len(shapes) + len(texts)), 3000)
 
     def _paste_schematic_selection(self):
-        """同页就近错开放置，跨页保留源坐标；整次粘贴作为一步撤销。"""
+        """剪切的零部件粘贴到鼠标位置，复制的图元按原有规则粘贴。"""
         if self._archive_view is not None or self.db is None or self.current_page_id is None:
+            return
+        if self._cut_schematic_parts:
+            viewport = self.view.viewport()
+            cursor = viewport.mapFromGlobal(QCursor.pos())
+            if not viewport.isVisible() or not viewport.rect().contains(cursor):
+                self.statusBar().showMessage(i18n.tr("请将鼠标移到原理图上再按 Ctrl+V 粘贴"), 4000)
+                return
+            self._place_cut_schematic_parts(self.view.mapToScene(cursor))
             return
         if self._schematic_clipboard is None:
             self.statusBar().showMessage(i18n.tr("剪贴板中没有线束、图形或文字"), 3000)
@@ -14915,6 +15098,7 @@ class MainWindow(QMainWindow):
         if stage is None:
             self._update_project_only_entries()
             self._sync_align_buttons()
+        self._sync_undo_buttons()
 
     def _on_scene_mode_changed(self, mode):
         """场景模式切换 → 同步模式按钮（浅红高亮）与查找隔离状态。"""

@@ -1312,7 +1312,7 @@ class _CardTable(_DragBlock):
         通常直接返回，不会产生“显示后一次性跳变”。
         """
         super().showEvent(event)
-        QTimer.singleShot(0, self._rebuild_after_polish)
+        QTimer.singleShot(0, self, self._rebuild_after_polish)
 
     def _rebuild_after_polish(self):
         if self._rebuilding:
@@ -11219,7 +11219,7 @@ class HarnessWindow(QMainWindow):
         # 33：跨图纸跳转会重建左侧列表。必须等本次选中信号处理完再重建，
         # 否则在 Qt 的选中模型回调里清空条目会用到已删除的 item（卡死/崩溃）。
         self._pending_wire_jump = (target, names)
-        QTimer.singleShot(0, self._apply_pending_wire_jump)
+        QTimer.singleShot(0, self, self._apply_pending_wire_jump)
 
     def _apply_pending_wire_jump(self):
         target, names = getattr(self, "_pending_wire_jump", ("", []))
@@ -11276,7 +11276,7 @@ class HarnessWindow(QMainWindow):
         # 跨图纸切图会重建左侧插头树，必须等本次双击信号处理完再重建，
         # 否则会在 Qt 的信号回调里访问已被清空的 item（与点线跳转同一问题）。
         self._pending_connector_jump = (target, part_id, connector_id, label)
-        QTimer.singleShot(0, self._apply_pending_connector_jump)
+        QTimer.singleShot(0, self, self._apply_pending_connector_jump)
 
     def _connector_missing_text(self, label):
         """插头未落图时的提示文案（单独成方法，便于测试与统一措辞）。"""
@@ -12360,7 +12360,7 @@ class HarnessWindow(QMainWindow):
         # 快捷键改为 WindowShortcut 后不再依赖画布焦点；这里仍把焦点交给画布，
         # 保证首次打开即可直接键盘操作。
         if getattr(self, "canvas", None) is not None:
-            QTimer.singleShot(0, self.canvas.setFocus)
+            QTimer.singleShot(0, self.canvas, self.canvas.setFocus)
 
     def _update_shortcut_tips(self):
         for action, _label, _default in harness_config.HARNESS_ACTIONS:

@@ -4884,7 +4884,8 @@ class HoleWindow(QWidget):
             if hole_id is None:
                 continue
             state[hole_id] = (float(item.rec.get("x") or 0),
-                              float(item.rec.get("y") or 0))
+                              float(item.rec.get("y") or 0),
+                              float(item.rec.get("rotation") or 0))
         return state
 
     def begin_position_edit(self):
@@ -4933,16 +4934,18 @@ class HoleWindow(QWidget):
     def _apply_position_state(self, state):
         by_id = {item.rec.get("id"): item for item in self.canvas.items}
         changed = False
-        for hole_id, (x, y) in state.items():
+        for hole_id, (x, y, rotation) in state.items():
             item = by_id.get(hole_id)
             if item is None:
                 continue
             if (abs(float(item.rec.get("x") or 0) - x) < 1e-9
-                    and abs(float(item.rec.get("y") or 0) - y) < 1e-9):
+                    and abs(float(item.rec.get("y") or 0) - y) < 1e-9
+                    and abs(float(item.rec.get("rotation") or 0) - rotation) < 1e-9):
                 continue
             item.rec["x"], item.rec["y"] = x, y
+            item.rec["rotation"] = rotation
             item.refresh_from_record()
-            self.store.update_hole(hole_id, x=x, y=y)
+            self.store.update_hole(hole_id, x=x, y=y, rotation=rotation)
             self.canvas.update_annotation_position(item.rec)
             changed = True
         if changed:
