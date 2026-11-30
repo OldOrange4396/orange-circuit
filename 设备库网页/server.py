@@ -2061,6 +2061,51 @@ def is_http_url(value):
         return False
 
 
+def is_site_path(value):
+    """站内相对地址：以单个 / 开头（排除 // 协议相对地址）。"""
+    url = str(value or "").strip()
+    return url.startswith("/") and not url.startswith("//") \
+        and not any(char.isspace() for char in url)
+
+
+def updates_dir_candidates():
+    """安装包目录候选：config.json 的 updates_dir 优先，其次站点根目录及其上级目录下的 updates。"""
+    value = str(config().get("updates_dir") or "").strip()
+    out = [value] if value else []
+    base = ROOT
+    while True:
+        out.append(os.path.join(base, "updates"))
+        parent = os.path.dirname(base.rstrip("/\\"))
+        if not parent or parent == base or parent.endswith(":"):
+            break
+        base = parent
+    return out
+
+
+def latest_installer():
+    """在候选目录里找最新的安装包 .exe 文件名；没有时返回空串。"""
+    for folder in updates_dir_candidates():
+        try:
+            names = [n for n in os.listdir(folder)
+                     if n.lower().endswith(".exe")
+                     and os.path.isfile(os.path.join(folder, n))]
+        except OSError:
+            continue
+        if not names:
+            continue
+        try:
+            return max(names, key=lambda n: os.path.getmtime(os.path.join(folder, n)))
+        except OSError:
+            continue
+    return ""
+
+
+def installer_url():
+    """安装包的站内下载地址；没有安装包时返回空串。"""
+    name = latest_installer()
+    return ("/updates/" + quote(name)) if name else ""
+
+
 def render_hero_links(content):
     links = []
     for key, label in (("gitee_url", "前往 Gitee"), ("github_url", "前往 GitHub"),
@@ -2103,7 +2148,8 @@ PUBLIC_LINKS_STYLE = """
 def render_download_menu(content):
     links = [('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
               % (_e(item["url"]), _e(item["name"])))
-             for item in content["download_links"] if item["name"] and is_http_url(item["url"])]
+             for item in content["download_links"]
+             if item["name"] and (is_http_url(item["url"]) or is_site_path(item["url"]))]
     return ('<details class="site-download"><summary class="nav-dl">下载</summary>'
             '<div class="site-download-panel"><div class="site-download-links">%s</div></div>'
             '</details>' % ("\n".join(links) or '<span>暂无下载链接</span>')) + """
@@ -2587,8 +2633,9 @@ def validate_content_urls(content):
         if url and not is_http_url(url):
             raise ValueError("%s 必须是 http:// 或 https:// 开头的地址" % label)
     for index, item in enumerate(content["download_links"], 1):
-        if not item["name"] or not is_http_url(item["url"]):
-            raise ValueError("第 %d 条下载链接需填写名称和有效的 http:// 或 https:// 地址" % index)
+        if not item["name"] or not (is_http_url(item["url"]) or is_site_path(item["url"])):
+            raise ValueError("第 %d 条下载链接需填写名称，地址填 http(s):// 开头的网址，"
+                             "或站内路径（如 /download）" % index)
 
 
 def save_site_content(data):
@@ -5046,6 +5093,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(HTTPStatus.OK, body, ctype,
                        {"Cache-Control": "public, max-age=3600"})
+            return
+        # 软件下载：自动指向 updates 目录里最新的安装包，版本升级后无需再改后台链接
+        if path in ("/download", "/download/"):
+            target = installer_url()
+            if not target:
+                self._error(HTTPStatus.NOT_FOUND, "安装包尚未上传，请稍后再试")
+                return
+            self._redirect(target)
             return
         # 公开路由：必须放在任何登录校验之前，未登录也能读协议（注册前就要看）
         if path in ("/terms", "/terms/"):

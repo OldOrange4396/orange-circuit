@@ -1,7 +1,8 @@
 """线束图窗口：左侧柜外零部件 / 柜子插头，右侧画布拖入插头卡片并绘制线束。
 
-所有布局状态（图框尺寸、已放置卡片的图片块/表格块位置与大小、线束标注、
-当前选中线号）都保存在工程 settings 表的 harness_state（JSON）里，关闭窗口再打开时恢复。
+所有布局状态（图框尺寸、已放置卡片的图片块/表格块位置与大小、线束标注）
+都保存在工程 settings 表的 harness_state（JSON）里，关闭窗口再打开时恢复。
+线号高亮只在用户主动选择线时出现，不随图纸切换恢复。
 """
 import heapq
 import json
@@ -8533,8 +8534,9 @@ class HarnessWindow(QMainWindow):
         self._doc = self._load_doc()
         self._active_id = self._doc["active"]
         entry = self._active_harness() or self._doc["harnesses"][0]
-        self._selected_wire = entry["selected_wire"]
-        self.canvas.set_selected_wires(entry.get("selected_wires") or [])
+        # 打开时不再恢复上次选中的线号：高亮只应在用户主动选择线时出现
+        self._selected_wire = ""
+        self.canvas.set_selected_wires([])
         self._pending_cards = entry["cards"]
         self.canvas.set_frame_cfg(self._frame_cfg_for_entry(entry))
         self._sync_frame_size_controls()
@@ -10331,8 +10333,9 @@ class HarnessWindow(QMainWindow):
             self.canvas.title_changed_cb = self._on_title_changed
             self.canvas.set_texts(entry.get("texts") or [])
             self.canvas.texts_changed_cb = self._on_texts_changed
-            self._selected_wire = str(entry.get("selected_wire") or "")
-            self.canvas.set_selected_wires(entry.get("selected_wires") or [])
+            # 切图后不恢复线号选中：否则点插头/切图会带出上一张图纸的线号高亮
+            self._selected_wire = ""
+            self.canvas.set_selected_wires([])
             self._pending_cards = entry["cards"]
             self.refresh()
         finally:

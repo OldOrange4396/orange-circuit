@@ -154,7 +154,9 @@ def parse_col_widths(value):
             return []
         if v <= 0:
             return []
-        out.append(max(TABLE_RATIO_MIN, min(TABLE_RATIO_MAX, v)))
+        # 逐列权重是相对值（表格样式窗口存的是像素宽），不能按比例上限截断，
+        # 否则宽列会被压到上限、保存后各列又被拉匀。
+        out.append(max(TABLE_RATIO_MIN, v))
     return out
 
 

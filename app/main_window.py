@@ -4886,6 +4886,12 @@ class PageTree(BranchTree):
         self._rebuild_cross_refs()
         self._apply_find_pages()
         self.expandAll()
+        # “展开全部”会连跨接点/跨接块汇总一起展开；这两个节点默认收起
+        for i in range(self.topLevelItemCount()):
+            it = self.topLevelItem(i)
+            d = it.data(0, Qt.ItemDataRole.UserRole) or {}
+            if d.get("type") in ("crossroot", "blockroot"):
+                it.setExpanded(False)
         self._loading = False
         want = self._find_page_item(target)
         if want is not None:
@@ -5114,11 +5120,19 @@ class PageTree(BranchTree):
         """在导航树顶部重建"跨接点"节点：同名分组，子项注明所在页面。"""
         if not self.show_extras:
             return
-        # 移除旧节点
+        # 记录旧节点展开状态：切页会反复重建，用户手动收起的节点不能被重新展开
+        prev_root = None
+        prev_groups = {}
         for i in range(self.topLevelItemCount()):
             it = self.topLevelItem(i)
             d = it.data(0, Qt.ItemDataRole.UserRole)
             if d and d.get("type") == "crossroot":
+                prev_root = it.isExpanded()
+                for j in range(it.childCount()):
+                    gp = it.child(j)
+                    gd = gp.data(0, Qt.ItemDataRole.UserRole) or {}
+                    if gd.get("type") == "crossgroup" and gd.get("name"):
+                        prev_groups[gd["name"]] = gp.isExpanded()
                 self.takeTopLevelItem(i)
                 break
         groups = {}
@@ -5150,10 +5164,16 @@ class PageTree(BranchTree):
                            {"type": "crossref", "page_id": e["page_id"],
                             "name": name, "wire_uid": e["wire_uid"]})
                 g.addChild(ch)
-            g.setExpanded(True)          # 重建后保持分组展开，避免跳转后“缩回”
+            g.setExpanded(prev_groups.get(name, False))   # 保持用户此前的展开/收起状态
             root.addChild(g)
         self.addTopLevelItem(root)
-        root.setExpanded(True)
+        # 默认收起：首次构建不自动展开，之后按用户此前的状态恢复
+        root.setExpanded(False if prev_root is None else prev_root)
+        # 子节点展开状态须在插入树之后设置，否则不生效
+        for j in range(root.childCount()):
+            ch = root.child(j)
+            cd = ch.data(0, Qt.ItemDataRole.UserRole) or {}
+            ch.setExpanded(prev_groups.get(cd.get("name"), False))
         # 重建后恢复之前选中的跨接点节点
         if self._last_cross_sel is not None:
             self._select_cross_ref_item(self._last_cross_sel)
@@ -5162,10 +5182,19 @@ class PageTree(BranchTree):
         """在导航树顶部重建"跨接块"节点：同名分组，子项列出各页面的块与跨接点。"""
         if not self.show_extras:
             return
+        # 记录旧节点展开状态：与跨接点一致，切页重建时不强行展开
+        prev_root = None
+        prev_groups = {}
         for i in range(self.topLevelItemCount()):
             it = self.topLevelItem(i)
             d = it.data(0, Qt.ItemDataRole.UserRole)
             if d and d.get("type") == "blockroot":
+                prev_root = it.isExpanded()
+                for j in range(it.childCount()):
+                    gp = it.child(j)
+                    gd = gp.data(0, Qt.ItemDataRole.UserRole) or {}
+                    if gd.get("type") == "blockgroup" and gd.get("name"):
+                        prev_groups[gd["name"]] = gp.isExpanded()
                 self.takeTopLevelItem(i)
                 break
         groups = {}
@@ -5193,10 +5222,14 @@ class PageTree(BranchTree):
                 ch.setData(0, Qt.ItemDataRole.UserRole,
                            {"type": "crossblock", "page_id": e["page_id"], "name": name})
                 g.addChild(ch)
-            g.setExpanded(True)
+            g.setExpanded(prev_groups.get(name, False))
             root.addChild(g)
         self.addTopLevelItem(root)
-        root.setExpanded(True)
+        root.setExpanded(False if prev_root is None else prev_root)
+        for j in range(root.childCount()):
+            ch = root.child(j)
+            cd = ch.data(0, Qt.ItemDataRole.UserRole) or {}
+            ch.setExpanded(prev_groups.get(cd.get("name"), False))
         if self._last_block_sel is not None:
             self._select_block_item(self._last_block_sel)
 
