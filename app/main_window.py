@@ -4842,6 +4842,12 @@ class PageTree(BranchTree):
         self.db = db
         self.current_page_id = None
         self._find_page_ids = set()
+        # 换工程必须清掉上一工程的跨接汇总：否则新建空工程时导航树仍挂着
+        # 旧工程的“跨接点”节点（要等双击跳转触发重建才消失）
+        self._cross_entries = []
+        self._cross_blocks = []
+        self._last_cross_sel = None
+        self._last_block_sel = None
         self._cross_order = self._load_cross_order()
         self.reload()
 

@@ -1493,7 +1493,8 @@ class _LibraryCard(QFrame):
 
         name = str(self.lib.get("name") or "未命名设备库").strip() or "未命名设备库"
         self.name_label = _ElidedLabel(name)
-        self.name_label.setStyleSheet("font-size:12.5px;color:#374151;")
+        self.name_label.setStyleSheet(
+            "font-size:12.5px;color:%s;" % theme.palette(theme.current())["fg"])
         col.addWidget(self.name_label)
 
         meta = "%d 零件" % int(self.lib.get("count") or 0)
@@ -1940,6 +1941,8 @@ class SharedLibraryDialog(QDialog):
     def __init__(self, db, parent=None):
         super().__init__(parent)
         self.db = db
+        self._pal = theme.palette(theme.current())
+        self._dark = theme.is_dark(theme.current())
         self.client = None
         self.user = ""
         self.admin = False
@@ -2291,7 +2294,8 @@ class SharedLibraryDialog(QDialog):
         detail_lay.setContentsMargins(10, 8, 10, 8)
         detail_lay.setSpacing(6)
         caption = QLabel("零部件预览")
-        caption.setStyleSheet("font-size:11.5px;letter-spacing:1px;color:#8b95a3;font-weight:700;")
+        caption.setStyleSheet(
+            "font-size:11.5px;letter-spacing:1px;color:%s;font-weight:700;" % self._pal["sub"])
         detail_lay.addWidget(caption)
         self.detail_image = _PreviewLabel("选择一个零部件\n这里显示大图")
         self.detail_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2301,8 +2305,10 @@ class SharedLibraryDialog(QDialog):
         self.detail_image.setSizePolicy(QSizePolicy.Policy.Expanding,
                                         QSizePolicy.Policy.Preferred)
         self.detail_image.setStyleSheet(
-            "background:#f7f8fa;border:1px solid #e3e6ea;border-radius:8px;"
-            "color:#8b95a3;font-size:12px;")
+            "background:%s;border:1px solid %s;border-radius:8px;"
+            "color:%s;font-size:12px;" % (
+                self._pal["input"] if self._dark else "#f7f8fa",
+                self._pal["border"], self._pal["sub"]))
         detail_lay.addWidget(self.detail_image, 1)
         # 名称固定单行，超长中间省略，保证文字块高度恒定且永远在图片下方
         self.detail_title = _ElidedLabel("未选择零部件")
@@ -2310,12 +2316,13 @@ class SharedLibraryDialog(QDialog):
         detail_lay.addWidget(self.detail_title)
         self.detail_meta = QLabel("在左侧零件列表点选一项，可查看型号、类型与引脚信息。")
         self.detail_meta.setWordWrap(True)
-        self.detail_meta.setStyleSheet("font-size:11.5px;color:#5b6675;line-height:1.6;")
+        self.detail_meta.setStyleSheet(
+            "font-size:11.5px;color:%s;line-height:1.6;" % self._pal["sub"])
         detail_lay.addWidget(self.detail_meta)
         bottom_lay.addWidget(self.detail_box)
 
         self.sel_label = QLabel("")
-        self.sel_label.setStyleSheet("color:#5b6675;font-size:11.5px;")
+        self.sel_label.setStyleSheet("color:%s;font-size:11.5px;" % self._pal["sub"])
         bottom_lay.addWidget(self.sel_label)
         self.sel_label.setVisible(False)
 
@@ -2334,17 +2341,26 @@ class SharedLibraryDialog(QDialog):
         body.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(body, 1)
 
+        if self._dark:
+            card_bg = self._pal["panel"]
+            card_bd = self._pal["border"]
+            card_hover = self._pal["hover"]
+            card_sel = self._pal["sel_bg"]
+        else:
+            card_bg, card_bd = "#ffffff", "#e3e6ea"
+            card_hover, card_sel = "#fffaf6", "#fff5ed"
         self.setStyleSheet(
-            "QFrame#libCard{background:#ffffff;border:1px solid #e3e6ea;border-radius:10px;}"
+            "QFrame#libCard{background:%s;border:1px solid %s;border-radius:10px;}"
             "QFrame#libCard[state=\"pending\"]{border:2px solid #16a34a;}"
             "QFrame#libCard[state=\"rejected\"]{border:2px solid #dc2626;}"
-            "QFrame#libCard:hover{border-color:#f0b489;background:#fffaf6;}"
-            "QFrame#libCard[selected=\"true\"]{border:2px solid #e8611a;background:#fff5ed;}"
-            "QFrame#detailBox{background:#ffffff;border:1px solid #e3e6ea;border-radius:10px;}")
+            "QFrame#libCard:hover{border-color:#f0b489;background:%s;}"
+            "QFrame#libCard[selected=\"true\"]{border:2px solid #e8611a;background:%s;}"
+            "QFrame#detailBox{background:%s;border:1px solid %s;border-radius:10px;}"
+            % (card_bg, card_bd, card_hover, card_sel, card_bg, card_bd))
 
         self.lib_state = QLabel("")
         self.lib_state.setWordWrap(True)
-        self.lib_state.setStyleSheet("color:#5b6675;font-size:11.5px;")
+        self.lib_state.setStyleSheet("color:%s;font-size:11.5px;" % self._pal["sub"])
         self.lib_state.setVisible(False)
         root.addWidget(self.lib_state)
 
@@ -2624,13 +2640,18 @@ class SharedLibraryDialog(QDialog):
     def _make_placeholder(self):
         """没有预览图时的灰底「OC」占位，避免出现空白列。"""
         pm = QPixmap(88, 64)
-        pm.fill(QColor("#f1f2f4"))
+        if self._dark:
+            bg, bd, inner, fg = (self._pal["alt"], self._pal["border_strong"],
+                                 self._pal["panel"], self._pal["sub"])
+        else:
+            bg, bd, inner, fg = "#f1f2f4", "#dfe3e8", "#ffffff", "#8b95a3"
+        pm.fill(QColor(bg))
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QColor("#dfe3e8"))
-        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(QColor(bd))
+        painter.setBrush(QColor(inner))
         painter.drawRoundedRect(4, 4, 80, 56, 8, 8)
-        painter.setPen(QColor("#8b95a3"))
+        painter.setPen(QColor(fg))
         font = QFont()
         font.setBold(True)
         font.setPixelSize(16)
