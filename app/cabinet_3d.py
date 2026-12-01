@@ -630,27 +630,44 @@ def _panel_hole_outlines(face, holes, W, H, D, shell, panel_w, panel_h, bw, bh,
     return out
 
 
-def _add_panel_with_holes(scene, face, corners, inward, color, hole_outlines):
-    """安装板：正反两面都用带孔面片，孔真正挖穿并带孔壁，而非贴一张深色轮廓。"""
+def _add_plate_with_holes(scene, surface, corners, inward, color, hole_outlines):
+    """板材正反两面都留孔，并用孔壁连接。"""
+    if _dot(_quad_normal(corners), inward) > 0:
+        corners = list(reversed(corners))
     back = [_add(p, inward) for p in corners]
     back_holes = [[_add(p, inward) for p in outline] for outline in hole_outlines]
     body = object()
     scene.add_patch(corners, hole_outlines, color,
-                    face="panel:" + face, body=body)
+                    face=surface, body=body)
     scene.add_patch(list(reversed(back)),
                     [list(reversed(h)) for h in back_holes], color,
-                    face="panel:" + face, body=body)
+                    face=surface, body=body)
     for i in range(4):
         j = (i + 1) % 4
-        q = [corners[i], corners[j], back[j], back[i]]
-        scene.add_quad(q, color, face="panel:" + face, body=body)
+        q = [corners[j], corners[i], back[i], back[j]]
+        scene.add_quad(q, color, face=surface, body=body)
     wall_col = tuple(max(0, int(c * 0.55)) for c in color)
     for outline, outer in zip(hole_outlines, back_holes):
         count = len(outline)
         for i in range(count):
             j = (i + 1) % count
             q = [outline[i], outline[j], outer[j], outer[i]]
-            scene.add_quad(q, wall_col, face="panel:" + face, body=body)
+            scene.add_quad(q, wall_col, face=surface, body=body)
+
+
+def _shell_hole_outlines(face, holes, cab, shell, W, H, D, zoff):
+    bw, bh = face_hole_size(cab, face, shell=shell)
+    outlines = []
+    for hole in holes:
+        if not _cut_hole(hole):
+            continue
+        rings = [ring for ring in _hole_contours_local(hole) if len(ring) >= 3]
+        if any(not (-1e-6 <= x <= bw + 1e-6 and -1e-6 <= y <= bh + 1e-6)
+               for ring in rings for x, y in ring):
+            continue
+        outlines.extend([_add(face_world(face, x, y, W, H, D, shell), (0, 0, zoff))
+                         for x, y in ring] for ring in rings)
+    return outlines
 
 
 def _door_inner_coord(val, size, df, out_lo, out_span):
@@ -789,7 +806,7 @@ def _add_face_markup(scene, face, holes, W, H, D, shell, bw=None, bh=None,
     """把一个面上的孔 / 刻线 / 中心十字 / 尺寸映射到 3D。
 
     show_dims / show_hole_text：三维预览中可关闭尺寸与孔尺寸文字；
-    skip_cut_holes：安装板已用带孔面片真正挖孔时，不再另贴深色孔轮廓。
+    skip_cut_holes：板材已有贯穿孔时，省略叠加在表面的孔轮廓。
     """
     normal = face_normal(face)
     off = _mul(normal, _mark_offset(face, shell, panel))
@@ -2086,7 +2103,7 @@ def build_face_scene(db, store, cabinet_id, face, cut_holes=True,
             if cut_holes:
                 outlines = _panel_hole_outlines(face, holes, W, H, D, shell,
                                                 pw, ph, bw, bh, panel_t)
-                _add_panel_with_holes(scene, face, corners,
+                _add_plate_with_holes(scene, "panel:" + face, corners,
                                       _mul(n, -panel_t), COL_PANEL, outlines)
             else:
                 scene.add_prism(corners, _mul(n, -panel_t), COL_PANEL,
@@ -2163,7 +2180,7 @@ def build_scene(db, store, cabinet_id, door_open=None, show_dims=True,
         shell = dict(shell)
         shell["door_open"] = DOOR_OPEN_DEFAULT
 
-    t = 2.0                      # 板厚示意
+    t = SHELL_T
     zoff = 0.0
     if shell.get("base_on"):
         bh = max(0.0, float(shell.get("base_h") or 0))
@@ -2171,12 +2188,26 @@ def build_scene(db, store, cabinet_id, door_open=None, show_dims=True,
         scene.add_box(0.0, 0.0, 0.0, W, D, bh, COL_BASE)
         zoff = bh
 
-    # 六面板（整体随底座抬高）；A4：柜壳单独成组，不与安装板 / 柜内零件混排
-    scene.add_box(0, D - t, zoff, W, D, zoff + H, COL_SHELL, "shell:back")        # 背
-    scene.add_box(0, 0, zoff, t, D, zoff + H, COL_SHELL, "shell:left")            # 左
-    scene.add_box(W - t, 0, zoff, W, D, zoff + H, COL_SHELL, "shell:right")       # 右
-    scene.add_box(0, 0, zoff + H - t, W, D, zoff + H, COL_SHELL, "shell:top")     # 顶
-    scene.add_box(0, 0, zoff, W, D, zoff + t, COL_SHELL, "shell:bottom")          # 底
+    # 柜壳板面和孔一起随底座抬高，保留柜壳的独立面标识。
+    shell_boxes = {
+        "back": (0, D - t, zoff, W, D, zoff + H),
+        "left": (0, 0, zoff, t, D, zoff + H),
+        "right": (W - t, 0, zoff, W, D, zoff + H),
+        "top": (0, 0, zoff + H - t, W, D, zoff + H),
+        "bottom": (0, 0, zoff, W, D, zoff + t),
+    }
+    cut_shell_faces = set()
+    for face, bounds in shell_boxes.items():
+        surface = "shell:" + face
+        outlines = (_shell_hole_outlines(face, face_holes(face), cab, shell, W, H, D, zoff)
+                    if cut_holes else [])
+        if not outlines:
+            scene.add_box(*bounds, COL_SHELL, surface)
+            continue
+        normal = face_normal(face)
+        corners = next(quad for quad in box_quads(*bounds) if _quad_normal(quad) == normal)
+        _add_plate_with_holes(scene, surface, corners, _mul(normal, -t), COL_SHELL, outlines)
+        cut_shell_faces.add(face)
 
     # 门 / 盖板（正面孔直接在门板上挖孔，随门板旋转）
     f_faces = front_faces(shell)
@@ -2279,7 +2310,7 @@ def build_scene(db, store, cabinet_id, door_open=None, show_dims=True,
                     outlines = _panel_hole_outlines(face, holes_f, W, H, D,
                                                     shell, pw, ph, bw, bh,
                                                     panel_t)
-                    _add_panel_with_holes(scene, face, corners, inward,
+                    _add_plate_with_holes(scene, "panel:" + face, corners, inward,
                                           COL_PANEL, outlines)
                 else:
                     scene.add_prism(corners, inward, COL_PANEL, "panel:" + face)
@@ -2300,20 +2331,19 @@ def build_scene(db, store, cabinet_id, door_open=None, show_dims=True,
         holes = face_holes(face)
         dims = store.dims(cabinet_id, face)
         if holes or dims:
+            skip_cut_holes = face in cut_shell_faces or (cut_holes and panel_drawn and face in f_faces)
             if zoff:
                 _add_face_markup_shift(scene, face, holes, W, H, D, shell, zoff,
                                        bw, bh, dims, panel_drawn,
                                        show_dims=show_dims,
                                        show_hole_text=show_hole_text,
-                                       skip_cut_holes=(cut_holes and panel_drawn
-                                                       and face in f_faces))
+                                       skip_cut_holes=skip_cut_holes)
             else:
                 _add_face_markup(scene, face, holes, W, H, D, shell, bw, bh,
                                  dims, panel_drawn,
                                  show_dims=show_dims,
                                  show_hole_text=show_hole_text,
-                                 skip_cut_holes=(cut_holes and panel_drawn
-                                                 and face in f_faces))
+                                 skip_cut_holes=skip_cut_holes)
 
     # 3D 引线标注：锚点必须落在柜内可见表面上（贴在安装板朝柜内一侧），
     # 否则从柜外看会透过柜壳显示在柜体外面。
@@ -2462,7 +2492,7 @@ def pan_camera(cam, dx, dy, zoom=1.0, invert_x=False, invert_y=False):
 
 def rotate_camera(cam, dx, dy, sensitivity=VIEW_ROTATE_SENSITIVITY,
                   invert_x=False, invert_y=False):
-    """B1：无死角自由旋转——水平绕世界 Z、竖直绕相机右方向，不夹任何限幅。
+    """自由旋转：以屏幕上方和右方为轴，翻转后拖动方向仍与屏幕一致。
 
     旋转结果直接保存在相机基（fwd / up）里，可一直翻转到上下颠倒；
     yaw / pitch 同步更新，方便其它按角度计算的逻辑继续工作。
@@ -2475,8 +2505,7 @@ def rotate_camera(cam, dx, dy, sensitivity=VIEW_ROTATE_SENSITIVITY,
     up = _norm(up)
     ang = (-dx if invert_x else dx) * sensitivity
     if abs(ang) > 1e-12:
-        fwd = _rot_axis(fwd, (0.0, 0.0, 1.0), ang)
-        up = _rot_axis(up, (0.0, 0.0, 1.0), ang)
+        fwd = _rot_axis(fwd, up, ang)
     right = _norm(_cross(fwd, up))
     if _dot(right, right) < 1e-9:
         right = _norm(_cross(fwd, (0.0, 0.0, 1.0)))
@@ -3752,7 +3781,7 @@ class Cabinet3DWindow(QWidget):
         self.view = Cabinet3DView(self, cache_frame=True)
         self.view_controls = self.view.add_axial_controls()
         self.status = QLabel("左键拖动旋转 · 滚轮缩放 · 剖切可看内部 · 门开启角度可查干涉")
-        self.status.setStyleSheet("padding:4px;color:#546e7a;")
+        self.status.setStyleSheet("padding:4px;color:palette(mid);")
 
         root = QVBoxLayout(self)
         root.addLayout(bar)

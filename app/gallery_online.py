@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QProgressBar, QPushButton, QScrollArea, QSplitter,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
+from . import theme
 from .gallery import (TYPE_LABELS, gallery, human_size, thumbnail_bytes,
                       is_gallery_file, type_of_name)
 from .gallery_ui import pick_gallery_files
@@ -273,7 +274,7 @@ class _UploadDialog(QDialog):
         v = QVBoxLayout(self)
         tip = QLabel("再次上传会更新你自己图库包的库名和说明，不会新建第二个包。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8b95a3;font-size:12px;")
+        tip.setStyleSheet("color:palette(mid);font-size:12px;")
         v.addWidget(tip)
         form = QGridLayout()
         form.addWidget(QLabel("库名"), 0, 0)
@@ -289,7 +290,8 @@ class _UploadDialog(QDialog):
         form.addWidget(self.ed_desc, 1, 1)
         v.addLayout(form)
         self.lbl_msg = QLabel("")
-        self.lbl_msg.setStyleSheet("color:#b91c1c;font-size:12px;")
+        theme.set_text_tone(self.lbl_msg, "error")
+        self.lbl_msg.setStyleSheet("font-size:12px;")
         v.addWidget(self.lbl_msg)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -560,6 +562,7 @@ class OnlineGalleryDialog(QDialog):
         self.setWindowTitle("共享图库（在线）")
         self.resize(1180, 820)
         self._build_ui()
+        self._apply_login_state()
         self._init_client()
         SESSION.subscribe(self._on_shared_session)
         self.refresh()
@@ -740,8 +743,6 @@ class OnlineGalleryDialog(QDialog):
         self.account_panel.set_address_ok(True)
         self.account_panel.user_edit.setText(QSettings().value(
             SETTINGS_USER_KEY, "", type=str) or self._user)
-        self._apply_login_state()
-
     def _set_enabled(self, ok):
         for b in (self.b_download, self.b_download_sel,
                   self.b_upload, self.b_upload_all, self.cb_sort,
@@ -1216,9 +1217,8 @@ class OnlineGalleryDialog(QDialog):
         st = str((pack or {}).get("status") or "approved")
         text = {"pending": "待审核", "approved": "已公开",
                 "rejected": "已拒绝"}.get(st, st)
-        color = {"pending": "#16a34a", "approved": "#6b7280",
-                 "rejected": "#dc2626"}.get(st, "#6b7280")
-        return text, color
+        tone = {"pending": "warning", "rejected": "error"}.get(st, "sub")
+        return text, theme.palette(theme.current())[tone]
 
     def _owner_html(self, owner, packs, entries, parts):
         esc = lambda s: html.escape(str(s or ""))
@@ -1237,22 +1237,23 @@ class OnlineGalleryDialog(QDialog):
         status_text, status_color = self._status_meta(
             packs[0] if packs else {})
         shown = str((packs[0] if packs else {}).get("owner_name") or owner)
+        colors = theme.palette(theme.current())
         out = "<span style='font-size:14px;font-weight:600'>%s</span>" % esc(shown)
         if lib:
-            out += " <span style='color:#f97316;font-weight:600'>· %s</span>" % esc(lib)
+            out += " <span style='color:%s;font-weight:600'>· %s</span>" % (colors["warning"], esc(lib))
         if packs and status_text != "已公开":
             out += " <span style='color:%s;font-weight:600'>[%s]</span>" % (
                 status_color, esc(status_text))
-        out += "<br><span style='color:#8b95a3'>共 %d 个条目（%s）</span>" % (
-            len(entries), esc(" / ".join(parts) if parts else "空"))
+        out += "<br><span style='color:%s'>共 %d 个条目（%s）</span>" % (
+            colors["sub"], len(entries), esc(" / ".join(parts) if parts else "空"))
         likes = sum(int(pack.get("like_count") or 0) for pack in packs)
         dislikes = sum(int(pack.get("dislike_count") or 0) for pack in packs)
-        out += " <span style='color:#16a34a'>赞 %d</span>" % likes
-        out += " <span style='color:#dc2626'>踩 %d</span>" % dislikes
+        out += " <span style='color:%s'>赞 %d</span>" % (colors["success"], likes)
+        out += " <span style='color:%s'>踩 %d</span>" % (colors["error"], dislikes)
         if desc:
-            out += "<br><span style='color:#8b95a3'>说明：%s</span>" % esc(desc)
-        out += ("<br><span style='color:#8b95a3'>单击预览图选中，双击放大；"
-                "右下角可单张下载。</span>")
+            out += "<br><span style='color:%s'>说明：%s</span>" % (colors["sub"], esc(desc))
+        out += ("<br><span style='color:%s'>单击预览图选中，双击放大；"
+                "右下角可单张下载。</span>") % colors["sub"]
         return out
 
     # ---------- 预览 / 下载 ----------

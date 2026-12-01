@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessage
                                QProgressBar, QPushButton, QTextBrowser, QVBoxLayout,
                                QWidget)
 
-from . import APP_VERSION, APP_WEBSITE, i18n
+from . import APP_VERSION, APP_WEBSITE, i18n, theme
 from .logo import logo_pixmap
 from .updater import (AUTO_CHECK_KEY, UpdateError, build_date_text,
                       human_size, is_newer, launch_installer, start_check,
@@ -111,7 +111,7 @@ class DownloadDialog(QDialog):
         self.lab_error = QLabel("")
         self.lab_error.setWordWrap(True)
         self.lab_error.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lab_error.setStyleSheet("color:#c62828;")
+        theme.set_text_tone(self.lab_error, "error")
         self.lab_error.hide()
         v.addWidget(self.lab_error)
 
@@ -323,13 +323,13 @@ class VersionInfoDialog(QDialog):
         self.btn_check.setDefault(True)
         remote = str(info.get("version") or "")
         if not is_newer(remote, APP_VERSION):
-            self.lab_status.setStyleSheet("color:#2e7d32;")
+            theme.set_text_tone(self.lab_status, "success")
             self.lab_status.setText(i18n.trf("已是最新版本（{v}）。", v=APP_VERSION))
             QMessageBox.information(
                 self, i18n.tr("检查更新"),
                 i18n.trf("当前已是最新版本（{v}）。", v=APP_VERSION))
             return
-        self.lab_status.setStyleSheet("color:#1565c0;")
+        theme.set_text_tone(self.lab_status, "info")
         self.lab_status.setText(i18n.trf("发现新版本 {v}。", v=remote))
         dlg = UpdateAvailableDialog(info, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -339,7 +339,7 @@ class VersionInfoDialog(QDialog):
         self._thread = None
         self.btn_check.setEnabled(True)
         self.btn_check.setDefault(True)
-        self.lab_status.setStyleSheet("color:#c62828;")
+        theme.set_text_tone(self.lab_status, "error")
         self.lab_status.setText(str(message))
         QMessageBox.warning(self, i18n.tr("检查更新失败"), str(message))
 

@@ -10,7 +10,7 @@
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, QSize, Qt
-from PySide6.QtGui import (QColor, QGuiApplication, QIcon, QImage, QPainter,
+from PySide6.QtGui import (QColor, QGuiApplication, QIcon, QImage, QPainter, QPalette,
                            QPainterPath, QPen, QPicture, QPixmap, QRegion)
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
@@ -23,11 +23,12 @@ THEMES = {
         label="黑色", dark=True,
         bg="#2b2b2b", panel="#2b2b2b", input="#1f1f1f", alt="#262626",
         fg="#e0e0e0", sub="#cfcfcf", border="#4a4a4a", border_strong="#6a6a6a",
+        warning="#ffd08a", error="#ffb4b4", info="#a6d4ff", success="#a5e5b3",
         hover="#3a3d40", pressed="#333333", menu_hover="#4a4a4a",
         sel_bg="#455a64", sel_fg="#ffffff", accent="#ffb27a",
         header="#333333", header_fg="#dddddd", tab_sel="#383838",
         btn_bg="#3c3f41", btn_fg="#e8e8e8", btn_hover="#4a4d4f",
-        disabled_bg="#333333", disabled_fg="#7f7f7f",
+        disabled_bg="#333333", disabled_fg="#a5a5a5",
         tooltip_bg="#1f1f1f", tooltip_fg="#eeeeee",
         scroll="#5a5f63", scroll_hover="#6f7478", splitter="#3a3a3a",
         status_bg="#2b2b2b", status_fg="#cfcfcf",
@@ -38,6 +39,7 @@ THEMES = {
         label="白色", dark=False,
         bg="#ffffff", panel="#ffffff", input="#ffffff", alt="#f7f9fc",
         fg="#1f2a37", sub="#5b6675", border="#dfe5ee", border_strong="#b9c8dd",
+        warning="#984006", error="#a62030", info="#175a94", success="#226c3a",
         hover="#f2f6fb", pressed="#eaf1fa", menu_hover="#fff1e8",
         sel_bg="#e8f0fb", sel_fg="#123a66", accent="#b24610",
         header="#f6f8fc", header_fg="#5b6675", tab_sel="#ffffff",
@@ -53,11 +55,12 @@ THEMES = {
         label="灰色", dark=True,
         bg=_SLATE_BACKGROUND, panel=_SLATE_BACKGROUND, input="#303947", alt="#374252",
         fg="#f7f9fc", sub="#d0d8e4", border="#667388", border_strong="#8794a8",
+        warning="#ffd08a", error="#ffb4b4", info="#a6d4ff", success="#a5e5b3",
         hover="#566378", pressed="#384354", menu_hover="#566378",
         sel_bg="#52667e", sel_fg="#ffffff", accent="#ffb27a",
         header="#3b4556", header_fg="#e0e7f1", tab_sel="#526178",
         btn_bg="#3b4556", btn_fg="#f7f9fc", btn_hover="#566378",
-        disabled_bg="#394455", disabled_fg="#a0adbf",
+        disabled_bg="#394455", disabled_fg="#b3bfd0",
         tooltip_bg=_SLATE_PAPER, tooltip_fg="#f7f9fc",
         scroll="#718098", scroll_hover="#8a99b0", splitter="#3b4556",
         status_bg=_SLATE_BACKGROUND, status_fg="#d0d8e4",
@@ -132,11 +135,17 @@ def label(key):
 
 def status_red():
     """屏幕上未放置或告警文字的红色。"""
-    return "#d99191" if is_dark(current()) else "#c62828"
+    return palette(current())["error"] if is_dark(current()) else "#c62828"
 
 
 def palette(key):
     return THEMES[normalize(key)]
+
+
+def set_text_tone(widget, tone):
+    if widget.property("textTone") != tone:
+        widget.setProperty("textTone", tone)
+        repolish(widget)
 
 
 _paper_brightness = None
@@ -260,6 +269,15 @@ QPushButton {{ background: {btn_bg}; color: {btn_fg}; border: 1px solid {border}
 QPushButton:hover {{ background: {btn_hover}; border-color: {border_strong}; }}
 QPushButton:pressed {{ background: {pressed}; }}
 QPushButton:disabled {{ color: {disabled_fg}; background: {disabled_bg}; border-color: {border}; }}
+QPushButton[accountAction="login"]:enabled {{
+    background: #135da7; color: #ffffff; border: 1px solid #78b7ed; font-weight: 700;
+}}
+QPushButton[accountAction="logout"]:enabled {{
+    background: #a3283a; color: #ffffff; border: 1px solid #f4a0a9; font-weight: 700;
+}}
+QPushButton[accountAction="login"]:hover {{ background: #0c4c90; }}
+QPushButton[accountAction="logout"]:hover {{ background: #8a1e31; }}
+QPushButton[accountAction]:focus {{ border: 2px solid {accent}; padding: 4px 13px; }}
 QGroupBox {{ color: {fg}; border: 1px solid {border}; border-radius: 8px;
             margin-top: 10px; padding-top: 10px; background: {panel}; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; }}
@@ -267,6 +285,11 @@ QCheckBox, QRadioButton {{ color: {fg}; spacing: 6px; }}
 QLabel {{ color: {fg}; }}
 QLabel:disabled {{ color: {disabled_fg}; }}
 QLabel[muted="true"] {{ color: {sub}; }}
+QWidget[textTone="warning"] {{ color: {warning}; }}
+QWidget[textTone="error"] {{ color: {error}; }}
+QWidget[textTone="info"] {{ color: {info}; }}
+QWidget[textTone="success"] {{ color: {success}; }}
+QWidget[textTone="sub"] {{ color: {sub}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {scroll}; min-height: 30px; border-radius: 5px; }}
 QScrollBar::handle:vertical:hover {{ background: {scroll_hover}; }}
@@ -639,6 +662,13 @@ def apply_app(key):
     _CURRENT_KEY = key
     app = QApplication.instance()
     if app is not None:
+        colors = palette(key)
+        app_palette = app.palette()
+        for role, tone in ((QPalette.ColorRole.Mid, "sub"),
+                           (QPalette.ColorRole.PlaceholderText, "sub"),
+                           (QPalette.ColorRole.Link, "info")):
+            app_palette.setColor(role, QColor(colors[tone]))
+        app.setPalette(app_palette)
         app.setStyleSheet(qss(key))
         if sys.platform == "win32" and app.platformName() == "windows":
             caption_theme = getattr(app, "_caption_theme", None)

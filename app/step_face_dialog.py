@@ -5,15 +5,19 @@
 两个面都选定后，按 (u, v, w) 正交基投影，得到二维轮廓与深度。
 """
 import math
+from functools import lru_cache
+from types import SimpleNamespace
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF)
+import numpy as np
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import (QColor, QFont, QImage, QPainter)
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGridLayout,
                                QHBoxLayout, QLabel, QPushButton, QToolButton,
                                QVBoxLayout, QWidget)
 
 from .cabinet_3d import pan_camera, rotate_camera, view_gesture_settings
-from types import SimpleNamespace
+from .cabinet_depth import CabinetDepthBuffer
 
 from .step_io import (MIN_FACE_AREA, _face_tris, face_area, face_basis,
                       face_is_plane, face_usable, mesh_from_faces, part_face_mask)
@@ -73,10 +77,68 @@ def prepare_face_preview(faces):
     radius = max(1.0, 0.5 * math.sqrt(sum((max(axis) - min(axis)) ** 2
                                            for axis in (xs, ys, zs))))
     indices = [i for i, ok in enumerate(visible) if ok]
-    fast = (sorted(indices, key=lambda i: face_area(faces[i]), reverse=True)[:1800]
-            if len(indices) > 1800 else indices)
-    centers = {i: _sub(_centroid(faces[i]["poly"]), center) for i in indices}
-    return visible, usable, center, radius, indices, fast, centers
+    return visible, usable, center, radius, indices, triangulate_step_surfaces(faces, indices)
+
+
+def triangulate_step_surfaces(faces, indices):
+    triangles, triangle_faces = [], []
+    for i in indices:
+        face = faces[i]
+        if not face_is_plane(face):
+            surface = _face_tris(face["poly"], face["normal"], holes=face.get("holes") or ())
+            triangles.extend(surface)
+            triangle_faces.extend([i] * len(surface))
+    return np.asarray(triangles, dtype=float).reshape(-1, 3, 3), np.asarray(triangle_faces, dtype=int)
+
+
+def raster_step_surfaces(faces, indices, surfaces, origin, eye, right, up, scale, width, height):
+    """Render STEP face loops and tessellated curves with one depth buffer."""
+    triangles, triangle_faces = surfaces
+    cx = width / 2 - _dot(origin, right) * scale
+    cy = height / 2 + _dot(origin, up) * scale
+
+    @lru_cache(maxsize=None)
+    def project(point):
+        return (cx + _dot(point, right) * scale, cy - _dot(point, up) * scale,
+                -_dot(point, eye))
+
+    buffer = CabinetDepthBuffer(width, height, (0, 0, 0), track_faces=True)
+    # 最后一行对应背景。由可见面索引着色，悬停和选面无需重新算深度。
+    palette = np.full((len(faces) + 1, 3), (247, 249, 250), dtype=np.uint8)
+    edges = []
+    for index in indices:
+        face = faces[index]
+        loops = [[project(tuple(point)) for point in loop]
+                 for loop in (face["poly"], *(face.get("holes") or ())) if len(loop) >= 3]
+        if not loops:
+            continue
+        normal = face["normal"]
+        facing = _dot(normal, eye)
+        palette[index] = (207, 216, 220) if facing > 0 else (236, 239, 241)
+        if face_is_plane(face) and abs(facing) > 1e-8:
+            # 正交投影下从平面方程求像素深度，避免使用整面的平均深度。
+            x, y, depth = loops[0][0]
+            ax = _dot(normal, right) / (facing * scale)
+            ay = -_dot(normal, up) / (facing * scale)
+            plane = (ax, ay, depth - ax * x - ay * y)
+            buffer.fill(loops, plane, (0, 0, 0), face=index)
+        for loop in loops:
+            edges.extend(zip(loop, (*loop[1:], loop[0])))
+    if len(triangles):
+        axes = np.array((np.multiply(right, scale), np.multiply(up, -scale), np.negative(eye)))
+        projected = triangles @ axes.T + (cx, cy, 0)
+        buffer.fill_face_triangles(projected, triangle_faces)
+    if edges:
+        buffer.stroke_face_edges(np.asarray(edges), (1, 0, 0), 0.8 / scale)
+    return buffer, palette
+
+
+def draw_step_raster(painter, rect, buffer, palette):
+    pixels = palette[buffer.faces]
+    pixels[buffer.pixels[:, :, 0] != 0] = (84, 110, 122)
+    image = QImage(pixels.data, buffer.width, buffer.height,
+                   buffer.width * 3, QImage.Format.Format_RGB888)
+    painter.drawImage(rect, image)
 
 
 class _FaceView(QWidget):
@@ -101,14 +163,13 @@ class _FaceView(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         (self.visible_faces, self.usable, self._center, self._radius,
-         self._visible_indices, self._fast_indices, self._face_centers) = (
+         self._visible_indices, self._surfaces) = (
             prepare_face_preview(faces) if prepared is None else prepared)
         self._last = None
         self._press_position = None
         self._dragged = False
-        self._projected_key = None
-        self._projected = []
-        self._pick_triangles = {}
+        self._raster_key = None
+        self._raster = None
 
     # ---- 相机 ----
     def _basis(self):
@@ -190,54 +251,13 @@ class _FaceView(QWidget):
         self.update()
 
     def _hit_test(self, pos):
-        point = QPointF(pos)
-        eye, right, up = self._axes()
-        scale, origin = self._projection()
-        dx = (point.x() - self.width() / 2) / scale
-        dy = (self.height() / 2 - point.y()) / scale
-        ray = tuple(o + dx * r + dy * u for o, r, u in zip(origin, right, up))
-        best_idx = None
-        best_depth = -math.inf
-        for _, idx, path, _ in reversed(self._projected_faces(moving=False)):
-            if not path.boundingRect().contains(point) or not path.contains(point):
-                continue
-            depth = self._pick_depth(idx, ray, eye)
-            if depth is None:
-                continue
-            if (depth > best_depth + 1e-6
-                    or (abs(depth - best_depth) <= 1e-6 and self.usable[idx]
-                        and best_idx is not None and not self.usable[best_idx])):
-                best_depth, best_idx = depth, idx
-        return best_idx
-
-    def _pick_depth(self, idx, ray, eye):
-        face = self.faces[idx]
-        if face_is_plane(face):
-            normal = face["normal"]
-            divisor = _dot(normal, eye)
-            if abs(divisor) > 1e-9:
-                return _dot(_sub(face["poly"][0], ray), normal) / divisor
-            return None
-
-        # 曲面使用原几何网格的三角化，只在首次候选时生成。
-        if idx not in self._pick_triangles:
-            self._pick_triangles[idx] = _face_tris(face["poly"], face["normal"],
-                                                   holes=face.get("holes") or ())
-        closest = None
-        for a, b, c in self._pick_triangles[idx]:
-            ab, ac = _sub(b, a), _sub(c, a)
-            perpendicular = _cross(eye, ac)
-            determinant = _dot(ab, perpendicular)
-            if abs(determinant) <= 1e-9:
-                continue
-            offset = _sub(ray, a)
-            u = _dot(offset, perpendicular) / determinant
-            cross = _cross(offset, ab)
-            v = _dot(eye, cross) / determinant
-            if u >= -1e-8 and v >= -1e-8 and u + v <= 1.00000001:
-                depth = _dot(ac, cross) / determinant
-                closest = depth if closest is None else max(closest, depth)
-        return closest
+        buffer, _palette = self._face_raster()
+        x, y = math.floor(pos.x()), math.floor(pos.y())
+        if 0 <= x < buffer.width and 0 <= y < buffer.height:
+            index = int(buffer.faces[y, x])
+            if index >= 0:
+                return index
+        return None
 
     def mouseReleaseEvent(self, event):
         pos = event.position()
@@ -265,59 +285,33 @@ class _FaceView(QWidget):
         origin = tuple(center + pan for center, pan in zip(self._center, self._pan))
         return scale, origin
 
-    def _projected_faces(self, moving):
+    def _face_raster(self):
         eye, right, up = self._axes()
-        key = (eye, right, up, self._pan, self.zoom, self.width(), self.height(), moving)
-        if key == self._projected_key:
-            return self._projected
-        items = []
-        indices = self._fast_indices if moving else self._visible_indices
         scale, origin = self._projection()
-        cx = self.width() / 2 - _dot(origin, right) * scale
-        cy = self.height() / 2 + _dot(origin, up) * scale
+        width, height = max(1, self.width()), max(1, self.height())
+        key = (eye, right, up, origin, scale, width, height)
+        if key == self._raster_key:
+            return self._raster
 
-        def polygon(points):
-            return QPolygonF([QPointF(cx + _dot(p, right) * scale,
-                                      cy - _dot(p, up) * scale) for p in points])
-
-        for idx in indices:
-            face = self.faces[idx]
-            path = QPainterPath()
-            path.setFillRule(Qt.FillRule.OddEvenFill)
-            for loop in (face["poly"], *(face.get("holes") or [])):
-                if len(loop) >= 3:
-                    path.addPolygon(polygon(loop))
-                    path.closeSubpath()
-            depth = _dot(self._face_centers[idx], eye)
-            items.append((depth, idx, path, _dot(face["normal"], eye) > 0))
-        items.sort(key=lambda item: item[0])
-        self._projected_key, self._projected = key, items
-        return items
+        buffer, palette = raster_step_surfaces(
+            self.faces, self._visible_indices, self._surfaces,
+            origin, eye, right, up, scale, width, height)
+        self._raster_key = key
+        self._raster = buffer, palette
+        return self._raster
 
     def paintEvent(self, _event):
-        moving = self._last is not None and self._dragged
+        buffer, base_palette = self._face_raster()
+        palette = base_palette.copy()
+        for index, color in ((self.hover, (255, 204, 128)), (self.pick, (239, 154, 154)),
+                             (self.bottom, (100, 181, 246)), (self.install, (129, 199, 132))):
+            if index is not None:
+                palette[index] = color
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, not moving)
-        painter.fillRect(self.rect(), QColor("#f7f9fa"))
-        painter.setPen(QPen(QColor("#546e7a"), 0.8))
-        for _, idx, path, facing in self._projected_faces(moving):
-            if idx == self.install:
-                fill = QColor("#81c784")        # 安装面：绿
-            elif idx == self.bottom:
-                fill = QColor("#64b5f6")        # 底面：蓝
-            elif idx == self.pick:
-                fill = QColor("#ef9a9a")        # 当前点选：红
-            elif idx == self.hover:
-                fill = QColor("#ffcc80")
-            elif facing:
-                fill = QColor("#cfd8dc")
-            else:
-                fill = QColor("#eceff1")
-            painter.setBrush(QBrush(fill))
-            painter.drawPath(path)
+        draw_step_raster(painter, self.rect(), buffer, palette)
         # B1：提示文字原先画在 (12, 22)，正好被左上角的六视图按钮压住。
         # 改为画在视图底部居中，二者不再互相遮挡。
-        painter.setPen(QPen(QColor("#37474f")))
+        painter.setPen(QColor("#37474f"))
         font = QFont("Microsoft YaHei", 9)
         painter.setFont(font)
         painter.drawText(

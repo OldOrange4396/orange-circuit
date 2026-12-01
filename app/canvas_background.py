@@ -273,7 +273,7 @@ class BackgroundEditor(QWidget):
         lay.addLayout(form)
         tip = QLabel("背景图只影响该页面的屏幕显示，不会写入 PDF / DXF 等导出文件。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8a94a3;font-size:11px;")
+        tip.setStyleSheet("color:palette(mid);font-size:11px;")
         lay.addWidget(tip)
 
         btn_pick.clicked.connect(self._pick)

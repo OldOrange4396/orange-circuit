@@ -2710,7 +2710,7 @@ class CustomHoleDialog(QDialog):
                      "剪完自动回到选择模式。\n"
                      "镜像以坐标轴为基准：水平镜像 = X 轴，垂直镜像 = Y 轴。\n"
                      "ESC 回到选择模式；撤销使用设置里的撤销快捷键。")
-        tip.setStyleSheet("color:#78909c;")
+        tip.setStyleSheet("color:palette(mid);")
         tip.setWordWrap(True)
         form.addRow(tip)
 

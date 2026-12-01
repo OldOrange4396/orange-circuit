@@ -3251,7 +3251,7 @@ class CabinetLayoutWindow(QWidget):
                 float(rec.get("single_h") or 0)))
             item.setData(Qt.ItemDataRole.UserRole,
                          ("placed", rec.get("id"), rec.get("face") or "back"))
-            item.setForeground(QBrush(QColor("#2e7d32")))
+            item.setForeground(QBrush(QColor(theme.palette(theme.current())["success"])))
             self.aux_list.addItem(item)
         for rec in pending:
             item = QListWidgetItem("待放置 · %s（%.0f × %.0f）" % (

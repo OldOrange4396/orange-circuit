@@ -14,7 +14,7 @@ from weakref import WeakKeyDictionary
 
 from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QItemSelectionModel, QPointF, QRectF, QSettings, QSignalBlocker, QSize,
                             Qt, QTimer, Signal)
-from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPainterPath,
+from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter,
                            QPen, QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
@@ -468,9 +468,9 @@ class _Layout3DView(Cabinet3DView):
         dpr = self.devicePixelRatioF()
         options = (self.cut, self.show_labels, self.highlight, self.hl_color)
         moving = self._drag_mode is not None or self._settle_timer.isActive()
-        outlines = getattr(self.scene, "exterior_faces", ())
+        step_preview = getattr(self.scene, "step_preview", None)
         scene = self._interactive_scenes.get(self.scene, self.scene) if moving else self.scene
-        fast = moving and (scene is not self.scene or len(outlines) > 1300)
+        fast = moving and scene is not self.scene
         key = (width, height, dpr, camera, options, fast)
         if self._frame_key == (self.scene, key):
             return self._frame_pixmap
@@ -482,9 +482,8 @@ class _Layout3DView(Cabinet3DView):
             pixmap = QPixmap(math.ceil(width * dpr), math.ceil(height * dpr))
             pixmap.setDevicePixelRatio(dpr)
             painter = QPainter(pixmap)
-            if outlines:
-                _draw_step_outlines(painter, outlines[:1300] if fast else outlines,
-                                    self.scene.bounds, self.cam, width, height, fast)
+            if step_preview:
+                _draw_step_outlines(painter, step_preview, self.scene.bounds, self.cam, width, height)
             else:
                 draw_scene(painter, scene, self.cam, width, height,
                            cut=self.cut, labels=self.show_labels,
@@ -507,33 +506,25 @@ class _Layout3DView(Cabinet3DView):
         super().wheelEvent(event)
 
 
-def _draw_step_outlines(painter, faces, bounds, camera, width, height, fast):
-    """沿 STEP 原有面环填充并描边，和选面窗口一样不画三角接缝。"""
-    from .cabinet_3d import _basis, _dot
+def _draw_step_outlines(painter, preview, bounds, camera, width, height):
+    """Use the same depth-tested surface rendering as the STP face picker."""
+    from .cabinet_3d import _basis
+    from .step_face_dialog import draw_step_raster, raster_step_surfaces
 
+    faces, indices, surfaces = preview
     target = tuple((bounds[i] + bounds[i + 3]) * 0.5 for i in range(3))
     radius = max(1.0, math.dist(bounds[:3], bounds[3:]) * 0.5)
     eye, fwd, right, up, dist = _basis(camera, target, radius)
     scale = max(120.0, min(width, height) * 1.25) / max(1.0, dist)
-    cx = width * 0.5 - _dot(eye, right) * scale
-    cy = height * 0.5 + _dot(eye, up) * scale
-    painter.fillRect(QRectF(0, 0, width, height), QColor("#f7f9fa"))
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, not fast)
-    painter.setPen(QPen(QColor("#546e7a"), 0.65))
-    front, back = QColor("#cfd8dc"), QColor("#eceff1")
-    roles = {"install": QColor("#bfd7c5"), "bottom": QColor("#b8d5ed")}
-    for loops, normal, _, role in sorted(faces, key=lambda face: _dot(face[2], fwd),
-                                         reverse=True):
-        path = QPainterPath()
-        path.setFillRule(Qt.FillRule.OddEvenFill)
-        for loop in loops:
-            path.addPolygon(QPolygonF([
-                QPointF(cx + _dot(p, right) * scale, cy - _dot(p, up) * scale)
-                for p in loop
-            ]))
-            path.closeSubpath()
-        painter.setBrush(roles.get(role) or (front if _dot(normal, fwd) < 0 else back))
-        painter.drawPath(path)
+    buffer, palette = raster_step_surfaces(
+        faces, indices, surfaces, eye, tuple(-v for v in fwd), right, up,
+        scale, max(1, width), max(1, height))
+    roles = {"install": (191, 215, 197), "bottom": (184, 213, 237)}
+    for index, face in enumerate(faces):
+        role = face["role"]
+        if role in roles:
+            palette[index] = roles[role]
+    draw_step_raster(painter, QRectF(0, 0, width, height), buffer, palette)
 
 
 def _interactive_stp_scene(scene):
@@ -1092,7 +1083,7 @@ class NewDeviceDialog(QDialog):
         self.lbl_term_hint = QLabel(i18n.tr(
             "端子排固定 1 个端子序号；端子序号里配几个引脚就有几个点位"
             "（引脚名决定点位标号，如 A/B → 1A、1B）"))
-        self.lbl_term_hint.setStyleSheet("color:#757575;")
+        self.lbl_term_hint.setStyleSheet("color:palette(mid);")
         self.lbl_term_hint.setWordWrap(True)
         self.ed_remark = QPlainTextEdit()
         self.ed_remark.setFixedHeight(60)
@@ -1105,7 +1096,7 @@ class NewDeviceDialog(QDialog):
         form.addRow(self.lbl_term_hint)
         form.addRow(i18n.tr("备注:"), self.ed_remark)
         self.lbl_warn = QLabel("")
-        self.lbl_warn.setStyleSheet("color:#c62828;")
+        theme.set_text_tone(self.lbl_warn, "error")
         self.lbl_warn.setWordWrap(True)
         form.addRow(self.lbl_warn)
         body.addWidget(left, 1)
@@ -1615,11 +1606,11 @@ class DeviceLibraryDialog(QDialog):
         form.addRow(i18n.tr("物料型号:"), self.ed_part)
         form.addRow(i18n.tr("备注:"), self.ed_remark)
         self.lbl_warn = QLabel("")
-        self.lbl_warn.setStyleSheet("color:#c62828;")
+        theme.set_text_tone(self.lbl_warn, "error")
         self.lbl_warn.setWordWrap(True)
         form.addRow(self.lbl_warn)
         hint = QLabel(i18n.tr("修改后自动保存（无需手动点击保存）"))
-        hint.setStyleSheet("color:#757575;")
+        hint.setStyleSheet("color:palette(mid);")
         form.addRow(hint)
 
         # -- 插头与引脚 --
@@ -1730,8 +1721,7 @@ class DeviceLibraryDialog(QDialog):
             "引脚类型、引脚定义、备注、排序位置），便于批量编辑"))
         self.b_imp_pins = QPushButton(i18n.tr("导入引脚表格…"))
         self.b_imp_pins.setToolTip(i18n.tr(
-            "从 Excel / CSV 批量导入到当前选中的插头 / 端子序号；"
-            "重复针脚号会先提示，可按覆盖或跳过处理"))
+            "用 Excel / CSV 表格替换当前选中的插头的全部引脚。"))
         pbtns.addWidget(self.b_add_pin)
         pbtns.addWidget(self.b_del_pin)
         pbtns.addStretch(1)
@@ -2064,8 +2054,24 @@ class DeviceLibraryDialog(QDialog):
         if (select_id is not None and select_id != self.current_id
                 and not switch_confirmed and not self._prepare_device_switch()):
             select_id = None
-        self._loading = True
         cur = select_id if select_id is not None else self.current_id
+        self._refresh_device_trees(cur)
+        did = self._selected_tree_data()
+        did = did if isinstance(did, int) else cur
+        # 搜索和类型树刷新不应丢弃当前设备的画布修改。
+        if (did is not None and did == self.current_id and self._symbol_editor is not None
+                and self._symbol_editor.has_unsaved_changes()
+                and self.db.get_device_full(did) is not None):
+            return
+        self.current_id = did
+        if did is None:
+            self._clear_detail()
+        else:
+            self._load_detail()
+
+    def _refresh_device_trees(self, cur):
+        """重建两棵设备树并定位当前设备，保留右侧详情。"""
+        self._loading = True
         query = self.search.text().strip()
         catalog = device_type_catalog(self.db) if not query else None
         devices = self.db.list_devices(query)
@@ -2085,18 +2091,6 @@ class DeviceLibraryDialog(QDialog):
                 self.tree = self.trees["project"]
         self._loading = False
         self._sync_device_actions()
-        did = self._selected_tree_data()
-        did = did if isinstance(did, int) else cur
-        # 搜索和类型树刷新不应丢弃当前设备的画布修改。
-        if (did is not None and did == self.current_id and self._symbol_editor is not None
-                and self._symbol_editor.has_unsaved_changes()
-                and self.db.get_device_full(did) is not None):
-            return
-        self.current_id = did
-        if did is None:
-            self._clear_detail()
-        else:
-            self._load_detail()
 
     def _on_select_device(self):
         if self._loading:
@@ -2282,10 +2276,9 @@ class DeviceLibraryDialog(QDialog):
         self.b_add_conn.setText(i18n.tr("添加端子序号" if is_term else "添加插头"))
         self.b_del_conn.setText(i18n.tr("删除端子序号" if is_term else "删除插头"))
         self.b_imp_pins.setToolTip(i18n.tr(
-            "导入端子引脚表格。引脚栏可空，空格会保留；重复排序位置可选择覆盖或跳过。"
+            "用 Excel / CSV 表格替换当前选中的端子的全部引脚。引脚栏可空，空格会保留。"
             if is_term else
-            "从 Excel / CSV 批量导入到当前选中的插头 / 端子序号；"
-            "重复针脚号会先提示，可按覆盖或跳过处理"))
+            "用 Excel / CSV 表格替换当前选中的插头的全部引脚。"))
         self.pin_table.setHorizontalHeaderLabels(
             [i18n.tr("引脚" if is_term else "针脚号"),
              *(i18n.tr(label) for label in self.PIN_TABLE_HEADERS[1:-1])])
@@ -2846,18 +2839,26 @@ class DeviceLibraryDialog(QDialog):
         # B3：没有布局图时输入框显示 0，保存时不要把库里已有的布局尺寸冲掉
         # （端子排的「单节宽度」属于零件尺寸，始终保存）。
         layout_kw = {}
-        if self._layout_att_id() is not None or self.cb_cat.currentData() == "terminal":
+        category = self.cb_cat.currentData()
+        subcategory = self.cb_subcat.currentData() or ""
+        if self._layout_att_id() is not None or category == "terminal":
             layout_kw = self._layout_edit_values()
         self.db.update_device(self.current_id,
-                              category=self.cb_cat.currentData(),
-                              subcategory=self.cb_subcat.currentData() or "",
+                              category=category,
+                              subcategory=subcategory,
                               symbol_variant=self.cb_variant.currentData(),
                               name=name,
                               part_number=self.ed_part.text().strip(),
                               remark=self.ed_remark.toPlainText(),
                               **layout_kw)
         self._last_name = name
-        self._refresh_current_item_text(name)
+        item = self.tree.currentItem()
+        parent = item.parent() if item and self._selected_tree_data() == self.current_id else None
+        group = (parent.data(0, Qt.ItemDataRole.UserRole) or {}) if parent else {}
+        if (group.get("category"), group.get("subcategory", "")) != (category, subcategory):
+            self._refresh_device_trees(self.current_id)
+        else:
+            self._refresh_current_item_text(name)
         if self._fixed_terminal_connector and self.conn_table.rowCount():
             with QSignalBlocker(self.conn_table):
                 self.conn_table.item(0, 0).setText(name)
@@ -3219,7 +3220,7 @@ class DeviceLibraryDialog(QDialog):
             i18n.trf("已导出 {n} 个引脚：\n{path}", n=len(rows), path=path))
 
     def _import_pins_table(self):
-        conn, pins = self._current_conn_and_pins()
+        conn, _ = self._current_conn_and_pins()
         if conn is None:
             QMessageBox.information(
                 self, i18n.tr("导入引脚表格"),
@@ -3253,27 +3254,13 @@ class DeviceLibraryDialog(QDialog):
             key = item[identity]
             counts[key] = counts.get(key, 0) + 1
         dup_in_file = [n for n, c in counts.items() if c > 1]
-        if terminal:
-            existing = {int(p.get("sort_order") or 0): p for p in pins}
-        else:
-            existing = {str(p.get("number", "")).strip(): p for p in pins
-                        if str(p.get("number", "")).strip()}
-        dup_existing = [n for n in counts if n in existing]
-
-        policy = "skip"
-        if dup_in_file or dup_existing:
-            lines = []
-            if dup_in_file:
-                lines.append(i18n.trf("表格内重复排序位置：{names}" if terminal
-                                      else "表格内重复针脚号：{names}",
-                                      names="、".join(map(str, dup_in_file[:10]))))
-            if dup_existing:
-                lines.append(i18n.trf("与现有引脚的排序位置重复：{names}" if terminal
-                                      else "与现有引脚重复：{names}",
-                                      names="、".join(map(str, dup_existing[:10]))))
+        overwrite = False
+        if dup_in_file:
             box = QMessageBox(self)
             box.setWindowTitle(i18n.tr("导入引脚表格"))
-            box.setText("\n".join(lines))
+            box.setText(i18n.trf("表格内重复排序位置：{names}" if terminal
+                                 else "表格内重复针脚号：{names}",
+                                 names="、".join(map(str, dup_in_file[:10]))))
             box.setInformativeText(i18n.tr(
                 "请选择重复排序位置的处理方式（其余引脚正常导入）。" if terminal
                 else "请选择重复针脚号的处理方式（其余引脚正常导入）。"))
@@ -3284,44 +3271,29 @@ class DeviceLibraryDialog(QDialog):
             box.addButton(QMessageBox.StandardButton.Cancel)
             box.exec()
             clicked = box.clickedButton()
-            if clicked is btn_over:
-                policy = "overwrite"
-            elif clicked is btn_skip:
-                policy = "skip"
-            else:
+            if clicked not in (btn_over, btn_skip):
                 return
+            overwrite = clicked is btn_over
 
-        # 按“排序位置”处理，保持用户表格里的引脚顺序
-        rows.sort(key=lambda item: item.get("position") or 0)
-        cid = self._current_conn_id()
-        added = updated = skipped = 0
+        pins = {}
         for item in rows:
-            number = item["number"]
             key = item[identity]
-            if key in existing:
-                if policy != "overwrite":
-                    skipped += 1
-                    continue
-                self.db.update_pin(existing[key]["id"],
-                                   definition=item["definition"],
-                                   description=item["description"],
-                                   remark=item.get("remark", existing[key].get("remark", "")),
-                                   **({"number": number} if terminal else {}))
-                updated += 1
-            else:
-                pid = self.db.add_pin(cid, number,
-                                      description=item["description"],
-                                      definition=item["definition"],
-                                      remark=item.get("remark", ""))
-                existing[key] = {"id": pid}
-                added += 1
+            if overwrite or key not in pins:
+                pins[key] = item
+        ordered = sorted(pins.values(), key=lambda item: item["position"])
+        try:
+            self.db.replace_pins(conn["id"], ordered, terminal=terminal)
+        except (sqlite3.Error, OverflowError) as exc:
+            QMessageBox.warning(self, i18n.tr("导入引脚表格"),
+                                i18n.trf("保存引脚失败：{err}", err=exc))
+            return
         self._load_pins()
         self._reload_symbol_table(preserve_draft=True)
         self.library_changed.emit()
         QMessageBox.information(
             self, i18n.tr("导入引脚表格"),
-            i18n.trf("导入完成：新增 {a} 个，更新 {u} 个，跳过 {s} 个。",
-                     a=added, u=updated, s=skipped))
+            i18n.trf("已用表格中的 {n} 个引脚替换当前引脚定义。",
+                     n=len(ordered)))
 
     # ---------- 符号与点位 ----------
     def _sym_auto(self):
@@ -3946,27 +3918,25 @@ class DeviceLibraryDialog(QDialog):
         if has_mesh:
             records = mesh.get("exterior_faces") or ()
             if records:
-                from .step_io import face_area
+                from .step_face_dialog import triangulate_step_surfaces
 
                 def rotate_stp_point(x, y, z):
                     return (x * ca - z * sa, y, x * sa + z * ca)
 
-                outlines = []
+                faces = []
                 for face in records:
-                    outer = face["outer"]
                     loops = [
                         [rotate_stp_point(*part_preview_point(u - ox, v - oy, w - oz))
                          for u, v, w in loop]
-                        for loop in (outer, *face["holes"])
+                        for loop in (face["outer"], *face["holes"])
                     ]
                     u, v, w = face["normal"]
                     normal = rotate_stp_point(u, -w, v)
-                    center = tuple(sum(axis) / len(outer) for axis in zip(*loops[0]))
-                    role = face.get("role", "")
-                    outlines.append((face_area({"poly": outer}),
-                                     (loops, normal, center, role)))
-                outlines.sort(key=lambda pair: pair[0], reverse=True)
-                scene.exterior_faces = [face for _, face in outlines]
+                    faces.append({"poly": loops[0], "holes": loops[1:], "normal": normal,
+                                  "surface": "PLANE" if face.get("plane", True) else "CURVED",
+                                  "role": face.get("role", "")})
+                indices = range(len(faces))
+                scene.step_preview = faces, indices, triangulate_step_surfaces(faces, indices)
             else:
                 interactive = _interactive_stp_scene(scene)
         return scene, interactive if interactive is not scene else None

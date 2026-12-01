@@ -429,7 +429,7 @@ class ComponentFindDialog(QDialog):
         self.list.customContextMenuRequested.connect(self._list_menu)
         root.addWidget(self.list, 1)
         self.hint = QLabel()
-        self.hint.setStyleSheet("color:#78909c;")
+        self.hint.setStyleSheet("color:palette(mid);")
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok

@@ -2207,7 +2207,7 @@ class SettingsDialog(QDialog):
         uform.addRow("全局字体大小:", self.sp_font_size)
         tip_ui = QLabel("切换语言后立即生效；元件名称、设备名称等手动输入内容保持原文。")
         tip_ui.setWordWrap(True)
-        tip_ui.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_ui.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         lui.addWidget(box_ui)
         lui.addWidget(tip_ui)
         category_box = QGroupBox(i18n.tr("设备库类型名称"))
@@ -2247,7 +2247,7 @@ class SettingsDialog(QDialog):
         wv.addWidget(self.chk_reset_layout)
         tip = QLabel("工具栏可直接拖动移动位置；勾选此项可在确定时一次性复位。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         wv.addWidget(tip)
         self.chk_work_timer = QCheckBox(i18n.tr("启用工作计时"))
         self.chk_work_timer.setChecked(QSettings().value(work_timer.ENABLED_KEY, True, type=bool))
@@ -2272,7 +2272,7 @@ class SettingsDialog(QDialog):
         tip3 = QLabel("旋转与平移的水平、竖直方向分别设置；中键和右键共用平移设置。"
                       "对柜内布局、开孔图、零部件布局图和 STP 导入预览生效。")
         tip3.setWordWrap(True)
-        tip3.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip3.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         v3.addWidget(tip3)
         lw.addWidget(box_3d)
         lw.addStretch(1)
@@ -2291,7 +2291,7 @@ class SettingsDialog(QDialog):
             "每一页可单独选择背景图，并设置铺满、适应、拉伸、居中或平铺，"
             "以及透明度、模糊和去饱和。背景不会写入导出文件。")
         bg_tip.setWordWrap(True)
-        bg_tip.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        bg_tip.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         bg_lay.addWidget(bg_tip)
         lbg.addWidget(bg_box)
         lbg.addStretch(1)
@@ -2364,7 +2364,7 @@ class SettingsDialog(QDialog):
         tip_apos = QLabel("新建或重新生成的线标按此方向摆放；"
                           "已手动拖动过的线标保持自己的位置。")
         tip_apos.setWordWrap(True)
-        tip_apos.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_apos.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         apos.addRow(tip_apos)
         for field in (self.cb_annot_vert, self.cb_annot_horiz, self.cb_annot_font,
                       self.annot_format, self.sp_annot_font_size, self.btn_annot_text_color,
@@ -2400,7 +2400,7 @@ class SettingsDialog(QDialog):
         color_btns.addStretch(1)
         tip_c = QLabel("每行一个颜色名称，双击可编辑；保存后线号标注对话框的颜色下拉立即同步。")
         tip_c.setWordWrap(True)
-        tip_c.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_c.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         cv.addWidget(self.tbl_wire_colors, 1)
         cv.addLayout(color_btns)
         cv.addWidget(tip_c)
@@ -2477,13 +2477,14 @@ class SettingsDialog(QDialog):
         self.key_har_draw = self._har_shortcut_edits["draw"]
         self.lb_har_shortcut_warn = QLabel("")
         self.lb_har_shortcut_warn.setWordWrap(True)
-        self.lb_har_shortcut_warn.setStyleSheet("color:#c62828;font-size:11px;")
+        theme.set_text_tone(self.lb_har_shortcut_warn, "error")
+        self.lb_har_shortcut_warn.setStyleSheet("font-size:11px;")
         hk.addRow("", self.lb_har_shortcut_warn)
 
         tip_h = QLabel("表格列数、表格宽高、列宽比例、字号请在画布内右键“表格样式…”调整；"
                        "旧配置仍会读取并沿用。")
         tip_h.setWordWrap(True)
-        tip_h.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_h.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
 
         # 图框内容改为在线束图内双击图纸名称设置（按图纸独立，含图号）
 
@@ -2509,7 +2510,8 @@ class SettingsDialog(QDialog):
             form.addRow(label, self._shortcut_row(edit))
         self.lb_shortcut_warn = QLabel("")
         self.lb_shortcut_warn.setWordWrap(True)
-        self.lb_shortcut_warn.setStyleSheet("color:#c62828;font-size:11px;")
+        theme.set_text_tone(self.lb_shortcut_warn, "error")
+        self.lb_shortcut_warn.setStyleSheet("font-size:11px;")
         form.addRow("", self.lb_shortcut_warn)
         lk.addWidget(box_key, 1)
 
@@ -2528,7 +2530,7 @@ class SettingsDialog(QDialog):
                        "退出登录时自动清除；非 Windows 系统不会保存密码。\n"
                        "该地址与旧版「共享服务器地址设置…」共用同一配置，已有地址会直接沿用。")
         tip_s.setWordWrap(True)
-        tip_s.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_s.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         lsh.addWidget(tip_s)
         lsh.addStretch(1)
 
@@ -2554,13 +2556,13 @@ class SettingsDialog(QDialog):
         self.lbl_gallery_effective = QLabel("")
         self.lbl_gallery_effective.setWordWrap(True)
         self.lbl_gallery_effective.setStyleSheet(
-            "background:transparent;color:#8a94a3;font-size:11px;")
+            "background:transparent;color:palette(mid);font-size:11px;")
         gform.addRow("当前生效路径:", self.lbl_gallery_effective)
         tip_gal = QLabel("图库是真实文件夹，内部按「图片 / DXF / STP / 其他」分类；"
                          "软件导入的图会原样复制进去，也可以直接用资源管理器把文件放进去。"
                          "修改目录后点击“确定”会立即重新扫描并生效。")
         tip_gal.setWordWrap(True)
-        tip_gal.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_gal.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         gform.addRow(tip_gal)
         self.ed_gallery_dir.textChanged.connect(self._update_gallery_effective)
         self._update_gallery_effective()
@@ -2605,7 +2607,7 @@ class SettingsDialog(QDialog):
             "说明：导入孔模板与自定义孔模板只随本配置包在本机迁移；"
             "线上共享设备库上传仍然只上传设备库内容，孔位相关数据不会上传。")
         tip_io.setWordWrap(True)
-        tip_io.setStyleSheet("background:transparent;color:#8a94a3;font-size:11px;")
+        tip_io.setStyleSheet("background:transparent;color:palette(mid);font-size:11px;")
         lie.addWidget(tip_io)
         lie.addStretch(1)
 
@@ -4724,7 +4726,7 @@ class WireNavTree(QTreeWidget):
         index = index or {}
         if not index:
             hint = QTreeWidgetItem([i18n.tr("暂无已标注的线号")])
-            hint.setForeground(0, QBrush(QColor("#78909c")))
+            hint.setForeground(0, QBrush(QColor(theme.palette(theme.current())["sub"])))
             self.addTopLevelItem(hint)
             return
 
@@ -5025,7 +5027,7 @@ class PageTree(BranchTree):
         字形变宽，查找模式里在命中/未命中页之间点击时，导航列表的文字
         看起来就在“跳”。统一用固定字体 + 颜色标记，字距恒定。
         """
-        green = QColor("#2e7d32")
+        green = QColor(theme.palette(theme.current())["success"])
 
         def walk(item):
             d = item.data(0, Qt.ItemDataRole.UserRole)
@@ -5952,7 +5954,7 @@ class MainWindow(QMainWindow):
         asset_hint = QLabel("拖动素材到图纸即可放置，右下角手柄可调大小")
         asset_hint.setWordWrap(True)
         asset_hint.setContentsMargins(6, 2, 6, 4)
-        asset_hint.setStyleSheet("color:#78909c;")
+        asset_hint.setStyleSheet("color:palette(mid);")
         av.addWidget(asset_hint)
         self.asset_page = asset_page      # 导入图片后需要切到该页签
 
@@ -6403,7 +6405,7 @@ class MainWindow(QMainWindow):
         name = QLabel(os.path.basename(path))
         name.setStyleSheet("font-size:13px;font-weight:600;background:transparent;")
         sub = QLabel(path)
-        sub.setStyleSheet("font-size:11px;color:#8a94a3;background:transparent;")
+        sub.setStyleSheet("font-size:11px;color:palette(mid);background:transparent;")
         col.addWidget(name)
         col.addWidget(sub)
         h.addLayout(col, 1)
@@ -8980,8 +8982,9 @@ class MainWindow(QMainWindow):
                                  else Qt.CheckState.Unchecked)
             else:
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled & ~Qt.ItemFlag.ItemIsSelectable)
-                it.setForeground(0, QBrush(QColor("#9e9e9e")))
-                it.setForeground(1, QBrush(QColor("#9e9e9e")))
+                sub = QBrush(QColor(theme.palette(theme.current())["sub"]))
+                it.setForeground(0, sub)
+                it.setForeground(1, sub)
             tree.addTopLevelItem(it)
             if ref_uid is not None and ref == ref_uid:
                 tree.setCurrentItem(it)
@@ -10898,7 +10901,7 @@ class MainWindow(QMainWindow):
                                    "", "", "", ""])
             tip.setData(0, Qt.ItemDataRole.UserRole, {"type": "empty"})
             tip.setFlags(tip.flags() & ~Qt.ItemFlag.ItemIsSelectable & ~Qt.ItemFlag.ItemIsDragEnabled)
-            tip.setForeground(0, QColor("#9e9e9e"))
+            tip.setForeground(0, QColor(theme.palette(theme.current())["sub"]))
             self.device_list.addTopLevelItem(tip)
             # 空工程也要应用保存的列宽：否则重启后列宽看起来“回到默认”
             self._apply_device_cols()
@@ -11004,7 +11007,7 @@ class MainWindow(QMainWindow):
             tip.setData(0, Qt.ItemDataRole.UserRole, {"type": "empty"})
             tip.setFlags(tip.flags() & ~Qt.ItemFlag.ItemIsSelectable
                          & ~Qt.ItemFlag.ItemIsDragEnabled)
-            tip.setForeground(0, QColor("#9e9e9e"))
+            tip.setForeground(0, QColor(theme.palette(theme.current())["sub"]))
             if parent_item is not None:
                 parent_item.addChild(tip)
             else:
@@ -11620,7 +11623,7 @@ class MainWindow(QMainWindow):
         # 已放置判定与查找对话框共用同一来源：全部图纸页里的真实元素
         status = self._part_placement_status(p, self._part_placements_cache, full=full_dev)
         part_placed = status == "full" or (status == "partial" and uses_pin_level_symbols(full_dev))
-        color = QColor("#2e7d32") if part_placed else self._unplaced_part_color()
+        color = QColor(theme.palette(theme.current())["success"]) if part_placed else self._unplaced_part_color()
         for c in range(self.device_list.columnCount()):
             item.setForeground(c, color)
         parent_item.addChild(item)
@@ -11658,7 +11661,7 @@ class MainWindow(QMainWindow):
         is_terminal = full.get("category") == "terminal"
         placed = placed or set()
         unplaced_color = self._unplaced_part_color()
-        GREEN = QColor("#2e7d32")
+        GREEN = QColor(theme.palette(theme.current())["success"])
         conns = list(full.get("connectors", []))
 
         if is_terminal:
@@ -13665,11 +13668,15 @@ class MainWindow(QMainWindow):
                 menu.addSeparator()
                 menu.addAction("删除无柜子项目", lambda: self._delete_cabinet(cab_id))
             else:
+                menu.addAction(i18n.tr("新建柜子…"), self._new_cabinet)
+                menu.addSeparator()
                 menu.addAction(i18n.tr("新建柜内元件…"), lambda: self._new_part(cab_id, "cabinet"))
                 menu.addAction(i18n.tr("新建柜外元件…"), lambda: self._new_part(cab_id, "field"))
                 menu.addAction("新建端子排（柜内）…",
                                lambda: self._new_terminal_part(cab_id, "cabinet"))
                 add_folder_action("新建柜内文件夹…", cab_id, "cabinet")
+                menu.addAction(i18n.tr("新建柜外文件夹…"),
+                               lambda: self._new_part_folder(cab_id, "field"))
                 menu.addSeparator()
                 menu.addAction(i18n.tr("柜子属性…"), lambda: self._edit_cabinet(cab_id))
                 menu.addSeparator()
@@ -13762,7 +13769,7 @@ class MainWindow(QMainWindow):
             if (pid, cid, pinid) in self._placed_keys_all():
                 menu.addAction("转到位置", lambda: self._locate_part(pid, cid, pinid))
         elif item is None:
-            # 柜子的两种创建入口仅在列表空白处显示。
+            # 列表空白处提供两种项目创建入口。
             has_cabinet = self.db.has_regular_cabinet()
             if none_id is not None:
                 menu.addAction(i18n.tr("新建元件…"), lambda: self._new_part(none_id, "cabinet"))
@@ -13775,7 +13782,7 @@ class MainWindow(QMainWindow):
                 menu.addAction("新建端子排（柜内）…",
                                lambda: self._new_terminal_part(None, "cabinet"))
                 menu.addSeparator()
-            create_cabinet = menu.addAction("新建柜子…", self._new_cabinet)
+            create_cabinet = menu.addAction(i18n.tr("新建柜子…"), self._new_cabinet)
             create_cabinet.setEnabled(none_id is None)
             create_none = menu.addAction("新建无柜子项目…", self._new_none_cabinet)
             create_none.setEnabled(none_id is None and not has_cabinet)
@@ -15606,10 +15613,11 @@ class MainWindow(QMainWindow):
         box.setWindowIcon(logo_icon())
         box.setIconPixmap(logo_pixmap(64))
         box.setTextFormat(Qt.TextFormat.RichText)
+        sub = theme.palette(theme.current())["sub"]
         box.setText(
             "<b style='font-size:14pt'>OrangeCircuit 橘子电气</b>"
-            "<span style='color:#8a94a3'>　v" + APP_VERSION + "</span><br>"
-            "<span style='color:#616161'>国产电气原理图 · 线束图 · "
+            f"<span style='color:{sub}'>　v{APP_VERSION}</span><br>"
+            f"<span style='color:{sub}'>国产电气原理图 · 线束图 · "
             "柜内布局设计软件</span><br><br>"
             "让电气设计像剥橘子一样轻松。OrangeCircuit 以清爽的界面、"
             "顺手的操作和开箱即用的设备库，帮助工程师把更多时间留给真正的设计。"

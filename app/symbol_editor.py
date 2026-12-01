@@ -2112,11 +2112,11 @@ class _LabelDialog(QDialog):
             "提示：{pin} 按当前引脚显示；{pin:引脚ID} 只显示指定引脚"
             "（例如 {pin:1000055}，整元件只显示一次）。"))
         pin_hint.setWordWrap(True)
-        pin_hint.setStyleSheet("color:#757575;")
+        pin_hint.setStyleSheet("color:palette(mid);")
         v.addWidget(pin_hint)
         if allow_placeholders:
             hint = QLabel(i18n.tr("可引用的定义（插入后在图纸上按对应含义替换）："))
-            hint.setStyleSheet("color:#757575;")
+            hint.setStyleSheet("color:palette(mid);")
             v.addWidget(hint)
             grid = QGridLayout()
             for i, (key, cn) in enumerate(self._placeholders):
@@ -2128,7 +2128,7 @@ class _LabelDialog(QDialog):
             v.addLayout(grid)
         self.lbl_preview = QLabel("")
         self.lbl_preview.setWordWrap(True)
-        self.lbl_preview.setStyleSheet("color:#1565c0;")
+        theme.set_text_tone(self.lbl_preview, "info")
         v.addWidget(self.lbl_preview)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)

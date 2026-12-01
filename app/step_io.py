@@ -353,6 +353,7 @@ def parse_step_bytes(raw, *, exterior_only=False):
     face_entries = {}        # fid -> (bound_ids, surface_id)
     placements = {}          # AXIS2_PLACEMENT_3D -> matrix
     transforms = {}          # ITEM_DEFINED_TRANSFORMATION / 变换算子 -> matrix
+    transform_axes = {}      # ITEM_DEFINED_TRANSFORMATION -> (起点坐标系, 目标坐标系)
     reps = {}                # rep -> item refs
     shells = {}              # shell -> face refs
     solids = {}              # solid -> outer shell refs
@@ -457,6 +458,7 @@ def parse_step_bytes(raw, *, exterior_only=False):
                 m1 = placements.get(refs[0], _identity())
                 m2 = placements.get(refs[1], _identity())
                 transforms[eid] = _mat_mul(m2, _mat_inv_rigid(m1))
+                transform_axes[eid] = (refs[0], refs[1])
         elif kind in ("CARTESIAN_TRANSFORMATION_OPERATOR_3D",
                       "CARTESIAN_TRANSFORMATION_OPERATOR"):
             refs = _refs(args)
@@ -488,6 +490,10 @@ def parse_step_bytes(raw, *, exterior_only=False):
         elif kind in ("SHAPE_REPRESENTATION_RELATIONSHIP",
                       "REPRESENTATION_RELATIONSHIP"):
             refs = _refs(args)
+            for sub_kind, sub_args in ent["parts"]:
+                if sub_kind == "REPRESENTATION_RELATIONSHIP":
+                    refs = _refs(sub_args)
+                    break
             if len(refs) >= 2:
                 tref = None
                 for sub_kind, sub_args in ent["parts"]:
@@ -495,10 +501,16 @@ def parse_step_bytes(raw, *, exterior_only=False):
                         sub_refs = _refs(sub_args)
                         tref = sub_refs[0] if sub_refs else None
                 if tref is not None:
-                    # rep_1 与 item_1 对应父装配，rep_2 与 item_2 对应子零件。
-                    # 已解析的变换为 item_1 → item_2，这里反向映射回父装配。
-                    local = _mat_inv_rigid(transforms.get(tref, _identity()))
-                    extra_links.append((refs[1], refs[0], local))
+                    rep1, rep2 = refs[:2]
+                    local = transforms.get(tref, _identity())
+                    source, target = transform_axes.get(tref, (None, None))
+                    first, second = reps.get(rep1, ()), reps.get(rep2, ())
+                    # Creo 装配可能先写子零件。按两个坐标系实际所属的表示判定。
+                    if (source in first and target in second
+                            and (source not in second or target not in first)):
+                        extra_links.append((rep1, rep2, local))
+                    else:
+                        extra_links.append((rep2, rep1, _mat_inv_rigid(local)))
                 else:
                     relationships.append((refs[1], refs[0], None))
 
@@ -810,11 +822,10 @@ def parse_step_bytes(raw, *, exterior_only=False):
                             normal_dir = n
 
         for matrix in mats:
-            world = [_mat_apply(matrix, (p[0] * scale, p[1] * scale, p[2] * scale))
-                     for p in poly]
+            world = [tuple(value * scale for value in _mat_apply(matrix, p)) for p in poly]
             world_holes = [
-                [_mat_apply(matrix, (q[0] * scale, q[1] * scale, q[2] * scale))
-                 for q in hole] for hole in holes]
+                [tuple(value * scale for value in _mat_apply(matrix, q)) for q in hole]
+                for hole in holes]
             normal = _norm(_mat_vec(matrix, normal_dir)) if normal_dir is not None \
                 else _newell(world)
             out.append({"poly": world, "normal": normal, "holes": world_holes,
@@ -1568,7 +1579,7 @@ def mesh_from_faces(faces, basis=None, max_faces=MAX_MESH_FACES, w_install=None,
         n = (_dot(nw, u), _dot(nw, v), _dot(nw, w))
         if exterior_faces:
             outlines.append((pts3, holes, n, plane, (face_roles or {}).get(id(face), "")))
-        raw.extend(_face_tris(pts3, n, holes=holes if plane else (), detail=max_faces is None))
+        raw.extend(_face_tris(pts3, n, holes=holes, detail=max_faces is None))
     if not raw:
         raise ValueError("该 STP 没有可用的三维面片。")
 
@@ -1685,7 +1696,7 @@ def mesh_step_bytes(mesh, *, simplified=True):
                 # 一个平面对应一个 STEP 面，保留凹边和孔，不写入三角接缝。
                 add_face(outer, face["holes"])
             else:
-                for triangle in _face_tris(outer, face["normal"], detail=True):
+                for triangle in _face_tris(outer, face["normal"], holes=face["holes"], detail=True):
                     add_face(triangle)
     else:
         for triangle in triangles:

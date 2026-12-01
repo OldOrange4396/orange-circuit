@@ -2906,6 +2906,35 @@ class Database:
         self.conn.commit()
 
     # ---------- 引脚 ----------
+    def replace_pins(self, connector_id, rows, *, terminal=False):
+        """整表替换，保留同针脚号（端子按排序位置）的记录 ID。"""
+        schema = "glib" if self._is_global(connector_id) else "main"
+        table = f"{schema}.pins"
+        with self.conn:
+            existing = {}
+            for pin in self.conn.execute(
+                    f"SELECT id, number, sort_order FROM {table} WHERE connector_id=? "
+                    "ORDER BY sort_order, id", (connector_id,)):
+                key = int(pin["sort_order"] or 0) if terminal else pin["number"].strip()
+                existing.setdefault(key, []).append(pin["id"])
+
+            for index, row in enumerate(rows):
+                order = row["position"] if terminal else index
+                key = order if terminal else row["number"]
+                matched = existing.get(key)
+                values = (row["number"], row["definition"], row["description"],
+                          row.get("remark", ""), order)
+                if matched:
+                    self.conn.execute(
+                        f"UPDATE {table} SET number=?, definition=?, description=?, remark=?, "
+                        "sort_order=? WHERE id=?", (*values, matched.pop(0)))
+                else:
+                    self.conn.execute(
+                        f"INSERT INTO {table}(number, definition, description, remark, sort_order, "
+                        "connector_id) VALUES(?,?,?,?,?,?)", (*values, connector_id))
+            self.conn.executemany(f"DELETE FROM {table} WHERE id=?",
+                                  ((pid,) for ids in existing.values() for pid in ids))
+
     def add_pin(self, connector_id, number, name="", description="", definition="", remark=""):
         p = "glib" if self._is_global(connector_id) else "main"
         n = self.conn.execute(

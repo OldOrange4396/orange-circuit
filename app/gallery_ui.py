@@ -207,7 +207,7 @@ class GalleryDialog(QDialog):
         btns.addWidget(self.b_delete)
         btns.addStretch(1)
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color:#607d8b;")
+        self.lbl_status.setStyleSheet("color:palette(mid);")
         btns.addWidget(self.lbl_status)
         box = QDialogButtonBox()
         if self.pick_mode:

@@ -27,7 +27,7 @@ import urllib.request
 from functools import lru_cache
 from urllib.parse import quote, urlencode, urlsplit
 
-from . import APP_WEBSITE, category_icons, category_presentation, theme
+from . import APP_WEBSITE, category_icons, category_presentation, i18n, theme
 from .branch_tree import BranchTree, iter_tree_items
 from .db import global_library_path, library_payload_from_sqlite
 
@@ -1045,7 +1045,7 @@ class _UploadOptionsDialog(QDialog):
         form.addWidget(self.note_edit, 1, 1)
         root.addLayout(form)
         tip = QLabel("重复的零部件按（名称＋型号＋类型）覆盖旧内容，不会拒传。")
-        tip.setStyleSheet("color:#8b95a3;font-size:12px;")
+        tip.setStyleSheet("color:palette(mid);font-size:12px;")
         root.addWidget(tip)
         btns = QHBoxLayout()
         btns.addStretch(1)
@@ -1130,7 +1130,7 @@ class _UploadPickerDialog(QDialog):
 
         tip = QLabel("勾选后点「打包并上传」，软件会在后台生成 .oclib 并上传，不再需要先导出文件。\n"
                      "共享库只按设备类型分类，不包含柜内/柜外等本地使用信息。")
-        tip.setStyleSheet("color:#8b95a3;font-size:12px;")
+        tip.setStyleSheet("color:palette(mid);font-size:12px;")
         tip.setWordWrap(True)
         root.addWidget(tip)
 
@@ -1283,7 +1283,7 @@ class _RegisterDialog(QDialog):
         tip = QLabel("注册成功后会自动登录。同一网络 24 小时内最多注册 3 个账号"
                      "（服务器可在 config.json 调整）。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8b95a3;font-size:12px;")
+        tip.setStyleSheet("color:palette(mid);font-size:12px;")
         root.addWidget(tip)
         form = QGridLayout()
         form.addWidget(QLabel("用户名"), 0, 0)
@@ -1319,11 +1319,12 @@ class _RegisterDialog(QDialog):
                 lambda url: QDesktopServices.openUrl(QUrl(url)))
         else:
             link.setText("《橘子电气软件与设备库共享服务用户协议》")
-            link.setStyleSheet("font-size:12.5px;color:#5b6675;")
+            link.setStyleSheet("font-size:12.5px;color:palette(mid);")
         agree_row.addWidget(link, 1)
         root.addLayout(agree_row)
         self.agree_hint = QLabel("请先勾选同意用户协议")
-        self.agree_hint.setStyleSheet("color:#b45309;font-size:12px;")
+        theme.set_text_tone(self.agree_hint, "warning")
+        self.agree_hint.setStyleSheet("font-size:12px;")
         root.addWidget(self.agree_hint)
 
         btns = QHBoxLayout()
@@ -1499,7 +1500,7 @@ class _LibraryCard(QFrame):
 
         meta = "%d 零件" % int(self.lib.get("count") or 0)
         self.meta_label = QLabel(meta)
-        self.meta_label.setStyleSheet("font-size:11px;color:#8b95a3;")
+        self.meta_label.setStyleSheet("font-size:11px;color:palette(mid);")
         col.addWidget(self.meta_label)
         lay.addLayout(col, 1)
 
@@ -1668,17 +1669,20 @@ class ShareLoginPanel(QGroupBox):
         self.site_label.setStyleSheet("font-size:15px;font-weight:700;")
         grid.addWidget(self.site_label, 0, 1)
         self.state_label = QLabel("未登录")
-        self.state_label.setStyleSheet("color:#5b6675;")
+        self.state_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.state_label.setStyleSheet("font-weight:700;")
         grid.addWidget(self.state_label, 0, 2)
         self.btn_refresh = QPushButton("刷新列表")
         grid.addWidget(self.btn_refresh, 0, 3)
 
-        grid.addWidget(QLabel("账号"), 1, 0)
+        self.user_label = QLabel("账号")
+        grid.addWidget(self.user_label, 1, 0)
         self.user_edit = QLineEdit()
         self.user_edit.setPlaceholderText("账号或邮箱")
         grid.addWidget(self.user_edit, 1, 1, 1, 3)
 
-        grid.addWidget(QLabel("密码"), 2, 0)
+        self.pass_label = QLabel("密码")
+        grid.addWidget(self.pass_label, 2, 0)
         self.pass_edit = QLineEdit()
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pass_edit.setPlaceholderText("密码")
@@ -1693,6 +1697,7 @@ class ShareLoginPanel(QGroupBox):
             self.chk_remember.setToolTip("非 Windows 或系统未提供 DPAPI，出于安全不保存密码。")
         grid.addWidget(self.chk_remember, 2, 2)
         self.btn_login = QPushButton("登录")
+        self.btn_login.setProperty("accountAction", "login")
         grid.addWidget(self.btn_login, 2, 3)
 
         self.btn_notice = QPushButton("通知")
@@ -1707,10 +1712,12 @@ class ShareLoginPanel(QGroupBox):
         self.btn_account.setToolTip("修改昵称与头像；网页端与桌面客户端共用同一份资料")
         grid.addWidget(self.btn_account, 3, 2)
         self.btn_logout = QPushButton("退出登录")
+        self.btn_logout.setProperty("accountAction", "logout")
         grid.addWidget(self.btn_logout, 3, 3)
 
         self.addr_hint = QLabel("尚未配置服务器地址，请前往「设置 → 共享设备库」填写。")
-        self.addr_hint.setStyleSheet("color:#b45309;font-size:12px;")
+        theme.set_text_tone(self.addr_hint, "warning")
+        self.addr_hint.setStyleSheet("font-size:12px;")
         self.addr_hint.setVisible(False)
         grid.addWidget(self.addr_hint, 4, 0, 1, 4)
         grid.setColumnStretch(1, 1)
@@ -1719,17 +1726,23 @@ class ShareLoginPanel(QGroupBox):
         self.btn_logout.clicked.connect(self.logout_clicked)
         self.btn_register.clicked.connect(self.register_clicked)
         self.btn_account.clicked.connect(self.account_clicked)
+        self.apply_auth(False)
 
     def set_address_ok(self, ok):
         self.addr_hint.setVisible(not ok)
 
     def apply_auth(self, logged, display="", admin=False, register_open=False,
                    busy=False):
-        text = ("当前用户：%s%s" % (display, "（管理员）" if admin else "")
-                if logged else "未登录（仅可下载）")
+        text = (i18n.trf("已登录 · {name}", name=display) +
+                (i18n.tr("（管理员）") if admin else "")
+                if logged else i18n.tr("未登录（仅可下载）"))
         self.state_label.setText(text)
+        theme.set_text_tone(self.state_label, "success" if logged else "sub")
+        for widget in (self.user_label, self.pass_label, self.user_edit, self.pass_edit,
+                       self.chk_remember, self.btn_login):
+            widget.setVisible(not logged)
         self.btn_login.setEnabled(not logged and not busy)
-        self.btn_login.setVisible(not logged)
+        self.btn_logout.setVisible(logged)
         self.btn_logout.setEnabled(logged and not busy)
         self.btn_account.setEnabled(logged and not busy)
         self.btn_account.setToolTip(
@@ -1769,7 +1782,7 @@ class AccountDialog(QDialog):
         self.lbl_user = QLabel("")
         self.lbl_user.setStyleSheet("font-weight:700;font-size:14px;")
         self.lbl_hint = QLabel("上传者卡片、图库与设备库优先显示昵称；没有昵称回落账号名。")
-        self.lbl_hint.setStyleSheet("color:#8b95a3;font-size:11.5px;")
+        self.lbl_hint.setStyleSheet("color:palette(mid);font-size:11.5px;")
         self.lbl_hint.setWordWrap(True)
         info.addWidget(self.lbl_user)
         info.addWidget(self.lbl_hint)
@@ -1783,7 +1796,8 @@ class AccountDialog(QDialog):
         self.ed_nick.setPlaceholderText("2~20 个字；留空恢复账号名")
         form.addWidget(self.ed_nick, 0, 1)
         self.lbl_nick = QLabel("")
-        self.lbl_nick.setStyleSheet("color:#b45309;font-size:11.5px;")
+        theme.set_text_tone(self.lbl_nick, "warning")
+        self.lbl_nick.setStyleSheet("font-size:11.5px;")
         form.addWidget(self.lbl_nick, 1, 1)
         form.setColumnStretch(1, 1)
         v.addLayout(form)
@@ -1811,7 +1825,7 @@ class AccountDialog(QDialog):
         v.addLayout(acts)
 
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color:#5b6675;font-size:11.5px;")
+        self.lbl_status.setStyleSheet("color:palette(mid);font-size:11.5px;")
         v.addWidget(self.lbl_status)
         self._workers = []
         self._load()
@@ -2191,7 +2205,8 @@ class SharedLibraryDialog(QDialog):
         # 实际在用备用地址时，这里明确说明，避免设置页显示域名、状态栏却出现 IP 而互相矛盾
         self.net_hint = QLabel("")
         self.net_hint.setWordWrap(True)
-        self.net_hint.setStyleSheet("color:#b45309;font-size:12px;")
+        theme.set_text_tone(self.net_hint, "warning")
+        self.net_hint.setStyleSheet("font-size:12px;")
         self.net_hint.setVisible(False)
         root.addWidget(self.net_hint)
 
@@ -2360,7 +2375,7 @@ class SharedLibraryDialog(QDialog):
 
         self.lib_state = QLabel("")
         self.lib_state.setWordWrap(True)
-        self.lib_state.setStyleSheet("color:%s;font-size:11.5px;" % self._pal["sub"])
+        self.lib_state.setStyleSheet("font-size:11.5px;")
         self.lib_state.setVisible(False)
         root.addWidget(self.lib_state)
 
@@ -2409,13 +2424,13 @@ class SharedLibraryDialog(QDialog):
         self.progress.setValue(0)
         self.progress.setVisible(False)
         self.status = QLabel("")
-        self.status.setStyleSheet("color:#5b6675;")
+        self.status.setStyleSheet("color:palette(mid);")
         root.addWidget(self.progress)
         root.addWidget(self.status)
 
         hint = QLabel("登录状态由服务器 config.json 的 session_minutes 控制（默认 720 分钟）。"
                       "共享库只按设备类型分类，不含柜内/柜外等本地使用信息。")
-        hint.setStyleSheet("color:#8b95a3;font-size:12px;")
+        hint.setStyleSheet("color:palette(mid);font-size:12px;")
         root.addWidget(hint)
 
         self.btn_upload_whole.clicked.connect(self._choose_upload_whole)
@@ -2960,10 +2975,12 @@ class SharedLibraryDialog(QDialog):
         unread = int(unread or 0)
         if unread > 0:
             self.btn_notice.setText("通知（%d）" % unread)
-            self.btn_notice.setStyleSheet("color:#b45309;font-weight:700;")
+            theme.set_text_tone(self.btn_notice, "warning")
+            self.btn_notice.setStyleSheet("font-weight:700;")
             self.btn_notice.setToolTip("有 %d 条未读通知，点击查看" % unread)
         else:
             self.btn_notice.setText("通知")
+            theme.set_text_tone(self.btn_notice, None)
             self.btn_notice.setStyleSheet("")
             self.btn_notice.setToolTip("查看管理员退回/删除等通知")
 
@@ -2985,7 +3002,7 @@ class SharedLibraryDialog(QDialog):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
         self._notice_state = QLabel("")
-        self._notice_state.setStyleSheet("color:#5b6675;")
+        self._notice_state.setStyleSheet("color:palette(mid);")
         lay.addWidget(self._notice_state)
         table = QTableWidget(0, 4)
         table.setHorizontalHeaderLabels(["时间", "类型", "设备库", "说明"])
@@ -4123,18 +4140,18 @@ class SharedLibraryDialog(QDialog):
             text = "待审核 · 提交人：%s · 提交时间：%s" % (owner, submitted)
             if self.admin:
                 text += "（管理员可审核通过或退回）"
-            color = "#b45309"
+            tone = "warning"
         elif status == "hidden":
             text = "审核未通过 · 原因：%s" % (str(lib.get("status_reason") or "无"))
-            color = "#c62828"
+            tone = "error"
         elif status == "deleted":
             text = "已删除 · 原因：%s" % (str(lib.get("status_reason") or "无"))
-            color = "#6b7280"
+            tone = "sub"
         else:
             self.lib_state.setVisible(False)
             return
         self.lib_state.setText(text)
-        self.lib_state.setStyleSheet("color:%s;font-size:11.5px;" % color)
+        theme.set_text_tone(self.lib_state, tone)
         self.lib_state.setVisible(True)
 
     def _ask_reject_reason(self):
@@ -4152,7 +4169,7 @@ class SharedLibraryDialog(QDialog):
         edit.setPlaceholderText("例如：库内零部件与标题不符，请补充型号后再提交。")
         lay.addWidget(edit, 1)
         counter = QLabel("0 / 200")
-        counter.setStyleSheet("color:#8b95a3;font-size:11.5px;")
+        counter.setStyleSheet("color:palette(mid);font-size:11.5px;")
         lay.addWidget(counter)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -4166,8 +4183,7 @@ class SharedLibraryDialog(QDialog):
         def sync():
             raw = edit.toPlainText().strip()
             counter.setText("%d / 200" % len(raw))
-            counter.setStyleSheet(
-                "color:%s;font-size:11.5px;" % ("#c62828" if len(raw) > 200 else "#8b95a3"))
+            theme.set_text_tone(counter, "error" if len(raw) > 200 else "sub")
             btn_submit.setEnabled(1 <= len(raw) <= 200)
 
         edit.textChanged.connect(sync)
