@@ -1909,7 +1909,7 @@ class AccountDialog(QDialog):
 
     def _pick_avatar(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
+            self, i18n.tr("选择头像"), "", i18n.tr("图片 (*.png *.jpg *.jpeg *.bmp *.webp)"))
         if not path:
             return
         try:
@@ -3929,7 +3929,8 @@ class SharedLibraryDialog(QDialog):
 
     def _choose_upload(self):
         paths, _flt = QFileDialog.getOpenFileNames(
-            self, "选择要共享的设备库", "", "设备库文件 (*.oclib *.ocdb);;所有文件 (*)")
+            self, i18n.tr("选择要共享的设备库"), "",
+            i18n.tr("设备库文件 (*.oclib *.ocdb);;所有文件 (*)"))
         if not paths:
             return
         ok_paths, too_big = [], []
@@ -4109,7 +4110,7 @@ class SharedLibraryDialog(QDialog):
             QMessageBox.information(self, "共享设备库", "只能修改自己上传的设备库名称。")
             return
         name, ok = QInputDialog.getText(
-            self, "修改库名", "新的库名（最多 60 字）：",
+            self, i18n.tr("修改库名"), i18n.tr("新的库名（最多 60 字）："),
             QLineEdit.EchoMode.Normal, str(lib.get("name") or ""))
         if not ok:
             return

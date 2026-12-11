@@ -32,6 +32,7 @@ from .gallery_ui import pick_gallery_files
 from .import_progress import run_import
 from .layout_state import remember_splitter
 from .text_format import TextFormatButtons, apply_text_format, text_format
+from .symbol_text import draw_centered_text, text_block
 from . import drawing_icons, i18n, theme
 
 
@@ -148,8 +149,7 @@ class _SymbolSlider(QSlider):
 class _PinLabelText(QGraphicsSimpleTextItem):
     """点位序号文字：可直接拖动调整位置，偏移随符号保存，图纸渲染同步生效。
 
-    偏移语义与图纸一致：lr_x = 文字中心相对点位的横向偏移，
-    lr_y = 文字底边相对点位的纵向偏移（默认在圆点上方）。
+    lr_x 和 lr_y 是文字中心相对点位的偏移。
     """
 
     def __init__(self, text, parent):
@@ -158,13 +158,26 @@ class _PinLabelText(QGraphicsSimpleTextItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
         self.setToolTip(i18n.tr("序号：拖动可调整位置（相对点位保存，图纸同步生效）"))
+        self._dragging = False
+
+    def mouseMoveEvent(self, event):
+        self._dragging = True
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+        super().mouseReleaseEvent(event)
+        if self.scene() is not None:
+            self.scene().update()
 
     def itemChange(self, change, value):
-        if self.scene() is not None and getattr(self.scene(), "_group_moving", False):
+        if getattr(self, "_positioning_label", False) or (
+                self.scene() is not None and getattr(self.scene(), "_group_moving", False)):
             return super().itemChange(change, value)
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and self.scene():
-            # 1px 步进：便于把序号拖到精确位置
-            value = QPointF(round(value.x()), round(value.y()))
+            center = self.boundingRect().center()
+            target = value + center
+            value = QPointF(round(target.x()), round(target.y())) - center
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged and self.scene():
             self.scene().mark_dirty()
         return super().itemChange(change, value)
@@ -197,7 +210,8 @@ class _PinDot(QGraphicsEllipseItem):
         self.text_item.setFont(f)
         self.text_item.setBrush(QBrush(_ink(DEFAULT_SYMBOL_TEXT_COLOR)))
         # 默认序号在圆点正上方，位置可在画布上拖动或右侧面板输入数值微调
-        self.set_label_offset(0, -self.RADIUS - 2, custom=False)
+        self.set_label_offset(0, -self.RADIUS - 2 - self.text_item.boundingRect().height() / 2,
+                              custom=False)
 
     def set_radius(self, radius):
         """调整点位圆点半径（符号级设置，图纸渲染同步）。"""
@@ -208,22 +222,25 @@ class _PinDot(QGraphicsEllipseItem):
         self._radius = r
         self.setRect(-r, -r, r * 2, r * 2)
         if not self._label_custom:
-            self.set_label_offset(0, -r - 2, custom=False)
+            self.set_label_offset(0, -r - 2 - self.text_item.boundingRect().height() / 2,
+                                  custom=False)
 
     def radius(self):
         return self._radius
 
     def label_offset(self):
-        """返回序号偏移 (lr_x, lr_y)：中心横坐标、底边纵坐标（相对点位）。"""
-        r = self.text_item.boundingRect()
-        return (round(self.text_item.pos().x() + r.width() / 2.0, 2),
-                round(self.text_item.pos().y() + r.height(), 2))
+        """返回序号中心相对点位的偏移。"""
+        center = self.text_item.pos() + self.text_item.boundingRect().center()
+        return round(center.x(), 2), round(center.y(), 2)
 
     def set_label_offset(self, lx, ly, custom=True):
-        """按中心/底边偏移摆放序号文字（与图纸渲染规则一致）。"""
+        """按中心偏移摆放序号文字。"""
         self._label_custom = bool(custom)
-        r = self.text_item.boundingRect()
-        self.text_item.setPos(float(lx) - r.width() / 2.0, float(ly) - r.height())
+        self.text_item._positioning_label = True
+        try:
+            self.text_item.setPos(QPointF(float(lx), float(ly)) - self.text_item.boundingRect().center())
+        finally:
+            self.text_item._positioning_label = False
 
     def set_show_label(self, show):
         """显示/隐藏引脚序号（图形化编辑器里删除序号即隐藏，图纸同步不显示）。
@@ -232,7 +249,7 @@ class _PinDot(QGraphicsEllipseItem):
         """
         self.show_label = bool(show)
         if self.show_label:
-            self.text_item.setText(self.label or str(self.pin_id))
+            self.set_label(self.label)
             self.text_item.setVisible(True)
         else:
             self.text_item.setVisible(False)
@@ -243,7 +260,9 @@ class _PinDot(QGraphicsEllipseItem):
         """更新引脚序号文字：设备库改号后，画布上的点位编号实时跟随。"""
         self.label = str(label or "") or str(self.pin_id)
         if self.show_label:
+            x, y = self.label_offset()
             self.text_item.setText(self.label)
+            self.set_label_offset(x, y, custom=self._label_custom)
         self.update()
 
     def set_group(self, model, color):
@@ -295,7 +314,7 @@ class _PinDot(QGraphicsEllipseItem):
         lr_x, lr_y = self.label_offset()
         return {"pin_id": self.pin_id, "x": round(self.pos().x(), 2),
                 "y": round(self.pos().y(), 2), "label": self.label,
-                "color": self._color, "lr_x": lr_x, "lr_y": lr_y,
+                "color": self._color, "lr_x": lr_x, "lr_y": lr_y, "lr_anchor": "center",
                 "show_label": bool(self.show_label)}
 
 
@@ -374,6 +393,8 @@ class _DragMixin:
             if self._drag_ctrl and self._drag_was_selected and not self._drag_moved:
                 self.setSelected(False)
             self._drag_start_pos = None
+            if self.scene() is not None:
+                self.scene().update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -570,7 +591,7 @@ class _DxfItem(_RectItem):
                     (event.pos().y()-r.y())*self._data["source_h"]/r.height())
         for text in reversed(self._data.get("texts", [])):
             inverse, valid = QTransform(*text["matrix"]).inverted()
-            if valid and QFontMetricsF(text_font(text.get("font"))).boundingRect(
+            if valid and QFontMetricsF(text_font(text)).boundingRect(
                     text["text"]).contains(inverse.map(p)):
                 value, ok = QInputDialog.getText(event.widget(), "修改 DXF 文字", "文字：",
                                                 text=text["text"])
@@ -706,6 +727,39 @@ class _TextItem(_DragMixin, QGraphicsSimpleTextItem):
         self._text = text
         self.set_formatting(formatting)
 
+    def boundingRect(self):
+        return text_block(self.font(), self.text())[0]
+
+    def shape(self):
+        path = QPainterPath()
+        path.addRect(self.boundingRect())
+        return path
+
+    def contains(self, point):
+        return self.boundingRect().contains(point)
+
+    def paint(self, painter, option, widget=None):
+        painter.setFont(self.font())
+        painter.setPen(QPen(self.brush().color()))
+        draw_centered_text(painter, QPointF(), self.text())
+        if self.isSelected():
+            painter.setPen(QPen(QColor("#78909c"), 0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.boundingRect())
+
+    def center_legacy_position(self):
+        bounds = self.boundingRect()
+        center = self.mapToParent(QPointF(bounds.width() / 2, bounds.height() / 2))
+        scene = self.scene()
+        moving = getattr(scene, "_group_moving", False)
+        if scene is not None:
+            scene._group_moving = True
+        try:
+            self.setPos(center)
+        finally:
+            if scene is not None:
+                scene._group_moving = moving
+
     def set_formatting(self, formatting):
         self.formatting = text_format(formatting)
         self.setFont(apply_text_format(self.font(), self.formatting))
@@ -723,7 +777,8 @@ class _TextItem(_DragMixin, QGraphicsSimpleTextItem):
 
     def to_dict(self):
         d = {"type": "text", "text": self._text, "x": round(self.pos().x(), 2),
-             "y": round(self.pos().y(), 2), "stroke": self._stroke, "size": self._size}
+             "y": round(self.pos().y(), 2), "stroke": self._stroke, "size": self._size,
+             "anchor": "center"}
         d.update({key: value for key, value in self.formatting.items() if value})
         d.update(_rot_dict(self))
         return d
@@ -740,10 +795,11 @@ class _PinLabelItem(_TextItem):
     """
 
     def __init__(self, preview_text, x, y, stroke=DEFAULT_SYMBOL_TEXT_COLOR, size=7.5,
-                 rotation=0.0, scope="pin", *, formatting=None):
+                 rotation=0.0, scope="pin", *, formatting=None, legacy_anchor=False):
         super().__init__(preview_text or "1", x, y, stroke, size, formatting=formatting)
         self.template_text = preview_text or "{pin}"
         self._scope = "part" if scope == "part" else "pin"
+        self._legacy_anchor = legacy_anchor
         self.setRotation(float(rotation or 0))
         self.setToolTip(i18n.tr(
             "说明文字：双击改内容（支持 {name}零部件名称 {element}元件名称 "
@@ -770,6 +826,9 @@ class _PinLabelItem(_TextItem):
         text = w._label_preview(self.template_text) if w is not None \
             else self.template_text
         self.setText(text if str(text).strip() else self.template_text)
+        if self._legacy_anchor:
+            self._legacy_anchor = False
+            self.center_legacy_position()
 
     def mouseDoubleClickEvent(self, event):
         editor = self._editor_dialog()
@@ -1027,6 +1086,8 @@ def _shape_item_from_dict(s):
         elif isinstance(it, _PixmapItem):
             it.setOffset(it.pos() - QPointF(px, py))
         it.setPos(px, py)
+    if isinstance(it, _TextItem) and s.get("anchor") != "center":
+        it.center_legacy_position()
     return it
 
 
@@ -1118,6 +1179,8 @@ class _FrameItem(QGraphicsRectItem):
 class _SymbolScene(QGraphicsScene):
     """符号画布：绘制图形，引脚点位由插头引脚自动生成并可拖动。"""
 
+    shape_drawn = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         # PySide 的 selectedItems() / 事件派发可能改变 Python 图元的所有权。
@@ -1179,6 +1242,15 @@ class _SymbolScene(QGraphicsScene):
     def drawForeground(self, painter, rect):
         """两点直线的橡皮筋预览与水平/竖直引导虚线。"""
         super().drawForeground(painter, rect)
+        grabbed = self.mouseGrabberItem()
+        moving = getattr(grabbed, "_drag_start_pos", None)
+        if moving and getattr(grabbed, "_drag_moved", False):
+            self._draw_text_centers(painter, (item for item, _start in moving))
+        if isinstance(grabbed, _PinLabelText) and grabbed._dragging:
+            self._draw_text_centers(painter, (grabbed,))
+        for view in self.views():
+            if getattr(view, "_group_start", None) and view._group_moved:
+                self._draw_text_centers(painter, (item for item, _pos, _bounds in view._group_start))
         if self.mode == "line2" and self._l2_start is not None and self._l2_hover is not None:
             s, e = self._l2_start, self._l2_hover
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1194,6 +1266,18 @@ class _SymbolScene(QGraphicsScene):
             painter.setPen(QPen(QColor("#1565c0"), 1.0))
             painter.drawEllipse(s, 2.5, 2.5)
             painter.drawEllipse(e, 2.5, 2.5)
+
+    @staticmethod
+    def _draw_text_centers(painter, items):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f57c00"))
+        radius = 2.0  # 与端子点大小 2 使用相同的画布半径
+        for item in items:
+            if isinstance(item, (_TextItem, _PinLabelText)):
+                painter.drawEllipse(item.mapToScene(item.boundingRect().center()), radius, radius)
+        painter.restore()
 
     # ---------- 状态 ----------
     def set_mode(self, mode):
@@ -1328,6 +1412,9 @@ class _SymbolScene(QGraphicsScene):
             self._cursor_ghost = None
             self._start = None
             self.mark_dirty()
+            self.shape_drawn.emit()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
@@ -1514,8 +1601,10 @@ class _SymbolScene(QGraphicsScene):
                 # 序号偏移（旧数据无此字段时保持默认：序号在圆点上方）
                 lr_x = p.get("lr_x")
                 lr_y = p.get("lr_y")
-                it.set_label_offset(0.0 if lr_x is None else float(lr_x),
-                                    -9.0 if lr_y is None else float(lr_y))
+                center_y = -9.0 if lr_y is None else float(lr_y)
+                if p.get("lr_anchor") != "center":
+                    center_y -= it.text_item.boundingRect().height() / 2
+                it.set_label_offset(0.0 if lr_x is None else float(lr_x), center_y)
             if p.get("show_label") is False:
                 it.set_show_label(False)      # 序号已在编辑器里删除（隐藏）
             self.addItem(it)
@@ -1529,7 +1618,8 @@ class _SymbolScene(QGraphicsScene):
                                    l.get("text") or l.get("preview") or "{pin}"),
                                l.get("x", 0), l.get("y", 0),
                                l.get("stroke") or DEFAULT_SYMBOL_TEXT_COLOR, l.get("size", 7.5),
-                               l.get("rotation", 0), l.get("scope", "pin"), formatting=l)
+                               l.get("rotation", 0), l.get("scope", "pin"), formatting=l,
+                               legacy_anchor=l.get("anchor") != "center")
             self.addItem(it)
         # 交叉引用说明：旧符号没有该字段时按空处理（不建说明框、不报错）
         _w = float(symbol.get("w", 140) or 140)
@@ -1937,6 +2027,7 @@ class _SymbolView(QGraphicsView):
                 self._group_toggle.setSelected(False)
             self._group_start = None
             self._group_toggle = None
+            self.scene().update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -2291,6 +2382,7 @@ class SymbolEditorDialog(QDialog):
         b_select = _tool_btn("select", i18n.tr("选择（Esc）"), True)
         b_select.setChecked(True)
         b_select.clicked.connect(lambda: self._switch_tool("select", b_select))
+        self.scene.shape_drawn.connect(lambda: self._switch_tool("select", b_select))
 
         b_rect = _tool_btn("rect", i18n.tr("矩形：在画布拖出方框"), True)
         b_rect.clicked.connect(lambda: self._switch_tool("rect", b_rect))
@@ -2343,16 +2435,19 @@ class SymbolEditorDialog(QDialog):
         self.b_copy.setEnabled(False)
         self.b_paste.setEnabled(False)
 
-        # 统一图形：仅单点位模式（每个引脚一张画布）可用；可选统一当前插头或全部插头
+        # 统一图形仅在每个引脚独立编辑时可用。
         b_apply = None
         if self._pin_mode:
             b_apply = _tool_btn(
-                "apply", i18n.tr("统一图形：可统一当前插头或全部插头"), split_menu=True)
+                "apply", i18n.tr("统一图形：可统一当前、指定或全部插头"), split_menu=True)
             # 带下拉菜单的按钮需要更宽的点击区，否则右侧小三角会压到图标上
             b_apply.setFixedSize(46, 28)
             apply_menu = QMenu(b_apply)
             apply_menu.addAction(i18n.tr("统一当前插头"),
                                  lambda: self._apply_to_group_pins("plug"))
+            if len(self._pin_group_list()) > 1:
+                target_menu = apply_menu.addMenu(i18n.tr("统一指定插头"))
+                target_menu.aboutToShow.connect(lambda: self._populate_unify_targets(target_menu))
             apply_menu.addAction(i18n.tr("统一全部插头"),
                                  lambda: self._apply_to_group_pins("all"))
             b_apply.setMenu(apply_menu)
@@ -2401,6 +2496,7 @@ class SymbolEditorDialog(QDialog):
         self.prop_form.setContentsMargins(10, 10, 10, 10)
         self.prop_form.setHorizontalSpacing(10)
         self.prop_form.setVerticalSpacing(8)
+        self.prop_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._prop_spins = {}      # 字段名 -> QDoubleSpinBox
         self._prop_sliders = {}    # 字段名 -> QSlider（数字右侧拖动调节）
         self._prop_labels = {}     # 字段名 -> QLabel
@@ -2417,18 +2513,19 @@ class SymbolEditorDialog(QDialog):
         self.pin_list.itemClicked.connect(self._select_pin_from_list)
         self.pin_list_label = QLabel(i18n.tr(
             "引脚点位（由插头引脚生成，只读；点击可在画布上选中对应引脚）:"))
+        self.pin_list_label.setWordWrap(True)
 
         self.w_spin = _SymbolSpinBox()
         self.w_spin.setRange(20, 800)
         self.w_spin.setSingleStep(0.1)
         self.w_spin.setValue(default_w)
-        self.w_spin.setFixedWidth(78)
+        self.w_spin.setFixedWidth(74)
 
         self.h_spin = _SymbolSpinBox()
         self.h_spin.setRange(20, 800)
         self.h_spin.setSingleStep(0.1)
         self.h_spin.setValue(default_h)
-        self.h_spin.setFixedWidth(78)
+        self.h_spin.setFixedWidth(74)
         # 虚线框（符号占位范围）大小随输入实时更新
         self.w_spin.valueChanged.connect(self._on_frame_size_changed)
         self.h_spin.valueChanged.connect(self._on_frame_size_changed)
@@ -2453,7 +2550,7 @@ class SymbolEditorDialog(QDialog):
         right = QWidget()
         right.setObjectName("propPanel")
         rv = QVBoxLayout(right)
-        rv.setContentsMargins(12, 10, 12, 12)    # 与画布一样留出边距，控件不再贴边
+        rv.setContentsMargins(4, 10, 4, 12)
         rv.setSpacing(10)
         rv.addWidget(self.prop_box)
         # 尺寸设置并入同一分组，避免零散两行散落在属性面板下方
@@ -2462,6 +2559,7 @@ class SymbolEditorDialog(QDialog):
         sform.setContentsMargins(10, 10, 10, 10)
         sform.setHorizontalSpacing(10)
         sform.setVerticalSpacing(8)
+        sform.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         size_row = QWidget()
         srow = QHBoxLayout(size_row)
         srow.setContentsMargins(0, 0, 0, 0)
@@ -2489,7 +2587,11 @@ class SymbolEditorDialog(QDialog):
             box_prev = QGroupBox(i18n.tr("模板预览"))
             pform = QFormLayout(box_prev)
             pform.setContentsMargins(10, 10, 10, 10)
+            pform.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
             self.preview_combo = QComboBox()
+            self.preview_combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.preview_combo.setMinimumContentsLength(12)
             for p in self._preview_plugs:
                 self.preview_combo.addItem(i18n.trf(
                     "{model}（{count} 针）",
@@ -2964,8 +3066,9 @@ class SymbolEditorDialog(QDialog):
             else:
                 names = {"dxf": "DXF 图形（双击文字可修改）", "rect": "矩形", "ellipse": "椭圆", "line": "直线",
                          "text": "文字", "image": "图片", "pin": "引脚"}
-                self.prop_form.addRow(QLabel(i18n.trf(
-                    "类型：{kind}", kind=i18n.tr(names[kind]))))
+                title = QLabel(i18n.trf("类型：{kind}", kind=i18n.tr(names[kind])))
+                title.setWordWrap(True)
+                self.prop_form.addRow(title)
                 for fkey, flabel in fields:
                     sp = _SymbolSpinBox()
                     sp.setRange(-2000, 2000)
@@ -2994,11 +3097,15 @@ class SymbolEditorDialog(QDialog):
                     sp.setFixedWidth(78)
                     h.addWidget(sp)
                     h.addWidget(sl, 1)
-                    self.prop_form.addRow(i18n.tr(flabel), holder)
+                    label = QLabel(i18n.tr(flabel))
+                    label.setWordWrap(True)
+                    self.prop_form.addRow(label, holder)
                 if kind == "text":
                     self._prop_text_format = TextFormatButtons(item.formatting)
                     self._prop_text_format.changed.connect(self._apply_text_format)
-                    self.prop_form.addRow(i18n.tr("文字格式"), self._prop_text_format)
+                    label = QLabel(i18n.tr("文字格式"))
+                    label.setWordWrap(True)
+                    self.prop_form.addRow(label, self._prop_text_format)
                 # 颜色编辑：整行宽度放色块（标题行 + 色块网格），不再挤在半栏里
                 if kind in ("rect", "ellipse", "line", "text", "dxf"):
                     self.prop_form.addRow(self._section_label(i18n.tr("线条色")))
@@ -3424,7 +3531,7 @@ class SymbolEditorDialog(QDialog):
                     item = _PinLabelItem(data.get("text", ""), data.get("x",0), data.get("y",0),
                                          data.get("stroke") or DEFAULT_SYMBOL_TEXT_COLOR, data.get("size",7.5),
                                          data.get("rotation",0), data.get("scope","pin"),
-                                         formatting=data)
+                                         formatting=data, legacy_anchor=data.get("anchor") != "center")
                 else:
                     item = _shape_item_from_dict(data)
                 if item is not None:
@@ -3964,8 +4071,16 @@ class SymbolEditorDialog(QDialog):
         self.scene.mark_dirty()
         self._sync_pin_list()
 
-    def _apply_to_group_pins(self, scope="plug"):
-        """统一图形：把当前点位的全部内容应用到当前插头 / 全部插头的其它引脚。
+    def _populate_unify_targets(self, menu):
+        menu.clear()
+        current = self.tab_bar.currentIndex()
+        for index, (_model, pins) in enumerate(self._pin_group_list()):
+            if index != current and any(f"pin:{pid}" in self._tab_data for pid, _label in pins):
+                menu.addAction(self.tab_bar.tabText(index), lambda _checked=False, i=index:
+                               self._apply_to_group_pins(target_group=i))
+
+    def _apply_to_group_pins(self, scope="plug", *, target_group=None):
+        """把当前点位的全部内容应用到当前、指定或全部插头的目标引脚。
 
         不只同步图形（shapes）与画布尺寸，说明文字（新增/删除）和点位属性
         （位置、颜色、序号偏移、序号显隐）也一起同步；各引脚自己的 pin_id 与引脚名保留，
@@ -3974,7 +4089,10 @@ class SymbolEditorDialog(QDialog):
         if not (self._pin_mode and self._cur_key and self._cur_key.startswith("pin:")):
             return
         groups = self._pin_group_list()
-        if scope == "all":
+        if target_group is not None:
+            targets = groups[target_group][1]
+            scope_text = i18n.trf("插头 {plug}", plug=self.tab_bar.tabText(target_group))
+        elif scope == "all":
             targets = [pair for _m, grp in groups for pair in grp]
             scope_text = i18n.trf("全部 {n} 个插头", n=len(groups))
         else:
@@ -3988,7 +4106,7 @@ class SymbolEditorDialog(QDialog):
             return
         if QMessageBox.question(
                 self, i18n.tr("统一图形"),
-                i18n.trf("将把当前点位的图形、说明与点位属性覆盖到{scope}的其余 "
+                i18n.trf("将把当前点位的图形、说明与点位属性覆盖到{scope}的 "
                          "{n} 个引脚。\n此操作会替换这些引脚已有的图形与说明，是否继续？",
                          scope=scope_text, n=len(others)),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -3998,7 +4116,7 @@ class SymbolEditorDialog(QDialog):
         self._tab_data[self._cur_key] = cur
         cur_pins = [p for p in (cur.get("pins") or []) if isinstance(p, dict)]
         cur_base = cur_pins[0] if cur_pins else {}
-        sync_fields = ("x", "y", "color", "lr_x", "lr_y", "show_label")
+        sync_fields = ("x", "y", "color", "lr_x", "lr_y", "lr_anchor", "show_label")
         for pid, lb in targets:
             key = f"pin:{pid}"
             if key == self._cur_key or key not in self._tab_data:
@@ -4030,6 +4148,8 @@ class SymbolEditorDialog(QDialog):
         self.scene.mark_dirty()
         # 统一后把视图重新居中，避免图形偏在画布一角
         self._fit_view()
+        if self._embedded:
+            self.request_save()
 
     def _pin_meta_of(self, pid):
         """取某引脚的雷丁、定义和备注，兼容整数和字符串引脚 ID。"""

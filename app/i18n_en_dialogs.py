@@ -23,6 +23,7 @@ EN_MAP = {
     "选择颜色…": "Choose Color…",
     "点位:": "Connection Point:",
     "点位备注:": "Point Remark:",
+    "插头备注:": "Connector Remark:",
     "点位备注": "Point Remark",
     "点位备注（元件列表）": "Point Remark (Component List)",
     "元件类型:": "Part Category:",
@@ -188,6 +189,10 @@ EN_MAP = {
     # ---------- 附件 ----------
     "选择附件（手册 PDF 等）": "Select Attachment (manual PDF, etc.)",
     "导出附件": "Export Attachment",
+    "重命名附件": "Rename Attachment",
+    "新文件名（可省略原扩展名）：": "New filename (original extension is optional):",
+    "请输入有效的附件文件名。": "Enter a valid attachment filename.",
+    "此文件名由程序保留。": "This filename is reserved by the application.",
     "打开附件": "Open Attachment",
     "无法打开附件：{err}": "Cannot open attachment: {err}",
     "点击左侧附件查看预览。": "Select an attachment on the left to preview it.",
@@ -218,9 +223,10 @@ EN_MAP = {
         "Import Graphic: supports PNG/JPG/BMP/GIF/WEBP/SVG images and DXF lines",
     "旋转 90°：把选中的图形/说明绕自身中心旋转":
         "Rotate 90°: rotate the selected shapes/labels around their own center",
-    "统一图形：可统一当前插头或全部插头":
-        "Unify Shapes: apply to the current connector or all connectors",
+    "统一图形：可统一当前、指定或全部插头":
+        "Unify Shapes: apply to the current connector, a chosen connector, or all connectors",
     "统一当前插头": "Unify Current Connector",
+    "统一指定插头": "Unify Chosen Connector",
     "统一全部插头": "Unify All Connectors",
     "删除所选（Del）：图形/说明直接删除；引脚序号隐藏（引脚保留）":
         "Delete Selected (Del): shapes/labels are deleted; pin numbers are hidden (pins kept)",
@@ -334,9 +340,10 @@ EN_MAP = {
     "没有其他点位可统一。": "There are no other pin points to unify.",
     "全部 {n} 个插头": "all {n} connectors",
     "当前插头": "the current connector",
-    "将把当前点位的图形、说明与点位属性覆盖到{scope}的其余 {n} 个引脚。\n"
+    "插头 {plug}": "connector {plug}",
+    "将把当前点位的图形、说明与点位属性覆盖到{scope}的 {n} 个引脚。\n"
     "此操作会替换这些引脚已有的图形与说明，是否继续？":
-        "The current pin's shapes, labels and pin properties will be copied to the other "
+        "The current pin's shapes, labels and pin properties will be copied to "
         "{n} pins of {scope}.\nThis replaces the existing shapes and labels of those pins. Continue?",
     "已把当前图形、说明与点位属性统一到{scope}其余 {n} 个引脚":
         "Applied the current shapes, labels and pin properties to the other {n} pins of {scope}",

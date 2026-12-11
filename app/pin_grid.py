@@ -11,12 +11,13 @@ class _PinChip(QLabel):
     """元件列表中的图形化点位：可拖到图纸，单击进入放置，双击定位/放置。"""
 
     def __init__(self, text, payload, placed, tooltip, activated, clicked=None,
-                 located=None, parent=None, *, drag_mime=None):
+                 located=None, parent=None, *, drag_mime=None, menu_actions=None):
         super().__init__(text, parent)
         self._payload = payload
         self._activated = activated
         self._clicked = clicked
         self._located = located
+        self._menu_actions = menu_actions
         self._placed = bool(placed)
         self._press = None
         self._drag_mime = drag_mime
@@ -106,13 +107,14 @@ class _PinChip(QLabel):
         super().mouseDoubleClickEvent(event)
 
     def _show_menu(self, pos):
-        """已放置（绿色）点位右键：转到该点位在图纸上的实际位置。"""
-        if not self._placed or self._located is None:
-            return
+        """显示点位操作，已放置的点位还可定位。"""
         menu = QMenu(self)
-        act = menu.addAction(i18n.tr("转到位置"))
-        if menu.exec(self.mapToGlobal(pos)) is act:
-            self._located(self._payload)
+        if self._placed and self._located is not None:
+            menu.addAction(i18n.tr("转到位置"), lambda: self._located(self._payload))
+        if self._menu_actions is not None:
+            self._menu_actions(menu, self._payload, self._placed)
+        if not menu.isEmpty():
+            menu.exec(self.mapToGlobal(pos))
 
 
 class PinPointGrid(QWidget):
@@ -124,13 +126,15 @@ class PinPointGrid(QWidget):
     _BOTTOM = 4
     _RIGHT = 2
 
-    def __init__(self, points, activated=None, clicked=None, located=None, parent=None, *, drag_mime=None):
+    def __init__(self, points, activated=None, clicked=None, located=None, parent=None, *,
+                 drag_mime=None, menu_actions=None):
         super().__init__(parent)
         self.chips = []
         self._columns = 0
         for pt in points:
             chip = _PinChip(pt["text"], pt["payload"], pt.get("placed", False),
-                            pt.get("tooltip", ""), activated, clicked, located, self, drag_mime=drag_mime)
+                            pt.get("tooltip", ""), activated, clicked, located, self,
+                            drag_mime=drag_mime, menu_actions=menu_actions)
             self.chips.append(chip)
 
     def minimum_grid_width(self):

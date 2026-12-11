@@ -28,13 +28,13 @@ EN_MAP = {
         "{renamed} existing designations renumbered (prefix {prefix})",
     # ---------- 端子放置 ----------
     "下一个：{hint}": "Next: {hint}",
-    "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置，Esc 退出":
+    "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置":
         "{title}: selected “{name}”, {remaining} points remaining; "
-        "click the drawing to place, Esc to exit",
-    "已选点位 “{label}”：点击图纸放置；Esc 取消":
-        "Point “{label}” selected: click the drawing to place; Esc to cancel",
-    "放置 {what}：在画布点击放置；右键 / Esc 取消":
-        "Place {what}: click the canvas to place; right-click / Esc to cancel",
+        "click the drawing to place",
+    "已选点位 “{label}”：点击图纸放置":
+        "Point “{label}” selected: click the drawing to place",
+    "放置 {what}：在画布点击放置；右键取消":
+        "Place {what}: click the canvas to place; right-click to cancel",
     "已放置引脚 {pin}": "Pin {pin} placed",
     "已放置插头 “{plug}”": "Connector “{plug}” placed",
     "已放置 “{name}”（{mounting}）": "“{name}” placed ({mounting})",

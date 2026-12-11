@@ -3,12 +3,17 @@ from copy import deepcopy
 import uuid
 
 
-def clone_wires(entries, dx, dy, create_net):
-    valid = [entry for entry in entries if len(entry.get("points") or [])>=2]
+def clone_wires(entries, dx, dy, create_net, *, element_ids=()):
+    entry_ids = {entry["wire"].get("uid") for entry in entries if entry.get("wire")}
+    valid = [entry for entry in entries if len(entry.get("points") or []) >= 2
+             or (entry.get("points") and (wire := entry.get("wire") or {}).get("aux_base")
+                 and wire["aux_base"].get("uid") in entry_ids
+                 and (wire.get("a") or {}).get("el") in element_ids)]
     sources = [(entry, str((entry.get("wire") or {}).get("uid") or uuid.uuid4().hex))
                for entry in valid]
     uid_map = {source:uuid.uuid4().hex for _entry,source in sources}
     nets = {}
+    break_groups = {}
     result = []
     def point(value):
         return [round(float(value[0])+dx, 1), round(float(value[1])+dy, 1)]
@@ -19,10 +24,20 @@ def clone_wires(entries, dx, dy, create_net):
         if net_key is None:net_key = ("unassigned",original_uid)
         if net_key not in nets:nets[net_key] = create_net()
         data["net_id"] = nets[net_key]
-        data["a"] = data["b"] = None
-        data["points"] = [point(p) for p in entry["points"]]
+        for end in ("a", "b"):
+            if (data.get(end) or {}).get("el") not in element_ids:
+                data[end] = None
+        points = entry["points"]
+        # A zero-length auxiliary uses its sole point as the host anchor.
+        if len(points) >= 2:
+            points = points[int(bool(data.get("a"))):-1 if data.get("b") else None]
+        data["points"] = [point(p) for p in points]
         data.pop("_geom",None)
         data.pop("pin_detached",None)
+        if groups := data.get("break_junction_ends"):
+            data["break_junction_ends"] = {
+                end: break_groups.setdefault(group, uuid.uuid4().hex) for end, group in groups.items()
+            }
         data["locked"] = False
         links = {key:uid_map[str(value)] for key,value in (data.get("end_conn") or {}).items()
                  if str(value) in uid_map}

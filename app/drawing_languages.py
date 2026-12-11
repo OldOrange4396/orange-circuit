@@ -233,7 +233,7 @@ class DrawingLanguages:
                         wire_map = HarnessWindow._wire_map_for_components(components)
                     add("harness", title, *(header for field, header in enumerate(_CardTable.HEADERS)
                                            if field != _CardTable.WIRE_NUMBER_COLUMN))
-                    for _, _, width, color, _ in _connector_rows(
+                    for _, _, width, color, _, _ in _connector_rows(
                             card.get("part_id"), card.get("connector_id"), pins, wire_map):
                         add("harness", width, color)
             for item in sheet.get("texts") or []:

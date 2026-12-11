@@ -30,14 +30,20 @@ def fixed_category(category, path=""):
     return category == FIXED_CABINET_CATEGORY and not path
 
 
+def category_deletion_protected(category, path=""):
+    return not path and (category == "terminal" or fixed_category(category))
+
+
 def names_for(category, source, *, path=""):
     if fixed_category(category, path):
         return {"zh": FIXED_CABINET_LABEL,
                 "en": i18n.EN_MAP.get(FIXED_CABINET_LABEL, "Cabinet")}
     stored = _names().get(category, {}).get(path)
-    if stored is not None:
-        return {lang: stored.get(lang, "") for lang in LANGUAGES}
-    return {"zh": source, "en": i18n.EN_MAP.get(source, "")}
+    if stored is None:
+        stored = {"zh": source}
+    zh = stored.get("zh", "")
+    en = stored.get("en") or i18n.EN_MAP.get(zh or source, "")
+    return {"zh": zh, "en": en}
 
 
 def label(category, source, *, path="", language=None):

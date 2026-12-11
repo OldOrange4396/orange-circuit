@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QProgressBar, QPushButton, QScrollArea, QSplitter,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from . import theme
+from . import i18n, theme
 from .gallery import (TYPE_LABELS, gallery, human_size, thumbnail_bytes,
                       is_gallery_file, type_of_name)
 from .gallery_ui import pick_gallery_files
@@ -900,7 +900,8 @@ class OnlineGalleryDialog(QDialog):
         if not pack or not self.client:
             return
         if not self._user:
-            QMessageBox.information(self, "共享图库（在线）", "请先登录后再评价图库。")
+            QMessageBox.information(
+                self, i18n.tr("共享图库（在线）"), i18n.tr("请先登录后再评价图库。"))
             return
         lid = str(pack.get("id") or "")
         current = int(pack.get("my_vote") or 0)
@@ -1729,7 +1730,7 @@ class OnlineGalleryDialog(QDialog):
         reason = ""
         if action == "reject":
             reason, ok = QInputDialog.getText(
-                self, "审核图库", "拒绝原因（必填）：")
+                self, i18n.tr("审核图库"), i18n.tr("拒绝原因（必填）："))
             if not ok:
                 return
             reason = reason.strip()

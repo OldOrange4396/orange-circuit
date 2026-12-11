@@ -7,7 +7,7 @@ NUM_DEFAULTS = {
     "table_w": 470,        # 表格块默认宽
     "table_h": 0,          # 表格块默认高（0 = 按内容自动，不拉伸行高）
     "table_cols": 4,       # 表格列数（按列均衡分配引脚，任意 1..N）
-    "pair_limit": 260,     # 图片块与表格块中心最大距离
+    "pair_limit": 260,     # 图片块与表格块边缘之间的最大空隙
     "pair_gap": 8,         # 图片块与表格块之间的初始间距（像素）
     "label_max_dist": 160,  # 标注文字框中心到目标点的最大距离（px，约 40mm）
     "len_label_max_dist": 240,  # 线长标注可拖动最大距离（px，约 60mm）
@@ -263,7 +263,6 @@ HARNESS_ACTIONS = (
     ("select", "选择模式", ""),
     ("draw", "电缆绘制", "D"),
     ("ortho", "正交模式", ""),
-    ("length", "分段长度", ""),
     ("note", "线束备注", ""),
     ("conn_note", "连接点标注", ""),
     ("delete", "删除选中", "Del"),

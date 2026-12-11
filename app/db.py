@@ -4,6 +4,7 @@
 """
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,121 @@ import time
 from uuid import uuid4
 
 from . import category_presentation, i18n
+
+
+def single_pin_instance(element):
+    shown = element.get("pins_shown")
+    if isinstance(shown, str):
+        try:
+            shown = json.loads(shown)
+        except ValueError:
+            return False
+    return isinstance(shown, (list, tuple)) and len(shown) == 1
+
+
+def wire_pin_removal_updates(wires, removed, points, *, removed_pins=None):
+    """Detach deleted pins and keep the surviving legs of each single-pin junction."""
+    removed_pins = removed_pins or {}
+    if not removed and not any(removed_pins.values()):
+        return {}
+    by_uid = {wire["uid"]: wire for wire in wires}
+    geometries = {uid: wire.get("_geom") or wire.get("points") or []
+                  for uid, wire in by_uid.items()}
+    updates, groups = {}, {}
+
+    def near(a, b, tolerance=0.8):
+        return math.hypot(a[0] - b[0], a[1] - b[1]) <= tolerance
+
+    def broken(wire, point):
+        for mark in wire.get("break_marks") or ():
+            try:
+                if near((float(mark[0]), float(mark[1])), point, 1.5):
+                    return True
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+        return False
+
+    def connect(uid, end, host):
+        data = updates.setdefault(uid, dict(by_uid[uid]))
+        connection = data.get("end_conn")
+        data["end_conn"] = {**(connection if isinstance(connection, dict) else {}), end: host}
+
+    for uid, wire in by_uid.items():
+        ends = {end: ref for end in ("a", "b") if (ref := wire.get(end))
+                and (ref.get("el") in removed or ref.get("pin") in removed_pins.get(ref.get("el"), ()))}
+        if not ends:
+            continue
+        base = wire.get("aux_base")
+        path = geometries[uid]
+        if base:
+            updates[uid] = None
+        else:
+            data = updates[uid] = dict(wire)
+            if path:
+                start = int("a" not in ends and bool(wire.get("a")) and bool(wire.get("_geom")))
+                stop = -1 if "b" not in ends and wire.get("b") and wire.get("_geom") else None
+                data["points"] = path[start:stop]
+            for end in ends:
+                data[end] = None
+            if removed_pins:
+                detached = set(data.get("pin_detached") or ())
+                detached.update(end for end, ref in ends.items()
+                                if ref.get("pin") in removed_pins.get(ref.get("el"), ()))
+                if detached:
+                    data["pin_detached"] = sorted(detached)
+            for field in ("end_conn", "end_conn_pos"):
+                if isinstance(data.get(field), dict):
+                    data[field] = {end: value for end, value in data[field].items() if end not in ends}
+        # 普通引脚只解除引用；单点位上共享同一引脚的线端才是原有接点。
+        if not wire.get("_geom"):
+            continue
+        for end, ref in ends.items():
+            contact = path[0 if end == "a" else -1]
+            if (ref["el"] in points and end not in (wire.get("pin_detached") or ())
+                    and not broken(wire, contact)):
+                groups.setdefault((ref["el"], ref.get("pin")), []).append((uid, end, contact))
+
+    for group in groups.values():
+        legs = {}
+        for uid, end, point in group:
+            if not near(point, group[0][2]):
+                continue
+            original = by_uid[uid]
+            base = original.get("aux_base")
+            if not base:
+                if len(geometries[uid]) >= 2:
+                    legs[uid] = (end, None)
+                continue
+            host_uid = base.get("uid")
+            host_path = geometries.get(host_uid, [])
+            if (end != "a" or len(host_path) < 2 or host_uid == uid
+                    or (host_uid in updates and updates[host_uid] is None)):
+                continue
+            anchor = geometries[uid][-1]
+            if broken(original, anchor) or broken(by_uid[host_uid], anchor):
+                continue
+            if near(point, anchor):
+                host = updates.get(host_uid) or by_uid[host_uid]
+                host_end = next((k for k, p in zip(("a", "b"), (host_path[0], host_path[-1]))
+                                 if near(p, point) and not host.get(k)), None)
+                legs.setdefault(host_uid, (host_end, None))
+            else:
+                legs[uid] = (end, host_uid)
+        if len(legs) < 2:
+            continue
+        interior = next((uid for uid, (end, _) in legs.items() if end is None), None)
+        root = interior if interior is not None else next(iter(legs))
+        for uid, (end, host) in legs.items():
+            if end is None:
+                continue
+            if host is not None:
+                data = updates[uid] = dict(by_uid[uid], a=None, points=geometries[uid])
+                data.pop("aux_base", None)
+                data.pop("aux_connect", None)
+                data["end_conn"] = {"b": host}
+            peer = root if uid != root else next(other for other in legs if other != uid)
+            connect(uid, end, peer)
+    return updates
 
 
 def terminal_sequence(connector, fallback="1"):
@@ -254,6 +370,14 @@ def uses_pin_level_symbols(device):
 
 def supports_point_remarks(device):
     return device.get("category") == "cabinet" or uses_pin_level_symbols(device)
+
+
+def supports_connector_remarks(device):
+    return resolve_variant(device.get("category"), device.get("symbol_variant")) in ("split", "multipage")
+
+
+def connector_remark_key(connector_id):
+    return point_remark_key(connector_id, "")
 
 
 def point_remark_key(connector_id, pin_id):
@@ -535,6 +659,7 @@ class Database:
         self._restore_project_devices()
         self._load_custom_categories()
         self._migrate_cabinets()
+        self._ensure_default_page_dividers()
         self._migrate_project_parts()
         # 注：零部件必须归属真实柜子记录；旧工程遗留的无归属零部件在此归档
         self.migrate_orphan_parts()
@@ -616,7 +741,8 @@ class Database:
             f"SELECT DISTINCT category FROM {schema}.devices")}
         # 旧工程仍在使用已从公共分类清单删除的类型时，保留该工程中的显示和分类。
         visible = {key: label for key, label in merged.items()
-                   if key and label and (key not in deleted or key in used)}
+                   if key and label and (key not in deleted or key in used
+                                         or category_presentation.category_deletion_protected(key))}
         visible[category_presentation.FIXED_CABINET_CATEGORY] = category_presentation.FIXED_CABINET_LABEL
         for key in sorted(used - visible.keys()):
             if key:
@@ -714,8 +840,10 @@ class Database:
 
     def delete_category(self, key):
         """删除空主类型及其子类型清单，保留所有设备记录。"""
-        if category_presentation.fixed_category(key):
-            raise ValueError(i18n.tr("柜子是固定类型，不能重命名或删除。"))
+        if category_presentation.category_deletion_protected(key):
+            message = ("柜子是固定类型，不能重命名或删除。" if category_presentation.fixed_category(key)
+                       else "端子是内置类型，不能删除。")
+            raise ValueError(i18n.tr(message))
         with self.conn:
             for schema in ("main", "glib"):
                 if self.conn.execute(f"SELECT 1 FROM {schema}.devices WHERE category=? LIMIT 1",
@@ -1338,6 +1466,19 @@ class Database:
 
         return visit(value)
 
+    @staticmethod
+    def inherited_pin_symbol(symbols, source_pin_id, pin_id, label):
+        """复制多页符号首个点位的图形，并把引脚引用改为目标点位。"""
+        source = symbols.get(str(source_pin_id), symbols.get(source_pin_id))
+        if not isinstance(source, dict) or not isinstance(source.get("shapes"), list):
+            return None
+        refs = {"devices": {}, "connectors": {}, "pins": {source_pin_id: pin_id},
+                "attachments": {}}
+        symbol = Database._remap_snapshot_refs(source, refs)
+        for point in symbol.get("pins") or []:
+            point.update(pin_id=pin_id, label=label)
+        return symbol
+
     def _restore_project_devices(self):
         """本地通用库无法解析原引用时，复制设备到项目库并迁移引用。"""
         referenced = self._project_device_ids()
@@ -1590,6 +1731,7 @@ class Database:
         self.conn.commit()
         self._ensure_cabinet_assets(cabinet_id)
         self._ensure_cabinet_device(cabinet_id, device_id=device_id)
+        self._ensure_default_page_dividers()
         self._save_cabinet_annotations(cabinet_id, remark, pin_remarks, text_color)
         return cabinet_id
 
@@ -1860,6 +2002,41 @@ class Database:
             (part_id,)).fetchone()
         return dict(row) if row else None
 
+    def project_part_siblings(self, part_id):
+        """返回同柜、同安装位置、同文件夹的元件 ID，按列表顺序排列。"""
+        part = self.conn.execute(
+            "SELECT cabinet_id, mounting FROM project_parts WHERE id=?", (part_id,)).fetchone()
+        if part is None:
+            return []
+        rows = self.conn.execute(
+            "SELECT p.id, f.id AS folder_id FROM project_parts p "
+            "LEFT JOIN folders f ON f.id = p.part_folder_id AND f.kind = 'part' "
+            "AND f.cabinet_id IS p.cabinet_id AND f.mounting IS p.mounting "
+            "WHERE p.cabinet_id IS ? AND p.mounting IS ? "
+            "AND NOT (p.kind IS 'cabinet' AND p.link_cabinet_id IS p.cabinet_id) "
+            "ORDER BY p.sort_order, p.id", (part["cabinet_id"], part["mounting"])).fetchall()
+        current = next((row for row in rows if row["id"] == part_id), None)
+        if current is None:
+            return []
+        return [row["id"] for row in rows if row["folder_id"] == current["folder_id"]]
+
+    def move_project_part(self, part_id, step):
+        """与同一列表分组中的相邻元件交换顺序。"""
+        if step not in (-1, 1):
+            return False
+        with self.conn:
+            ids = self.project_part_siblings(part_id)
+            if part_id not in ids:
+                return False
+            index = ids.index(part_id)
+            target = index + step
+            if not 0 <= target < len(ids):
+                return False
+            ids[index], ids[target] = ids[target], ids[index]
+            self.conn.executemany(
+                "UPDATE project_parts SET sort_order=? WHERE id=?", enumerate(ids))
+        return True
+
     def project_part_name_exists(self, name, exclude_id=None):
         """工程内是否已有同名零部件（忽略大小写与首尾空格）。
 
@@ -1962,29 +2139,16 @@ class Database:
                     wires = json.loads(row["wires"] or "[]")
                 except (json.JSONDecodeError, TypeError):
                     continue
-                gone = {e.get("uid") for e in elements if e.get("part_id") == part_id}
+                affected = [e for e in elements if e.get("part_id") == part_id]
+                gone = {e.get("uid") for e in affected}
                 if not gone:
                     continue
                 elements = [e for e in elements if e.get("part_id") != part_id]
 
-                preserved = []
-                for wire in wires:
-                    ends = [key for key in ("a", "b")
-                            if (wire.get(key) or {}).get("el") in gone]
-                    if ends and wire.get("aux_base"):
-                        continue
-                    geometry = wire.get("_geom") or wire.get("points") or []
-                    if ends and geometry:
-                        start = int("a" not in ends and bool(wire.get("a")) and bool(wire.get("_geom")))
-                        stop = -1 if "b" not in ends and wire.get("b") and wire.get("_geom") else None
-                        wire["points"] = geometry[start:stop]
-                    for key in ends:
-                        wire[key] = None
-                        for field in ("end_conn", "end_conn_pos"):
-                            if isinstance(wire.get(field), dict):
-                                wire[field].pop(key, None)
-                    preserved.append(wire)
-                wires = preserved
+                points = {e.get("uid") for e in affected if single_pin_instance(e)}
+                updates = wire_pin_removal_updates(wires, gone, points)
+                wires = [data for wire in wires
+                         if (data := updates.get(wire["uid"], wire)) is not None]
                 self.conn.execute("UPDATE pages SET elements=?, wires=? WHERE id=?",
                                   (json.dumps(elements, ensure_ascii=False),
                                    json.dumps(wires, ensure_ascii=False), row["id"]))
@@ -2095,6 +2259,33 @@ class Database:
             "LEFT JOIN cabinets c ON d.cabinet_id = c.id "
             "WHERE d.page_id=? ORDER BY d.sort_order, d.id", (page_id,)).fetchall()
         return [dict(r) for r in rows]
+
+    def _ensure_default_page_dividers(self, page_id=None):
+        migration_key = "default_cabinet_page_dividers"
+        if (self.get_project_mode() == "none"
+                or page_id is None and self.get_setting(migration_key)):
+            return
+        cabinets = self.list_cabinets()
+        if not cabinets:
+            return
+        folders = {folder["id"]: folder for folder in self.list_folders()}
+        pages = self.conn.execute(
+            "SELECT p.id, p.folder_id FROM pages p WHERE (? IS NULL OR p.id=?) "
+            "AND NOT EXISTS (SELECT 1 FROM page_dividers d WHERE d.page_id=p.id)",
+            (page_id, page_id)).fetchall()
+        with self.conn:
+            for page in pages:
+                folder = folders.get(page["folder_id"])
+                cabinet_id = None
+                while folder is not None and folder["kind"] not in ("parts_doc", "part"):
+                    cabinet_id = cabinet_id or folder.get("cabinet_id")
+                    folder = folders.get(folder["parent_id"])
+                if folder is None:
+                    self.conn.execute("INSERT INTO page_dividers(page_id, cabinet_id) VALUES(?,?)",
+                                      (page["id"], cabinet_id or cabinets[0]["id"]))
+            if page_id is None:
+                self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?, '1')",
+                                  (migration_key,))
 
     def add_page_divider(self, page_id, cabinet_id=None, label="", y_pct=65.0,
                          inside_side="top", color=""):
@@ -2231,9 +2422,7 @@ class Database:
                 f"SELECT * FROM {p}.connectors WHERE device_id=? ORDER BY sort_order, id",
                 (device_id,)):
             conn = dict(c)
-            conn["pins"] = [dict(p2) for p2 in self.conn.execute(
-                f"SELECT * FROM {p}.pins WHERE connector_id=? ORDER BY sort_order, id",
-                (conn["id"],))]
+            conn["pins"] = self.get_connector_pins(device_id, conn["id"])
             dev["connectors"].append(conn)
         dev["attachments"] = [dict(a) for a in self.conn.execute(
             f"SELECT id, filename FROM {p}.attachments WHERE device_id=?", (device_id,))]
@@ -2804,7 +2993,7 @@ class Database:
         return cur.lastrowid
 
     def move_connector(self, device_id, connector_id, step):
-        return self._move_device_rows("connectors", "device_id", device_id, {connector_id}, step)
+        return bool(self._move_device_rows("connectors", "device_id", device_id, {connector_id}, step))
 
     def move_pins(self, connector_id, pin_ids, step):
         return self._move_device_rows("pins", "connector_id", connector_id, set(pin_ids), step)
@@ -2815,9 +3004,10 @@ class Database:
             return False
         schema = "glib" if self._is_global(parent_id) else "main"
         with self.conn:
-            ids = [row["id"] for row in self.conn.execute(
-                f"SELECT id FROM {schema}.{table} WHERE {parent_key}=? ORDER BY sort_order, id",
-                (parent_id,))]
+            positions = {row["id"]: row["sort_order"] for row in self.conn.execute(
+                f"SELECT id, sort_order FROM {schema}.{table} WHERE {parent_key}=? ORDER BY sort_order, id",
+                (parent_id,))}
+            ids = list(positions)
             if not selected.issubset(ids) or ids[0 if step < 0 else -1] in selected:
                 return False
             indexes = range(1, len(ids)) if step < 0 else range(len(ids) - 2, -1, -1)
@@ -2825,26 +3015,24 @@ class Database:
                 if ids[index] in selected and ids[index + step] not in selected:
                     ids[index], ids[index + step] = ids[index + step], ids[index]
             self.conn.executemany(
-                f"UPDATE {schema}.{table} SET sort_order=? WHERE id=?", enumerate(ids))
-        return True
+                f"UPDATE {schema}.{table} SET sort_order=? WHERE id=?",
+                ((index, row_id) for index, row_id in enumerate(ids) if positions[row_id] != index))
+        return ids
 
     def update_connector(self, connector_id, model=None, model_wire=None, plug_no=None):
-        p = "glib" if self._is_global(connector_id) else "main"
-        sets, args = [], []
-        if model is not None:
-            sets.append("model=?")
-            args.append(model)
-        if model_wire is not None:
-            sets.append("model_wire=?")
-            args.append(model_wire)
-        if plug_no is not None:
-            sets.append("plug_no=?")
-            args.append(plug_no)
-        if not sets:
-            return
-        args.append(connector_id)
-        self.conn.execute(f"UPDATE {p}.connectors SET {', '.join(sets)} WHERE id=?", args)
-        self.conn.commit()
+        self.update_connectors({connector_id: {"model": model, "model_wire": model_wire,
+                                               "plug_no": plug_no}})
+
+    def update_connectors(self, edits):
+        """在同一次事务里保存插头表中修改的字段。"""
+        with self.conn:
+            for connector_id, fields in edits.items():
+                keys = [key for key in ("model", "model_wire", "plug_no") if fields.get(key) is not None]
+                if keys:
+                    schema = "glib" if self._is_global(connector_id) else "main"
+                    assignments = ", ".join(f"{key}=?" for key in keys)
+                    self.conn.execute(f"UPDATE {schema}.connectors SET {assignments} WHERE id=?",
+                                      [fields[key] for key in keys] + [connector_id])
 
     def get_connector_symbol(self, connector_id):
         """返回 connector 上挂载的专用 symbol dict（若有），否则返回 None。"""
@@ -2906,6 +3094,12 @@ class Database:
         self.conn.commit()
 
     # ---------- 引脚 ----------
+    def get_connector_pins(self, device_id, connector_id):
+        schema = "glib" if self._is_global(device_id) else "main"
+        return [dict(pin) for pin in self.conn.execute(
+            f"SELECT * FROM {schema}.pins WHERE connector_id=? ORDER BY sort_order, id",
+            (connector_id,))]
+
     def replace_pins(self, connector_id, rows, *, terminal=False):
         """整表替换，保留同针脚号（端子按排序位置）的记录 ID。"""
         schema = "glib" if self._is_global(connector_id) else "main"
@@ -2936,25 +3130,36 @@ class Database:
                                   ((pid,) for ids in existing.values() for pid in ids))
 
     def add_pin(self, connector_id, number, name="", description="", definition="", remark=""):
-        p = "glib" if self._is_global(connector_id) else "main"
-        n = self.conn.execute(
-            f"SELECT COALESCE(MAX(sort_order), -1) + 1 c FROM {p}.pins WHERE connector_id=?",
-            (connector_id,)).fetchone()["c"]
-        cur = self.conn.execute(
-            f"INSERT INTO {p}.pins(connector_id, number, name, description, definition, "
-            "remark, sort_order) VALUES(?,?,?,?,?,?,?)",
-            (connector_id, number, name, description, definition, remark, n))
-        self.conn.commit()
-        return cur.lastrowid
+        return self._append_pins(connector_id, [(number, name, description, definition, remark)])[0]
+
+    def add_pins(self, connector_id, numbers):
+        return self._append_pins(connector_id, ((number, "", "", "", "") for number in numbers))
+
+    def _append_pins(self, connector_id, rows):
+        schema = "glib" if self._is_global(connector_id) else "main"
+        sql = (f"INSERT INTO {schema}.pins(connector_id, number, name, description, definition, "
+               "remark, sort_order) VALUES(?,?,?,?,?,?,?)")
+        with self.conn:
+            start = self.conn.execute(
+                f"SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {schema}.pins WHERE connector_id=?",
+                (connector_id,)).fetchone()[0]
+            return [self.conn.execute(sql, (connector_id, *fields, order)).lastrowid
+                    for order, fields in enumerate(rows, start)]
 
     def update_pin(self, pin_id, **fields):
-        p = "glib" if self._is_global(pin_id) else "main"
-        keys = [k for k in fields if k in ("number", "name", "description", "definition", "remark")]
-        if not keys:
-            return
-        sql = f"UPDATE {p}.pins SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
-        self.conn.execute(sql, [fields[k] for k in keys] + [pin_id])
-        self.conn.commit()
+        self.update_pins({pin_id: fields})
+
+    def update_pins(self, edits):
+        """在同一次事务内保存引脚表的编辑。"""
+        with self.conn:
+            for pin_id, fields in edits.items():
+                schema = "glib" if self._is_global(pin_id) else "main"
+                keys = [key for key in ("number", "name", "description", "definition", "remark")
+                        if key in fields]
+                if keys:
+                    assignments = ", ".join(f"{key}=?" for key in keys)
+                    self.conn.execute(f"UPDATE {schema}.pins SET {assignments} WHERE id=?",
+                                      [fields[key] for key in keys] + [pin_id])
 
     def delete_pin(self, pin_id):
         p = "glib" if self._is_global(pin_id) else "main"
@@ -2978,6 +3183,13 @@ class Database:
         if row is None:
             return None, None
         return row["filename"], row["data"]
+
+    def rename_attachment(self, attachment_id, filename):
+        p = "glib" if self._is_global(attachment_id) else "main"
+        with self.conn:
+            result = self.conn.execute(
+                f"UPDATE {p}.attachments SET filename=? WHERE id=?", (filename, attachment_id))
+        return result.rowcount > 0
 
     def delete_attachment(self, attachment_id):
         p = "glib" if self._is_global(attachment_id) else "main"
@@ -3066,6 +3278,25 @@ class Database:
         for pid, elements in changed:
             self.conn.execute("UPDATE pages SET elements=? WHERE id=?",
                               (json.dumps(elements, ensure_ascii=False), pid))
+        try:
+            harness_state = json.loads(self.get_setting("harness_state", "{}"))
+        except (TypeError, ValueError):
+            harness_state = {}
+        harnesses = harness_state.get("harnesses", []) if isinstance(harness_state, dict) else []
+        harness_changed = False
+        for drawing in harnesses if isinstance(harnesses, list) else ():
+            graphics = drawing.get("graphics") if isinstance(drawing, dict) else None
+            if not isinstance(graphics, list):
+                continue
+            remaining = [item for item in graphics
+                         if not (isinstance(item, dict) and item.get("type") == "image"
+                                 and str(item.get("asset_id")) == str(aid))]
+            if len(remaining) != len(graphics):
+                drawing["graphics"] = remaining
+                harness_changed = True
+        if harness_changed:
+            self.conn.execute("UPDATE settings SET value=? WHERE key=?",
+                              (json.dumps(harness_state, ensure_ascii=False), "harness_state"))
         self.conn.execute("DELETE FROM img_assets WHERE id=?", (aid,))
         self.conn.commit()
         return len(changed)
@@ -3199,6 +3430,7 @@ class Database:
             "INSERT INTO pages(folder_id, name, sort_order, frame) VALUES(?,?,?,?)",
             (folder_id, name, n, frame_json))
         self.conn.commit()
+        self._ensure_default_page_dividers(cur.lastrowid)
         return cur.lastrowid
 
     def rename_page(self, page_id, name):
@@ -3215,9 +3447,13 @@ class Database:
         self.conn.commit()
 
     def set_page_wires(self, page_id, wires):
-        self.conn.execute("UPDATE pages SET wires=? WHERE id=?",
-                          (json.dumps(wires, ensure_ascii=False), page_id))
-        self.conn.commit()
+        self.set_pages_wires({page_id: wires})
+
+    def set_pages_wires(self, updates):
+        with self.conn:
+            self.conn.executemany("UPDATE pages SET wires=? WHERE id=?",
+                                  ((json.dumps(wires, ensure_ascii=False), page_id)
+                                   for page_id, wires in updates.items()))
 
     # ---------- 图纸存档 / 读档（正式版图纸，只读查看） ----------
     def create_page_archive(self, page_id, name=None):

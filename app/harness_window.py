@@ -12,35 +12,41 @@ import re
 import sqlite3
 import time
 import uuid
+from bisect import bisect_right
+from pathlib import Path
 
 from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QLineF, QMarginsF, QMimeData, QPoint, QPointF, QRect, QRectF,
                             QSettings, QSize, QSizeF, Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QDrag, QFont, QFontMetricsF, QKeySequence,
                           QImage, QPageSize, QPainter, QPalette, QPainterPath, QPdfWriter, QPen, QPixmap,
                           QRegion, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                                QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFontComboBox, QFormLayout, QFrame,
-                               QGraphicsProxyWidget,
+                               QGraphicsProxyWidget, QGridLayout,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QHeaderView,
                                QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
-                               QTableWidgetItem, QToolButton, QToolTip, QTreeWidget,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .color_dialog import choose_color
 from .export_target import check_export_target, export_error_message
-from .branch_tree import refresh_status_red
+from .layout_state import remember_splitter
+from .harness_graphics import HarnessGraphics, SHAPE_MODES
+from .image_asset_library import IMAGE_ASSET_MIME, ImageAssetLibrary
+from .branch_tree import iter_tree_items, refresh_status_red
 from . import drawing_icons, drawing_languages
-from . import canvas_background, harness_config, theme, work_timer
+from . import canvas_background, category_icons, harness_config, theme, work_timer
 from . import i18n
 from .text_format import TextFormatButtons, apply_text_format, text_format
 from .project_filenames import project_name
 from .canvas import (SchematicScene, _dist_to_polyline, _fit_frame_text, _frame_text_font,
-                     _wire_at_break, _with_opacity, wire_color_hex, wire_color_name,
-                     wire_bundle_color, wire_find_color, wires_joined)
+                     _wire_at_break, _with_opacity, cross_block_wire_names, cross_blocks_by_uid,
+                     wire_color_hex, wire_color_name,
+                     ImageItem, ShapeItem, WIRE_FIND_COLORS, wire_bundle_color, wire_find_color, wires_joined)
 from .db import (FRAME_CONTENT_DEFAULTS, FRAME_CONTENT_KEYS, FRAME_DEFAULTS,
                  frame_size_px, plug_display_name)
 
@@ -224,31 +230,19 @@ def _harness_connector(db, part_id, connector_id):
 
 def _connector_rows(part_id, connector_id, pins, wire_map):
     rows = []
-    for pin in pins:
+    for index, pin in enumerate(pins):
         key = (part_id, connector_id, pin.get("id"))
-        w = wire_map.get(key) or {}
-        if key not in wire_map:
-            alt = wire_map.get((part_id, None, pin.get("id")))
-            if alt:
-                w = {**w, **{k: v for k, v in alt.items() if v}}
-        width = w.get("width")
-        width_text = "—"
-        if width not in (None, ""):
-            try:
-                width_text = f"{float(width):g}"
-            except (TypeError, ValueError):
-                width_text = str(width)
-        # 用户规则：颜色列只用原理图标注颜色（实物色）。
-        # color_name 已在 _schematic_net_components 按 annot_color 生成；
-        # 没有标注就留空，绝不回落到画图颜色。
-        color_name = str(w.get("color_name") or "").strip()
-        rows.append([
-            _pin_label(pin) or "—",
-            str(w.get("designation") or "").strip() or "—",
-            width_text,
-            color_name or "—",
-            w.get("color") or "",
-        ])
+        wires = wire_map.get(key, wire_map.get((part_id, None, pin.get("id"))))
+        for wire in wires or ({},):
+            width = wire.get("width")
+            width_text = "—"
+            if width not in (None, ""):
+                try:
+                    width_text = f"{float(width):g}"
+                except (TypeError, ValueError):
+                    width_text = str(width)
+            rows.append([_pin_label(pin) or "—", wire.get("designation") or "—",
+                         width_text, wire.get("color_name") or "—", wire.get("color") or "", index])
     return rows
 
 
@@ -342,13 +336,30 @@ def _annot_color_label(value):
     return s
 
 
-def _global_bundle_hex():
-    """顶部色块「线束颜色」→ #hex；空串 = 未设置（保持默认绘制色）。
+def _legacy_bundle_color():
+    """Preserve the old drawing-wide color for cables from earlier projects."""
+    return wire_color_hex(harness_config.text("bundle_color", ""))
 
-    全工程唯一的设置读取入口：画布渲染（bundle_render_color）、右侧列表
-    （_wire_line_color）都走这里，不再各自读配置。
-    """
-    return wire_color_hex(str(harness_config.text("bundle_color", "") or "").strip())
+
+def _default_drawing_color():
+    return (wire_color_hex(harness_config.text("drawing_color", ""))
+            or _legacy_bundle_color() or BUNDLE_COLOR)
+
+
+def _segment_colors(bundle, count):
+    colors = bundle.get("segment_colors")
+    colors = colors if isinstance(colors, list) else []
+    return (colors + [""] * max(0, count - len(colors)))[:count]
+
+
+def _remap_segment_colors(bundle, old_breaks, new_breaks):
+    colors = bundle.get("segment_colors")
+    if not colors:
+        return
+    colors = _segment_colors(bundle, len(old_breaks) + 1)
+    bounds = [0.0, *new_breaks, 1.0]
+    bundle["segment_colors"] = [colors[bisect_right(old_breaks, (start + end) / 2)]
+                                for start, end in zip(bounds, bounds[1:])]
 
 
 def natural_text_key(value):
@@ -359,19 +370,6 @@ def natural_text_key(value):
         for part in re.split(r"(\d+)", text)
     )
     return chunks, text.casefold()
-
-
-def _wire_line_color(wire):
-    """画布线束与右侧列表共用的线色（hex）——唯一入口。
-
-    1. 设置里的「线束颜色」优先；
-    2. 其次该线的线材颜色 bundle_color；
-    3. 绝不读取 annot_color（标注颜色只写表格文字）。
-    """
-    hexv = _global_bundle_hex()
-    if hexv:
-        return hexv
-    return wire_bundle_color(wire)
 
 
 def _safe_int(value):
@@ -553,8 +551,53 @@ def _nearest_on_polyline(pts, pos):
     return best[1], best[2]
 
 
+class WireColorLegend(QWidget):
+    """查找与线束图共用的线号层级色标。"""
+
+    def __init__(self, *, columns, dark, even_columns=False, parent=None):
+        super().__init__(parent)
+        self.setObjectName("wireColorLegend")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(6, 3, 6, 3)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(3)
+        self._swatches = []
+        minimum_width = 0
+        for depth in range(len(WIRE_FIND_COLORS)):
+            cell = QHBoxLayout()
+            cell.setSpacing(4)
+            swatch = QFrame(self)
+            swatch.setFixedSize(12, 3)
+            self._swatches.append(swatch)
+            cell.addWidget(swatch)
+            if not depth:
+                text = i18n.tr("主线")
+            elif depth == len(WIRE_FIND_COLORS) - 1:
+                text = i18n.trf("{n}级及以上子线", n=depth)
+            else:
+                text = i18n.trf("{n}级子线", n=depth)
+            cell.addWidget(QLabel(text, self))
+            cell.addStretch(1)
+            grid.addLayout(cell, depth // columns, depth % columns)
+            minimum_width = max(minimum_width, cell.minimumSize().width())
+        if even_columns:
+            for column in range(columns):
+                grid.setColumnMinimumWidth(column, minimum_width)
+                grid.setColumnStretch(column, 1)
+        self.refresh_colors(dark)
+
+    def refresh_colors(self, dark):
+        for depth, swatch in enumerate(self._swatches):
+            swatch.setStyleSheet(f"background:{wire_find_color(depth, dark=dark).name()};border:none;")
+
+
 class _HarnessTree(QTreeWidget):
     """可按插头节点拖出的树；拖拽载荷为 part_id + connector_id。"""
+
+    KEY_ROLE = Qt.ItemDataRole.UserRole + 1
+    SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2
+    PLACED_ROLE = Qt.ItemDataRole.UserRole + 3
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -564,6 +607,75 @@ class _HarnessTree(QTreeWidget):
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         # 41：行高统一由首行决定，避免首帧与刷新后因字体/宽度重算出现行距跳变
         self.setUniformRowHeights(True)
+        self._keywords = []
+        self._unplaced_only = False
+        self._unfiltered_state = None
+
+    def browse_state(self):
+        expanded = {item.data(0, self.KEY_ROLE) for item in iter_tree_items(self)
+                    if item.childCount() and item.isExpanded()}
+        current = self.currentItem()
+        top = self.itemAt(0, 0)
+        return (expanded, current.data(0, self.KEY_ROLE) if current else None,
+                top.data(0, self.KEY_ROLE) if top else None,
+                self.verticalScrollBar().value(), self.horizontalScrollBar().value())
+
+    def restore_browse_state(self, state):
+        expanded, current, top, vertical, horizontal = state
+        items = {item.data(0, self.KEY_ROLE): item for item in iter_tree_items(self)
+                 if item.data(0, self.KEY_ROLE) is not None}
+        # 先恢复选择。Qt 选择条目时可能自动滚动或打开它的父节点。
+        self.setCurrentItem(items.get(current))
+        for key, item in items.items():
+            if item.childCount():
+                item.setExpanded(key in expanded)
+        self.doItemsLayout()
+        anchor = items.get(top)
+        if anchor is not None and not self.visualItemRect(anchor).isEmpty():
+            self.scrollToItem(anchor, QAbstractItemView.ScrollHint.PositionAtTop)
+        else:
+            self.verticalScrollBar().setValue(vertical)
+        self.horizontalScrollBar().setValue(horizontal)
+
+    def filter_parts(self, text):
+        self._set_filter(text.casefold().split(), self._unplaced_only)
+
+    def set_unplaced_only(self, enabled):
+        self._set_filter(self._keywords, enabled)
+
+    def _set_filter(self, keywords, unplaced_only):
+        active = bool(keywords) or unplaced_only
+        if active and not (self._keywords or self._unplaced_only):
+            self._unfiltered_state = self.browse_state()
+        self._keywords = keywords
+        self._unplaced_only = unplaced_only
+        self.apply_filter(reveal=True)
+        if not active and self._unfiltered_state is not None:
+            self.restore_browse_state(self._unfiltered_state)
+            self._unfiltered_state = None
+
+    def apply_filter(self, *, reveal=False):
+        """筛选柜名、元件及插头，保留命中条目的上级分组。"""
+        active = bool(self._keywords) or self._unplaced_only
+        if not active and not reveal:
+            return
+
+        def walk(item, parent_text):
+            text = " ".join((parent_text, item.text(0), item.data(0, self.SEARCH_ROLE) or "")).casefold()
+            if item.childCount():
+                children = [walk(item.child(i), text) for i in range(item.childCount())]
+                matches = any(children)
+            else:
+                matches = (not item.isDisabled() and all(word in text for word in self._keywords)
+                           and (not self._unplaced_only or item.data(0, self.PLACED_ROLE) is False))
+            visible = not active or matches
+            item.setHidden(not visible)
+            if reveal and active and matches and item.childCount():
+                item.setExpanded(True)
+            return visible
+
+        for i in range(self.topLevelItemCount()):
+            walk(self.topLevelItem(i), "")
 
     def startDrag(self, supported_actions):
         item = self.currentItem()
@@ -596,6 +708,7 @@ class _DragBlock(QWidget):
         self._drag_moved = False
         self._pair_drag = False       # Ctrl + 拖动：本卡图片块与表格块联动
         self._resizing = False
+        self._dragging_table_anchor = False
         self._rsz_start = QPoint()
         self._rsz_size = None
         self._rsz_geo = None
@@ -695,6 +808,10 @@ class _DragBlock(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._dragging_table_anchor:
+            self.card.canvas.move_table_anchor(QPointF(self.pos()) + event.position())
+            event.accept()
+            return
         if getattr(self, "_right_pan", False) \
                 and event.buttons() & Qt.MouseButton.RightButton:
             canvas = self.card.canvas if self.card is not None else None
@@ -746,15 +863,13 @@ class _DragBlock(QWidget):
             if canvas is not None:
                 # 相对另一块超过“图片与表格最大距离”时夹回上限
                 canvas.clamp_pair(self)
+                canvas.sync_card_links()
         if canvas is not None:
             canvas.update_drag_guides(self)
             canvas._guides.extend((kind, value) for kind, value, widget, expected in guides
                                   if (widget.pos() - expected).manhattanLength() == 0)
         if abs(delta.x()) > 1 or abs(delta.y()) > 1:
             self._drag_moved = True
-        if canvas is not None and self._drag_moved:
-            # 19：拖动过程中线束端点 / 断点上的第三段线实时跟随
-            canvas.sync_card_links()
         event.accept()
 
     def _resize_geometry(self, handle, dx, dy):
@@ -765,6 +880,12 @@ class _DragBlock(QWidget):
         return QRect(geo.x(), geo.y(), w, h)
 
     def mouseReleaseEvent(self, event):
+        if self._dragging_table_anchor and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging_table_anchor = False
+            self.card.canvas.end_table_anchor_drag()
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.RightButton and getattr(self, "_right_pan", False):
             self._right_pan = False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -827,7 +948,7 @@ class _DragBlock(QWidget):
                 if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                     canvas.card_columns_requested.emit(card)
                 else:
-                    canvas.table_style_requested.emit()
+                    canvas.table_style_requested.emit(card)
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
@@ -855,19 +976,13 @@ class _DragBlock(QWidget):
         return QRect(0, 0, parent.width(), parent.height())
 
     def _clamp_delta(self, dx, dy):
-        """单块移动的位移夹取：保证块本身留在纸张范围内。"""
+        """以拖动块的中心判断边界；表格尺寸不限制移动距离。"""
         bounds = self._block_bounds()
         if bounds.isNull():
             return dx, dy
-        min_dx = bounds.left() - self._press_pos.x()
-        max_dx = bounds.right() - self.width() - self._press_pos.x()
-        min_dy = bounds.top() - self._press_pos.y()
-        max_dy = bounds.bottom() - self.height() - self._press_pos.y()
-        if min_dx > max_dx:
-            min_dx = max_dx = 0
-        if min_dy > max_dy:
-            min_dy = max_dy = 0
-        return max(min_dx, min(max_dx, dx)), max(min_dy, min(max_dy, dy))
+        origin = self._press_pos + self.rect().center()
+        return (max(bounds.left() - origin.x(), min(bounds.right() - origin.x(), dx)),
+                max(bounds.top() - origin.y(), min(bounds.bottom() - origin.y(), dy)))
 
     def _clamp_bounds(self, pos):
         parent = self.parentWidget()
@@ -1141,21 +1256,29 @@ class _CardGridHeader(QHeaderView):
         viewport = self.viewport()
         painter = QPainter(viewport)
         ink = self.palette().color(QPalette.ColorRole.WindowText)
-        for y in (0, viewport.height() - 1):
-            painter.fillRect(0, y, viewport.width(), 1, ink)
+        painter.fillRect(0, 0, viewport.width(), 1, ink)
+        for first in range(0, self.count(), _CardGridTable.STRIDE):
+            last = first + _CardGridTable.GROUP - 1
+            left = self.sectionViewportPosition(first)
+            right = self.sectionViewportPosition(last) + self.sectionSize(last)
+            painter.fillRect(left, viewport.height() - 1, right - left, 1, ink)
         self.paint_column_dividers(painter, viewport.height())
         painter.end()
 
     def paint_column_dividers(self, painter, height):
         ink = self.palette().color(QPalette.ColorRole.WindowText)
         for col in range(1, self.count()):
-            painter.fillRect(self.sectionViewportPosition(col) - 1, 0, 1, height, ink)
+            # 给间距两侧分别画边线，空白列本身不画网格。
+            x = self.sectionViewportPosition(col) - int(col % _CardGridTable.STRIDE != 0)
+            painter.fillRect(x, 0, 1, height, ink)
 
 
 class _CardGridTable(QTableWidget):
     """引脚表的表头和正文共用列分隔坐标，外框由卡片绘制。"""
 
     GROUP = 4
+    STRIDE = GROUP + 1
+    GROUP_GAP = 8
     GROUP_ALT_COLOR = "#eef3f8"
 
     def __init__(self, rows, cols, parent=None):
@@ -1167,12 +1290,21 @@ class _CardGridTable(QTableWidget):
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self.viewport())
-        painter.setPen(QPen(self.palette().color(QPalette.ColorRole.WindowText), 1))
+        ink = self.palette().color(QPalette.ColorRole.WindowText)
         # 外边缘交给表格块的边框绘制，只画内部网格。
         self.horizontalHeader().paint_column_dividers(painter, self.viewport().height())
         for row in range(1, self.rowCount()):
             y = self.rowViewportPosition(row) - 1
-            painter.drawLine(0, y, self.viewport().width() - 1, y)
+            for col in range(0, self.columnCount(), self.STRIDE):
+                above, below = self.item(row - 1, col), self.item(row, col)
+                x = self.columnViewportPosition(col)
+                if above is not None and below is not None:
+                    pin = below.data(Qt.ItemDataRole.UserRole)
+                    if pin is not None and pin == above.data(Qt.ItemDataRole.UserRole):
+                        x += self.columnWidth(col)
+                right = col + self.GROUP - 1
+                edge = self.columnViewportPosition(right) + self.columnWidth(right)
+                painter.fillRect(x, y, edge - x, 1, ink)
         painter.end()
 
 
@@ -1211,7 +1343,7 @@ class _CardTable(_DragBlock):
 
     HEADERS = ("引脚号", "线号", "线径", "颜色")
     WIRE_NUMBER_COLUMN = 1
-    FIELD_COUNT = 4
+    FIELD_COUNT = _CardGridTable.GROUP
     DEFAULT_COL_WIDTHS = (40, 76, 52, 46)
     TITLE_H = 26
 
@@ -1257,6 +1389,7 @@ class _CardTable(_DragBlock):
         else:
             self._col_weights = harness_config.ratio_widths(style["ratio"])
         self._col_px = []           # 当前实际列宽（长度 = 列总数）
+        self._min_col_widths = self.DEFAULT_COL_WIDTHS
         self._row_h = 0             # 保留字段：行高由总高/字体决定
         self.on_layout_changed = None      # 列宽 / 行高拖动后通知窗口存盘
         self.on_style_requested = None
@@ -1379,9 +1512,10 @@ class _CardTable(_DragBlock):
         hx = pos.x() - self.table.x()
         header = self.table.horizontalHeader()
         best = None
-        cols = self.table.columnCount()
-        for i in range(1, cols):
-            d = abs(hx - header.sectionViewportPosition(i))
+        for i in range(1, self._field_columns()):
+            if i % self.FIELD_COUNT == 0:
+                continue
+            d = abs(hx - header.sectionViewportPosition(self._visual_column(i)))
             if d <= 5 and (best is None or d < best[0]):
                 best = (d, i)
         return None if best is None else best[1]
@@ -1412,11 +1546,22 @@ class _CardTable(_DragBlock):
     def mousePressEvent(self, event):
         pos = event.position().toPoint()
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._handle_at(pos):
+                self._saved_px = self.layout_state()[0]
+                super().mousePressEvent(event)
+                return
+            canvas = self.card.canvas if self.card is not None else None
+            if canvas is not None and canvas.begin_table_anchor_drag(
+                    QPointF(self.pos()) + event.position(), table=self):
+                self._dragging_table_anchor = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
             idx = self._column_boundary_at(pos)
             if idx is not None:
                 # 只记录被拖分隔线两侧的两列，拖动时只在这两列之间重新分配
-                a = self.table.columnWidth(idx - 1)
-                b = self.table.columnWidth(idx)
+                a = self.table.columnWidth(self._visual_column(idx - 1))
+                b = self.table.columnWidth(self._visual_column(idx))
                 self._col_drag = (idx, event.globalPosition().toPoint().x(), a, b)
                 self.setCursor(Qt.CursorShape.SplitHCursor)
                 event.accept()
@@ -1432,25 +1577,26 @@ class _CardTable(_DragBlock):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._resizing or self._dragging_table_anchor:
+            super().mouseMoveEvent(event)
+            return
         if self._col_drag is not None:
             idx, gx, a0, b0 = self._col_drag
             delta = event.globalPosition().toPoint().x() - gx
-            mins = self._col_mins()
+            mins = self._min_col_widths
             min_a = mins[(idx - 1) % self.FIELD_COUNT]
             min_b = mins[idx % self.FIELD_COUNT]
             total = a0 + b0
             a = max(min_a, min(total - min_b, a0 + delta))
             b = total - a
-            if a != self.table.columnWidth(idx - 1) or b != self.table.columnWidth(idx):
-                n = self.table.columnCount()
-                if len(self._col_px) != n:
-                    self._col_px = [self.table.columnWidth(c) for c in range(n)]
+            left, right = self._visual_column(idx - 1), self._visual_column(idx)
+            if a != self.table.columnWidth(left) or b != self.table.columnWidth(right):
                 self._col_px[idx - 1] = a
                 self._col_px[idx] = b
                 self._rebuilding = True
                 try:
-                    self.table.setColumnWidth(idx - 1, a)
-                    self.table.setColumnWidth(idx, b)
+                    self.table.setColumnWidth(left, a)
+                    self.table.setColumnWidth(right, b)
                 finally:
                     self._rebuilding = False
                 self._notify_layout()
@@ -1498,10 +1644,7 @@ class _CardTable(_DragBlock):
 
     def col_pct(self):
         """逐列百分比（总和恒为 100）。"""
-        n = self.table.columnCount()
-        if not n:
-            return []
-        widths = [max(0, self.table.columnWidth(c)) for c in range(n)]
+        widths = self.layout_state()[0]
         total = max(1, sum(widths))
         return [100.0 * w / total for w in widths]
 
@@ -1516,16 +1659,16 @@ class _CardTable(_DragBlock):
 
     def _notify_layout(self):
         # 用户拖动后的列宽即视为该表最新的“已保存”宽度，字号/列数重排时不再回弹
-        if len(self._col_px) == self.table.columnCount():
+        if len(self._col_px) == self._field_columns():
             self._saved_px = [int(v) for v in self._col_px]
         if callable(self.on_layout_changed):
             self.on_layout_changed(self)
 
     def layout_state(self):
         """返回可持久化的 (列宽像素列表, 行高基准值)。"""
-        if len(self._col_px) != self.table.columnCount():
-            self._col_px = [self.table.columnWidth(c)
-                            for c in range(self.table.columnCount())]
+        count = self._field_columns()
+        if len(self._col_px) != count:
+            self._col_px = [self.table.columnWidth(self._visual_column(c)) for c in range(count)]
         return list(self._col_px), 0
 
     # ---------- 尺寸 / 样式 ----------
@@ -1611,8 +1754,12 @@ class _CardTable(_DragBlock):
     def dim_opacity(self):
         return float(self._dim)
 
-    def apply_table_style(self, style):
-        """应用全局表格样式：逐列权重/比例 + 字号 + 表头背景立即重排。"""
+    def apply_table_style(self, style, *, columns=None, apply_widths=True, fit_widths=False):
+        """应用全局表格样式，可同时修改本表的列组数。"""
+        widths = self.layout_state()[0]
+        changed_groups = columns is not None and columns != self._cols
+        if columns is not None:
+            self._cols = max(1, int(columns))
         style = style or harness_config.table_style()
         cw = [float(v) for v in (style.get("col_widths") or []) if float(v) > 0]
         if cw:
@@ -1622,9 +1769,9 @@ class _CardTable(_DragBlock):
                 self._col_weights = harness_config.ratio_widths(style.get("ratio"))
             except (TypeError, ValueError):
                 pass
-        self._saved_px = []
+        self._saved_px = [] if apply_widths else widths
         self._col_px = []
-        self._rebuild()
+        self._rebuild(fit_widths=fit_widths, previous_widths=widths if changed_groups else None)
 
     def _elide_title(self):
         """标题过长时中间省略，完整文本进 tooltip。"""
@@ -1636,7 +1783,7 @@ class _CardTable(_DragBlock):
         self.title_label.setToolTip(title)
 
     def update_data(self, title, rows):
-        """标题栏 = 元件名称 · 零件名称 · 插头型号；rows 每行 5 项。"""
+        """标题栏 = 元件名称 · 零件名称 · 插头型号。"""
         self._title = str(title or "").strip() or i18n.tr("插头")
         self._rows = [list(r) for r in (rows or [])]
         self._elide_title()
@@ -1647,9 +1794,10 @@ class _CardTable(_DragBlock):
         cols = max(1, int(cols))
         if cols == self._cols:
             return
+        widths = self.layout_state()[0]
         self._cols = cols
-        self._col_px = []
-        self._rebuild()
+        self._saved_px = widths
+        self._rebuild(previous_widths=widths)
 
     def set_explicit_size(self, width, height):
         """按表格宽 / 高重排；height=0 表示按行数自动展开。"""
@@ -1737,25 +1885,20 @@ class _CardTable(_DragBlock):
         return item
 
     # ---------- 几何 / 列宽（随卡片保存，不写全局设置） ----------
-    def _col_mins(self):
-        """每列的最小可读宽度（表头文字宽 + 内边距；26 颜色只写文字，无需色块留白）。"""
-        f = QFont()
-        f.setPointSizeF(max(6.0, float(getattr(self, "_head_pt", 9.0))))
-        fm = QFontMetricsF(f)
-        fm_body = QFontMetricsF(self.table.font())
-        mins = []
-        for i, text in enumerate(self.HEADERS):
-            m = int(round(fm.horizontalAdvance(text))) + 8
-            if i == 3:
-                # 颜色列要能完整显示两个汉字的实物颜色（如“白色”），
-                # 不能因为比表头宽就被省略成“...”。
-                m = max(m, int(round(fm_body.horizontalAdvance("白色"))) + 12)
-            mins.append(max(10, m))
-        return mins
+    def _group_count(self):
+        return (self.table.columnCount() + 1) // _CardGridTable.STRIDE
+
+    def _field_columns(self):
+        return self._group_count() * self.FIELD_COUNT
+
+    def _visual_column(self, field_column):
+        return field_column + field_column // self.FIELD_COUNT
+
+    def _gap_width(self):
+        return max(0, self._group_count() - 1) * _CardGridTable.GROUP_GAP
 
     def _min_width(self):
-        groups = max(1, self.table.columnCount() // self.FIELD_COUNT)
-        return max(120, sum(self._col_mins()) * groups + 2)
+        return max(120, sum(self._min_col_widths) * self._group_count() + self._gap_width() + 2)
 
     def _min_total_h(self):
         rows = max(1, self.table.rowCount())
@@ -1789,58 +1932,37 @@ class _CardTable(_DragBlock):
         self.TITLE_H = self._title_h + 2
 
     def _initial_col_px(self, avail, mins):
-        """按逐列权重生成 N×4 列初始宽度并铺满可用宽度（逐列独立，不镜像）。
+        """按比例分配整表宽度，先固定触及最小宽度的列。"""
+        basis = self._saved_px or self._col_weights
+        weights = [basis[i % len(basis)] for i in range(len(mins))]
+        active = list(range(len(mins)))
+        widths = list(mins)
+        while active:
+            unit = avail / sum(weights[i] for i in active)
+            clamped = [i for i in active if weights[i] * unit < mins[i]]
+            if not clamped:
+                position = 0.0
+                for i in active:
+                    left = round(position)
+                    position += weights[i] * unit
+                    widths[i] = round(position) - left
+                break
+            avail -= sum(mins[i] for i in clamped)
+            active = [i for i in active if i not in clamped]
+        return widths
 
-        权重优先取该表已保存列宽（长度等于列数原样用；少于列数按索引循环补足，
-        兼容旧版 4 值数据），否则取全局逐列权重 / 四列比例。
-        """
-        n = max(self.FIELD_COUNT, self.table.columnCount())
-        saved = [float(v) for v in self._saved_px if float(v) > 0]
-        if len(saved) == n:
-            weights = saved
-        elif saved:
-            weights = [saved[i % len(saved)] for i in range(n)]
-        else:
-            base = [float(v) for v in (self._col_weights or [1, 1, 1, 1])]
-            weights = [base[i % len(base)] for i in range(n)]
-        mins_all = [mins[i % self.FIELD_COUNT] for i in range(n)]
-        total = max(1.0, float(sum(weights)))
-        px = [max(mins_all[i], int(round(avail * weights[i] / total)))
-              for i in range(n)]
-        excess = sum(px) - avail
-        if excess > 0:
-            order = sorted(range(n), key=lambda i: px[i], reverse=True)
-            for i in order:
-                if excess <= 0:
-                    break
-                take = min(int(excess), px[i] - mins_all[i])
-                px[i] -= take
-                excess -= take
-            if excess > 0:
-                scale = avail / max(1.0, float(sum(px)))
-                px = [max(6, int(round(v * scale))) for v in px]
-        return px
-
-    def _apply_col_widths(self, reset=False):
-        """列宽铺满块宽。
-
-        只在列数变化或最后一列无法吸收缩小量时按权重重分配。
-        """
-        n = self.table.columnCount()
-        if not n:
-            return
-        avail = max(20, self.width() - 2)
-        mins = self._col_mins()
-        if (reset or len(self._col_px) != n
-                or self._col_px[-1] + avail - sum(self._col_px) < mins[-1]):
+    def _apply_col_widths(self):
+        mins = list(self._min_col_widths) * self._group_count()
+        avail = self.width() - self._gap_width() - 2
+        if (len(self._col_px) != len(mins) or sum(self._col_px) != avail
+                or any(w < m for w, m in zip(self._col_px, mins))):
             self._col_px = self._initial_col_px(avail, mins)
-        diff = avail - sum(self._col_px)
-        if diff:
-            self._col_px[-1] = max(6, self._col_px[-1] + diff)
         self._rebuilding = True
         try:
-            for c in range(n):
-                self.table.setColumnWidth(c, int(self._col_px[c]))
+            for c, width in enumerate(self._col_px):
+                self.table.setColumnWidth(self._visual_column(c), width)
+            for gap in range(self.FIELD_COUNT, self.table.columnCount(), _CardGridTable.STRIDE):
+                self.table.setColumnWidth(gap, _CardGridTable.GROUP_GAP)
         finally:
             self._rebuilding = False
 
@@ -1882,52 +2004,97 @@ class _CardTable(_DragBlock):
                 self.resize(w, h)
             self._layout_children()
             self._elide_title()
-            self._apply_col_widths(reset=len(self._col_px)
-                                   != self.table.columnCount())
+            self._apply_col_widths()
         finally:
             self._geom_guard = False
 
-    def _rebuild(self):
+    def _rebuild(self, *, fit_widths=False, previous_widths=None):
+        old_rows = self.table.rowCount()
+        old_body_h = self._table_h - self._head_h
         self._rebuilding = True
         try:
             t = self.table
-            rows = self._rows
+            pins = {}
+            for index, row in enumerate(self._rows):
+                pins.setdefault(row[5] if len(row) > 5 else index, []).append(row)
+            pin_rows = list(pins.items())
             t.clearSpans()
             t.clearContents()
-            counts = self.column_counts(len(rows), self._cols)
+            counts = self.column_counts(len(pin_rows), self._cols)
             groups = len(counts)
-            data_rows = max(counts) if counts else 0
-            t.setColumnCount(groups * self.FIELD_COUNT)
+            columns = []
+            start = 0
+            for count in counts:
+                columns.append(pin_rows[start:start + count])
+                start += count
+            data_rows = max(sum(len(rows) for _, rows in column) for column in columns)
+            t.setColumnCount(groups * _CardGridTable.STRIDE - 1)
             t.setRowCount(max(1, data_rows))
             self._measure()
             t.horizontalHeader().setFixedHeight(self._head_h)
-            headers = []
-            for _g in range(groups):
-                headers.extend(
-                    i18n.tr(text) if field == self.WIRE_NUMBER_COLUMN
-                    else drawing_languages.display(self.parentWidget(), "harness", text)
-                    for field, text in enumerate(self.HEADERS))
-            t.setHorizontalHeaderLabels(headers)
-            start = 0
-            for c, cnt in enumerate(counts):
-                for r in range(cnt):
-                    row = rows[start + r]
-                    for f in range(self.FIELD_COUNT):
-                        t.setItem(r, c * self.FIELD_COUNT + f,
-                                  self._field_item(row, f))
-                start += cnt
+            headers = [i18n.tr(text) if field == self.WIRE_NUMBER_COLUMN
+                       else drawing_languages.display(self.parentWidget(), "harness", text)
+                       for field, text in enumerate(self.HEADERS)]
+            t.setHorizontalHeaderLabels((headers + [""]) * (groups - 1) + headers)
+            head_metrics = QFontMetricsF(t.horizontalHeader().font())
+            body_metrics = QFontMetricsF(t.font())
+            mins = [max(10, math.ceil(head_metrics.horizontalAdvance(text)) + 8)
+                    for text in headers]
+            for c, column in enumerate(columns):
+                r = 0
+                for pin_index, wires in column:
+                    first_col = c * _CardGridTable.STRIDE
+                    if len(wires) > 1:
+                        t.setSpan(r, first_col, len(wires), 1)
+                    for row in wires:
+                        for f in range(self.FIELD_COUNT):
+                            item = self._field_item(row, f)
+                            mins[f] = max(mins[f], math.ceil(body_metrics.horizontalAdvance(item.text())) + 8)
+                            if f == 0:
+                                item.setData(Qt.ItemDataRole.UserRole, pin_index)
+                            t.setItem(r, first_col + f, item)
+                        r += 1
             alt = QColor(_CardGridTable.GROUP_ALT_COLOR)
             for r in range(t.rowCount()):
                 for c in range(t.columnCount()):
+                    if c % _CardGridTable.STRIDE == self.FIELD_COUNT:
+                        continue
                     item = t.item(r, c)
                     if item is None:
                         item = QTableWidgetItem("")
                         t.setItem(r, c, item)
-                    if (c // self.FIELD_COUNT) % 2 == 1:
+                    if (c // _CardGridTable.STRIDE) % 2 == 1:
                         item.setBackground(alt)
+            self._min_col_widths = mins
         finally:
             self._rebuilding = False
         self._col_px = []       # 列数可能变化，重新按比例铺满
+        width = self.width()
+        height = self.height()
+        count = self._field_columns()
+        if previous_widths and len(previous_widths) != count:
+            widths = list(previous_widths[:count])
+            first_group = previous_widths[:self.FIELD_COUNT]
+            while len(widths) < count:
+                widths.extend(first_group)
+            width = sum(widths) + self._gap_width() + 2
+            if not fit_widths:
+                self._saved_px = widths
+            if self._height_fixed and old_rows:
+                # 只重排数据行，标题和表头各保留一行。多根线占用的行数也计入新高度。
+                rows = t.rowCount()
+                body_h = max(self._row_min * rows, round(old_body_h * rows / old_rows))
+                height = self.TITLE_H + self._head_h + body_h + 1
+                self._explicit_h = height
+        if fit_widths:
+            weights = [self._col_weights[i % len(self._col_weights)]
+                       for i in range(count)]
+            mins = self._min_col_widths * groups
+            # 多组表格可能已经压到各列最小宽度，按预览比例扩大到所需最小总宽。
+            required = math.ceil(sum(weights) * max(m / w for m, w in zip(mins, weights)))
+            width = max(width, required + self._gap_width() + 2)
+        if width != self.width() or height != self.height():
+            self.resize(width, height)
         self._relayout()
 
 
@@ -2000,6 +2167,11 @@ class _HarnessCard:
         self.base_dx = (self.table.x() - self.image.x()) / max(1e-6, self.scale)
         self.base_dy = (self.table.y() - self.image.y()) / max(1e-6, self.scale)
 
+    def update_table_base_size(self):
+        self.base_tw = self.table.width() / self.scale
+        self.base_th = self.table.height() / self.scale
+        self.table.set_base_size(self.base_tw, self.base_th)
+
     def set_scale(self, scale):
         """整体缩放：图片块与表格块按基准尺寸同比缩放，并保持相对位置。"""
         try:
@@ -2051,73 +2223,30 @@ class _HarnessCard:
 
 
 
-class _LengthDialog(QDialog):
-    """分段长度输入框；Esc 明确关闭且不写值（reject 后 value() 返回 None）。"""
-
-    def __init__(self, title, label, value=0.0, parent=None):
-        super().__init__(parent)
-        self._result = None
-        self.setWindowTitle(title)
-        lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(label))
-        self.sp_len = QDoubleSpinBox()
-        self.sp_len.setRange(0.0, 1e7)
-        self.sp_len.setDecimals(2)
-        self.sp_len.setSuffix(" mm")
-        self.sp_len.setSpecialValueText(i18n.tr("未填"))
-        self.sp_len.setValue(float(value or 0.0))
-        lay.addWidget(self.sp_len)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
-        self.sp_len.setFocus()
-        self.resize(300, 120)
-
-    def _accept(self):
-        self._result = float(self.sp_len.value())
-        self.accept()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self._result = None
-            self.reject()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def value(self):
-        return self._result
-
-
 class _TableStyleDialog(QDialog):
-    """表格样式（全局）：预览表格直接拖列线定比例 + 列数 / 宽高 / 字号。
-
-    预览就是一张真实 QTableWidget：列数 = 实际列数（每组 4 个字段），
-    用户拖动列分隔线后，该比例立即成为全局默认，并作用于当前所有表格
-    与之后新拖入的表格。
-    """
+    """预览当前表格的列组数，并编辑共用的列宽比例和字号。"""
 
     PREVIEW_W = 560
     FIELD_COUNT = 4
     HEADERS = ("引脚号", "线号", "线径", "颜色")
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, columns=None, column_widths=None):
         super().__init__(parent)
         self.setWindowTitle(i18n.tr("表格样式"))
         style = harness_config.table_style()
         self._preview_guard = False
         self._ratio = [max(0.1, float(v)) for v in style["ratio"]]
-        self._style_col_widths = [float(v) for v in (style.get("col_widths") or [])]
+        self._style_col_widths = harness_config.parse_col_widths(column_widths or style["col_widths"])
         self._col_widths = []      # 预览逐列宽度（长度 = 组数 × 4）
+        self.widths_changed = False
         self._preview_total = 0    # 预览表格固定总宽（拖动列线时不变）
         lay = QVBoxLayout(self)
         form = QFormLayout()
         self.sp_cols = QSpinBox()
         self.sp_cols.setRange(1, 16)
-        self.sp_cols.setValue(int(harness_config.num("table_cols")))
-        self.sp_cols.setSuffix(" 组")
+        default_columns = 1 if columns is None else columns
+        self.sp_cols.setValue(int(default_columns))
+        self.sp_cols.setSuffix(i18n.tr(" 组"))
         form.addRow(i18n.tr("列数（每组 4 列）"), self.sp_cols)
         self.sp_head = QDoubleSpinBox()
         self.sp_head.setRange(harness_config.TABLE_PT_MIN,
@@ -2133,6 +2262,18 @@ class _TableStyleDialog(QDialog):
         self.sp_body.setSuffix(" pt")
         self.sp_body.setValue(float(style["body_pt"]))
         form.addRow(i18n.tr("正文字号"), self.sp_body)
+        assets = Path(__file__).with_name("assets")
+        arrow = "light" if theme.is_dark(theme.current()) else "dark"
+        arrow_style = f'''
+            QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+                image: url("{(assets / f'spin_up_{arrow}.svg').as_posix()}"); width: 7px; height: 6px;
+            }}
+            QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+                image: url("{(assets / f'dropdown_{arrow}.svg').as_posix()}"); width: 7px; height: 6px;
+            }}
+        '''
+        for spin in (self.sp_cols, self.sp_head, self.sp_body):
+            spin.setStyleSheet(arrow_style)
         lay.addLayout(form)
 
         tip = QLabel(i18n.tr("拖动下方预览表格的列分隔线即可调整列宽比例。"))
@@ -2161,13 +2302,12 @@ class _TableStyleDialog(QDialog):
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(8)
         header.sectionResized.connect(self._on_preview_section_resized)
-        lay.addWidget(self.preview)
-        # 逐列百分比（拖动时实时更新，总和恒为 100%）
-        self.lbl_pct = QLabel("")
-        self.lbl_pct.setWordWrap(True)
-        self.lbl_pct.setStyleSheet(
-            "background:transparent;color:#5a6472;font-size:11px;")
-        lay.addWidget(self.lbl_pct)
+        self.preview_scroll = QScrollArea(self)
+        self.preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.preview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.preview_scroll.setWidget(self.preview)
+        self.preview_scroll.setMinimumWidth(self.PREVIEW_W)
+        lay.addWidget(self.preview_scroll)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel)
@@ -2200,7 +2340,6 @@ class _TableStyleDialog(QDialog):
                     self.preview.setItem(r, c, item)
         finally:
             self._preview_guard = False
-        self._col_widths = []
         self._refresh_preview()
 
     def _preview_mins(self):
@@ -2234,11 +2373,11 @@ class _TableStyleDialog(QDialog):
         if n <= 0:
             return
         cols = max(1, n // self.FIELD_COUNT)
-        # 每组至少 220px，保证「引脚号」等表头文字在预览里不被省略
-        avail = max(4, max(self.PREVIEW_W, cols * 220) - 2)
-        self._col_widths = self._pad_widths(n)
         mins = self._preview_mins()
-        mins_all = [mins[i % self.FIELD_COUNT] for i in range(n)]
+        mins_all = mins * cols
+        # 即使字号较大，也给拖动分隔线留出可重新分配的空间。
+        avail = max(self.PREVIEW_W - 2, cols * 220 - 2, sum(mins_all) + 32 * cols)
+        self._col_widths = self._pad_widths(n)
         total = max(0.1, float(sum(self._col_widths)))
         widths = [max(mins_all[i], int(round(avail * self._col_widths[i] / total)))
                   for i in range(n)]
@@ -2266,20 +2405,6 @@ class _TableStyleDialog(QDialog):
             self.preview.setFixedWidth(self._preview_total + 2)
         finally:
             self._preview_guard = False
-        self._update_pct_label()
-
-    def _update_pct_label(self):
-        """预览逐列百分比文本（总和恒为 100%）。"""
-        n = self.preview.columnCount()
-        if not n:
-            self.lbl_pct.setText("")
-            return
-        widths = [max(0, self.preview.columnWidth(c)) for c in range(n)]
-        total = max(1, sum(widths))
-        pcts = [100.0 * w / total for w in widths]
-        self.lbl_pct.setText(" · ".join(
-            f"列 {i + 1}: {p:.1f}%" for i, p in enumerate(pcts))
-            + f"　（合计 {sum(pcts):.1f}%）")
 
     def _on_preview_section_resized(self, index, old, new):
         if self._preview_guard:
@@ -2300,6 +2425,7 @@ class _TableStyleDialog(QDialog):
         min_b = min(right, mins[(index + 1) % self.FIELD_COUNT])
         a = max(min_a, min(pair_total - min_b, int(new)))
         b = pair_total - a
+        self.widths_changed |= a != old
         if len(self._col_widths) != n:
             self._col_widths = [float(self.preview.columnWidth(c)) for c in range(n)]
         self._col_widths[index] = float(a)
@@ -2314,7 +2440,6 @@ class _TableStyleDialog(QDialog):
         g0 = self._col_widths[:self.FIELD_COUNT]
         base = max(1.0, min(g0))
         self._ratio = [max(0.1, w / base) for w in g0]
-        self._update_pct_label()
 
     def _refresh_preview(self):
         head = QFont(self.preview.horizontalHeader().font())
@@ -2333,6 +2458,8 @@ class _TableStyleDialog(QDialog):
                             for r in range(self.preview.rowCount()))
         self.preview.setFixedHeight(head_h + actual_rows_h)
         self._apply_ratio_widths()
+        scrollbar = self.preview_scroll.horizontalScrollBar()
+        self.preview_scroll.setFixedHeight(self.preview.height() + scrollbar.sizeHint().height())
 
     def _apply_stylesheet_fonts(self, body_pt, head_pt):
         self.preview.setStyleSheet(
@@ -2349,14 +2476,12 @@ class _TableStyleDialog(QDialog):
 
     # ---------- 保存 ----------
     def _accept(self):
-        widths = list(self._col_widths) or self._pad_widths(
-            max(1, self.sp_cols.value()) * self.FIELD_COUNT)
+        widths = self._col_widths if self.widths_changed else None
         harness_config.set_table_style(
-            ratio=self._ratio,
+            ratio=self._ratio if self.widths_changed else None,
             col_widths=widths,
             head_pt=self.sp_head.value(),
             body_pt=self.sp_body.value())
-        harness_config.set_num("table_cols", int(self.sp_cols.value()))
         self.accept()
 
     def style(self):
@@ -2410,7 +2535,7 @@ class _TextDialog(QDialog):
         if not c.isValid():
             c = QColor(TEXT_COLOR_DEFAULT)
             self._color = c.name()
-        fg = _readable_text_color(c.name())
+        fg = "#000000" if c.lightness() >= 145 else "#ffffff"
         self.btn_color.setText(c.name())
         self.btn_color.setStyleSheet(
             f"QPushButton{{background:{c.name()};color:{fg};"
@@ -2447,6 +2572,7 @@ class _HarnessView(QGraphicsView):
         canvas.view = self
         self.zoom = 1.0
         self._pan_from = None
+        self._right_click_start = None
         self._pan_moved = False
         self._pan_button = Qt.MouseButton.RightButton
         self._scene = QGraphicsScene(self)
@@ -2599,6 +2725,7 @@ class _HarnessView(QGraphicsView):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.RightButton:
+            self._right_click_start = event.globalPosition().toPoint()
             self._pan_button = Qt.MouseButton.RightButton
             self.begin_right_pan(event.globalPosition().toPoint())
             event.accept()
@@ -2613,6 +2740,10 @@ class _HarnessView(QGraphicsView):
     def mouseMoveEvent(self, event):
         if self._pan_from is not None \
                 and event.buttons() & self._pan_button:
+            if (self._right_click_start is not None
+                    and (event.globalPosition().toPoint() - self._right_click_start).manhattanLength()
+                    >= QApplication.startDragDistance()):
+                self._right_click_start = None
             self.right_pan_to(event.globalPosition().toPoint())
             event.accept()
             return
@@ -2620,7 +2751,15 @@ class _HarnessView(QGraphicsView):
 
     def mouseReleaseEvent(self, event):
         if self._pan_from is not None and event.button() == self._pan_button:
+            start = self._right_click_start
+            self._right_click_start = None
             self.end_right_pan()
+            if start is not None and self.canvas.interaction == "none":
+                pos = self.proxy.mapFromScene(self.mapToScene(event.position().toPoint()))
+                if self.canvas.childAt(pos.toPoint()) is None:
+                    item = self.canvas.graphics.object_at(pos)
+                    if item is not None:
+                        self.canvas.graphic_context_requested.emit(item, start)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -2631,18 +2770,30 @@ class _HarnessView(QGraphicsView):
 
     # ---------- 拖放 ----------
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat(MIME_HARNESS):
+        if any(event.mimeData().hasFormat(fmt) for fmt in (MIME_HARNESS, IMAGE_ASSET_MIME)):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat(MIME_HARNESS):
+        if any(event.mimeData().hasFormat(fmt) for fmt in (MIME_HARNESS, IMAGE_ASSET_MIME)):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        if event.mimeData().hasFormat(IMAGE_ASSET_MIME):
+            try:
+                asset_id = int(bytes(event.mimeData().data(IMAGE_ASSET_MIME)))
+            except ValueError:
+                event.ignore()
+                return
+            pos = self.proxy.mapFromScene(self.mapToScene(event.position().toPoint()))
+            if self.canvas.place_graphic_image(asset_id, pos):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         if not event.mimeData().hasFormat(MIME_HARNESS):
             event.ignore()
             return
@@ -2663,7 +2814,6 @@ class _HarnessCanvas(QWidget):
 
     connector_dropped = Signal(int, int, QPoint)
     line_done = Signal(list, list)
-    segment_picked = Signal(int, int)      # (电缆索引, 分段索引)
     bundle_edit_requested = Signal(int)
     bundle_label_requested = Signal(int, object)
     connection_label_requested = Signal(int, str)
@@ -2676,14 +2826,18 @@ class _HarnessCanvas(QWidget):
     card_delete_requested = Signal(object)
     card_scale_requested = Signal(object, float)
     card_columns_requested = Signal(object)
-    table_style_requested = Signal()
+    table_style_requested = Signal(object)
     # 29：双击图纸名称 → 编辑图框内容；文字工具放置 / 双击编辑文字
     frame_edit_requested = Signal()
     text_create_requested = Signal(float, float)
     text_edit_requested = Signal(str)
+    graphic_edit_requested = Signal(object)
+    graphic_context_requested = Signal(object, QPoint)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, db=None):
         super().__init__(parent)
+        self.graphics = HarnessGraphics(self, db)
+        self._graphic_draft = None
         self.setAcceptDrops(True)
         self.setMouseTracking(True)   # 绘制时移动鼠标即实时预览橡皮筋 / 对齐虚线
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -2731,6 +2885,10 @@ class _HarnessCanvas(QWidget):
         self._selected_cards = []
         self._group_origins = None
         self._group_anchor = None
+        self._group_cables = {}
+        self._group_wire_press = None
+        self._group_delta = (0, 0)
+        self._table_anchor_drag = None
         # Ctrl + 拖动：同一卡片的图片块与表格块一起平移（保持相对偏移）
         self._pair_origins = None
         self._pair_anchor = None
@@ -2740,7 +2898,7 @@ class _HarnessCanvas(QWidget):
         self._content_w = 0
         self._content_h = 0
         self.view_zoom = 1.0          # 由视图滚轮缩放同步，用于按屏幕像素换算吸附容差
-        self._snap_kind = None        # center / edge / cable / grid，用于吸附视觉反馈
+        self._snap_kind = None        # table / junction / cable，用于吸附视觉反馈
         # 画布背景图与导出标记（导出时固定白纸、不画背景图）
         self._bg_cfg = canvas_background.load("harness")
         self.export_mode = False
@@ -2866,16 +3024,10 @@ class _HarnessCanvas(QWidget):
         tolerance = 8.0 / max(0.2, self.view_zoom)
         closest = {}
 
-        def anchor_block(anchor):
-            if not anchor:
-                return None
-            card = self.card_for(anchor.get("part_id"), anchor.get("connector_id"))
-            if card is None:
-                return None
-            return card.table if anchor.get("kind") == "table" or card.image.isHidden() else card.image
-
-        for bundle in self.bundles:
-            blocks = [anchor_block(bundle.get(key)) for key in ("anchor_start", "anchor_end")]
+        for index, bundle in enumerate(self.bundles):
+            if self._group_cables.get(index, (False,))[0]:
+                continue
+            blocks = [self._anchor_block(bundle.get(key)) for key in ("anchor_start", "anchor_end")]
             if not any(block in origins for block in blocks):
                 continue
             segments = self.bundle_segments(bundle)
@@ -3334,9 +3486,12 @@ class _HarnessCanvas(QWidget):
         """23：当前是否存在任何选中态（供 Esc 统一退出选择）。"""
         return (bool(self._selected_cards) or self._selected_bundle is not None
                 or bool(self.selected_segments) or self._conn_focus is not None
-                or self._label_selected is not None or bool(self.selected_wires))
+                or self._label_selected is not None or bool(self.selected_wires)
+                or bool(self.graphics.selectedItems()))
 
-    def clear_selection(self):
+    def clear_selection(self, *, keep_graphics=False):
+        if not keep_graphics:
+            self.graphics.clearSelection()
         changed = (bool(self._selected_cards) or self._selected_bundle is not None
                    or bool(self.selected_segments) or self._conn_focus is not None
                    or self._hover_conn is not None or self._label_selected is not None
@@ -3498,6 +3653,7 @@ class _HarnessCanvas(QWidget):
             return False
         if len(segs) <= 1:
             return self.remove_bundle(bi)
+        colors = _segment_colors(b, len(segs))
         lens = list(b.get("seg_lengths") or [])
         if len(lens) != len(segs):
             lens = [None] * len(segs)
@@ -3536,6 +3692,7 @@ class _HarnessCanvas(QWidget):
             # 删除首段：剩下的一截仍存在，但起点不再挂接插头 → 线号清空
             b["points"] = right_pts
             b["seg_lengths"] = lens[si + 1:]
+            b["segment_colors"] = colors[si + 1:]
             b["seg_len_hide"] = hides[si + 1:]
             apply_breaks(b, keep_all)
             b["anchor_start"] = None
@@ -3545,6 +3702,7 @@ class _HarnessCanvas(QWidget):
             # 删除末段：终点解除挂接，线号清空
             b["points"] = left_pts
             b["seg_lengths"] = lens[:si]
+            b["segment_colors"] = colors[:si]
             b["seg_len_hide"] = hides[:si]
             apply_breaks(b, keep_all)
             b["anchor_end"] = None
@@ -3556,12 +3714,14 @@ class _HarnessCanvas(QWidget):
             right = dict(b)
             b["points"] = left_pts
             b["seg_lengths"] = lens[:si]
+            b["segment_colors"] = colors[:si]
             b["seg_len_hide"] = hides[:si]
             apply_breaks(b, [k for k in keep_all if k < si - 1])
             b["anchor_end"] = None
             right["uid"] = str(uuid.uuid4())
             right["points"] = right_pts
             right["seg_lengths"] = lens[si + 1:]
+            right["segment_colors"] = colors[si + 1:]
             right["seg_len_hide"] = hides[si + 1:]
             apply_breaks(right, [k for k in keep_all if k > si])
             right["anchor_start"] = None
@@ -3624,6 +3784,8 @@ class _HarnessCanvas(QWidget):
                       else {"label": "", "label_off": [0.0, 0.0]} for k in keep_idx]
         pts = self._join_subs(subs)
         b["points"] = pts
+        colors = _segment_colors(b, len(segs))
+        b["segment_colors"] = colors[1:] if which == "start" else colors[:-1]
         b["seg_lengths"] = keep_lens
         b["break_fracs"] = [round(f, 6) for f in
                             (self._frac_of_point(pts, pt) for pt in keep_breaks
@@ -3695,6 +3857,9 @@ class _HarnessCanvas(QWidget):
             new_lens = (lens[:idx] + [self._sum_lengths(lens[idx], lens[idx + 1])]
                         + lens[idx + 2:])
             b["points"] = pts
+            colors = _segment_colors(b, len(bps) + 1)
+            b["segment_colors"] = (
+                colors[:idx] + [colors[idx] or colors[idx + 1]] + colors[idx + 2:])
             b["seg_lengths"] = new_lens
             b["break_fracs"] = [round(self._frac_of_point(pts, pt), 6)
                                 for _j, pt, _n in remain]
@@ -3757,6 +3922,7 @@ class _HarnessCanvas(QWidget):
         while len(notes) < len(old):
             notes.append({"label": "", "label_off": [0.0, 0.0]})
         new_fracs = old[:idx] + [frac] + old[idx:]
+        _remap_segment_colors(b, old, new_fracs)
         b["break_fracs"] = new_fracs
         b["break_notes"] = (notes[:idx]
                             + [{"label": "", "label_off": [0.0, 0.0]}]
@@ -4013,6 +4179,9 @@ class _HarnessCanvas(QWidget):
         b["points"] = pts
         b["break_fracs"] = fracs
         b["break_notes"] = new_notes
+        colors = _segment_colors(b, len(segs))
+        b["segment_colors"] = (
+            colors[:lo] + [colors[lo] or colors[lo + 1]] + colors[lo + 2:])
         b["seg_lengths"] = lens[:lo] + [None] + lens[lo + 2:]
         b["seg_len_off"] = offs[:lo] + [[0.0, 0.0]] + offs[lo + 2:]
         b["seg_len_hide"] = hides[:lo] + [False] + hides[lo + 2:]
@@ -4110,6 +4279,7 @@ class _HarnessCanvas(QWidget):
                 merged["seg_lengths"] = [None] * (len(order) + 1)
                 merged["seg_len_off"] = [[0.0, 0.0] for _ in range(len(order) + 1)]
                 merged["seg_len_hide"] = [False] * (len(order) + 1)
+        self._inherit_merged_colors(merged, (b1, b2))
         self._refresh_endpoint_joints()
         self.update()
         self.bundles_changed.emit()
@@ -4135,7 +4305,9 @@ class _HarnessCanvas(QWidget):
             "wires": list(b.get("wires") or []),
             "wire": str(b.get("wire") or ""),
             "auto": bool(b.get("auto")),
+            "draw_color": self.segment_render_color(b, si),
         }
+        colors = _segment_colors(b, len(segs))
         lens = list(b.get("seg_lengths") or [])
         if len(lens) != len(segs):
             lens = [None] * len(segs)
@@ -4172,12 +4344,14 @@ class _HarnessCanvas(QWidget):
         elif not left_pts:
             b["points"] = right_pts
             b["seg_lengths"] = lens[si + 1:]
+            b["segment_colors"] = colors[si + 1:]
             b["seg_len_hide"] = hides[si + 1:]
             apply_breaks(b, keep_all)
             b["anchor_start"] = None
         elif not right_pts:
             b["points"] = left_pts
             b["seg_lengths"] = lens[:si]
+            b["segment_colors"] = colors[:si]
             b["seg_len_hide"] = hides[:si]
             apply_breaks(b, keep_all)
             b["anchor_end"] = None
@@ -4185,12 +4359,14 @@ class _HarnessCanvas(QWidget):
             right = dict(b)
             b["points"] = left_pts
             b["seg_lengths"] = lens[:si]
+            b["segment_colors"] = colors[:si]
             b["seg_len_hide"] = hides[:si]
             apply_breaks(b, [k for k in keep_all if k < si - 1])
             b["anchor_end"] = None
             right["uid"] = str(uuid.uuid4())
             right["points"] = right_pts
             right["seg_lengths"] = lens[si + 1:]
+            right["segment_colors"] = colors[si + 1:]
             right["seg_len_hide"] = hides[si + 1:]
             apply_breaks(right, [k for k in keep_all if k > si])
             right["anchor_start"] = None
@@ -4275,6 +4451,7 @@ class _HarnessCanvas(QWidget):
                 merged["seg_lengths"] = [None, None]
                 merged["seg_len_off"] = [[0.0, 0.0], [0.0, 0.0]]
                 merged["seg_len_hide"] = [False, False]
+        self._inherit_merged_colors(merged, (piece1, piece2))
         self.bundles.append(merged)
         self._refresh_endpoint_joints()
         self.update()
@@ -4323,6 +4500,9 @@ class _HarnessCanvas(QWidget):
             new_hide = []
         remain = bps[:idx] + bps[idx + 1:]
         bundle["points"] = pts
+        colors = _segment_colors(bundle, len(bps) + 1)
+        bundle["segment_colors"] = (
+            colors[:idx] + [colors[idx] or colors[idx + 1]] + colors[idx + 2:])
         bundle["seg_lengths"] = new_lens
         bundle["seg_len_off"] = [[0.0, 0.0] for _ in new_lens]
         if hides:
@@ -4724,7 +4904,13 @@ class _HarnessCanvas(QWidget):
         标注 → 连接点 → 局部段（同一条电缆从后往前）→ 整条电缆（索引从大到小）
         → 卡片，保证先删某类不会让其余选中对象失效或删错。
         """
-        done = False
+        selected_graphics = self.graphics.selectedItems()
+        for item in selected_graphics:
+            self.graphics.removeItem(item)
+        if selected_graphics:
+            self.graphics.mark_dirty()
+            self.graphics.commit()
+        done = bool(selected_graphics)
         if self._label_selected is not None:
             done = self.delete_selected_label() or done
         if self._conn_focus is not None:
@@ -4773,7 +4959,7 @@ class _HarnessCanvas(QWidget):
         return bool(0 <= si < len(arr) and arr[si])
 
     def delete_selected_label(self):
-        """删除当前选中的标注：只清文字 / 隐藏长度，不删除电缆、分段与连接点本体。"""
+        """删除当前选中的标注：只清文字，不删除电缆、分段与连接点本体。"""
         sel = self._label_selected
         if not sel:
             return False
@@ -4801,16 +4987,6 @@ class _HarnessCanvas(QWidget):
             target["label"] = ""
             if not (isinstance(key, str) and key.startswith("break:")):
                 target["note"] = ""
-        elif kind == "length":
-            si = sel[2]
-            self.ensure_bundle_segments(b)
-            if not 0 <= si < len(self.bundle_segments(b)):
-                return False
-            arr = list(b.get("seg_len_hide") or [])
-            while len(arr) <= si:
-                arr.append(False)
-            arr[si] = True
-            b["seg_len_hide"] = arr
         else:
             return False
         self._label_selected = None
@@ -4820,6 +4996,7 @@ class _HarnessCanvas(QWidget):
 
     def _select_label(self, sel):
         """单击标注 → 只选中标注本身（互斥清空电缆/段/连接点/卡片选中）。"""
+        self.graphics.clearSelection()
         self._label_selected = sel
         self._selected_cards = []
         self._selected_bundle = None
@@ -4921,23 +5098,71 @@ class _HarnessCanvas(QWidget):
         """按下任一块时，若当前是多选则记录所有选中块的起始位置。"""
         if (block.card is not None and (len(self._selected_cards) > 1 or self.selected_segments)
                 and block.card in self._selected_cards):
-            self._group_origins = self.origins_for_selection()
-            self._group_anchor = block
+            self._start_group_drag(block)
         else:
-            self._group_origins = None
-            self._group_anchor = None
+            self.end_group_drag()
+
+    def _start_group_drag(self, block=None):
+        """整束全选且关联的插头和接点都能随动时，才平移所有顶点。"""
+        from copy import deepcopy
+
+        self._group_origins = self.origins_for_selection()
+        self._group_anchor = block
+        self._group_delta = (0, 0)
+        blocks = {widget for widget, _ in self._group_origins}
+        picked = set(self.selected_segments)
+        attached = set()
+        rigid = set()
+        for i, bundle in enumerate(self.bundles):
+            anchors = [bundle[key] for key in ("anchor_start", "anchor_end") if bundle.get(key)]
+            endpoints = [self._anchor_block(anchor) for anchor in anchors]
+            if any(end in blocks for end in endpoints):
+                attached.add(i)
+            segments = self.bundle_segments(bundle)
+            if (segments and all(end in blocks for end in endpoints)
+                    and (i == self._selected_bundle or all((i, si) in picked for si in range(len(segments))))):
+                rigid.add(i)
+        if rigid and len(rigid) != len(self.bundles):
+            indices = {id(bundle): i for i, bundle in enumerate(self.bundles)}
+            linked = [set() for _ in self.bundles]
+            for i, bundle in enumerate(self.bundles):
+                points = bundle.get("points") or []
+                if len(points) < 2:
+                    continue
+                contacts = [QPointF(*points[0]), QPointF(*points[-1]),
+                            *self.break_points(bundle), *self.joint_points(bundle)]
+                for point in contacts:
+                    for kind, other, _, _ in self._iter_supports_in(self.bundles, i, point):
+                        if kind != "own_anchor":
+                            j = indices[id(other)]
+                            linked[i].add(j)
+                            linked[j].add(i)
+            pending = [i for i in rigid if linked[i] - rigid]
+            for i in pending:
+                if i in rigid:
+                    rigid.remove(i)
+                    pending.extend(linked[i] & rigid)
+        self._group_cables = {}
+        for i in attached | rigid:
+            bundle = self.bundles[i]
+            geometry = {field: bundle[field] for field in ("points", "break_fracs", "joint_pts")
+                        if field in bundle}
+            self._group_cables[i] = i in rigid, deepcopy(geometry)
 
     def group_drag_active(self, block):
         return self._group_origins is not None and block is self._group_anchor
 
     def update_group_drag(self, dx, dy):
         if self._group_origins:
-            self.move_blocks(self._group_origins, dx, dy)
+            self.move_blocks(self._group_origins, dx, dy, group=True)
             self.update()
 
     def end_group_drag(self):
         self._group_origins = None
         self._group_anchor = None
+        self._group_cables = {}
+        self._group_wire_press = None
+        self._group_delta = (0, 0)
 
     def _begin_junction_drag(self, bi, key, point, cursor):
         if not key.startswith(("break:", "joint:", "bend:")):
@@ -5125,16 +5350,18 @@ class _HarnessCanvas(QWidget):
         self._pair_origins = None
         self._pair_anchor = None
 
-    def move_blocks(self, origins, dx, dy):
+    def move_blocks(self, origins, dx, dy, *, group=False):
         """按拖动起点整体平移：所有块共用同一位移并限制在画布内，相对位置不变。"""
         if not origins:
             return
-        # 块的实际父容器就是画布；边界用纸张内框，保证不会拖出图纸
-        bounds = self._paper_bounds()
-        min_dx = max(bounds.left() - origin.x() for _b, origin in origins)
-        max_dx = min(bounds.right() - b.width() - origin.x() for b, origin in origins)
-        min_dy = max(bounds.top() - origin.y() for _b, origin in origins)
-        max_dy = min(bounds.bottom() - b.height() - origin.y() for b, origin in origins)
+        # 插头图和导线随表格一起移动，边界只看各表格中心。
+        bounds = self.rect() if group else self._paper_bounds()
+        tables = [(block, origin) for block, origin in origins if isinstance(block, _CardTable)]
+        centers = [origin + block.rect().center() for block, origin in tables or origins]
+        min_dx = bounds.left() - min(point.x() for point in centers)
+        max_dx = bounds.right() - max(point.x() for point in centers)
+        min_dy = bounds.top() - min(point.y() for point in centers)
+        max_dy = bounds.bottom() - max(point.y() for point in centers)
         if min_dx > max_dx:
             min_dx = max_dx = 0
         if min_dy > max_dy:
@@ -5146,43 +5373,50 @@ class _HarnessCanvas(QWidget):
                 block.move(QPoint(int(origin.x() + dx), int(origin.y() + dy)))
             except RuntimeError:
                 continue
-        self.sync_card_links()
+        if group:
+            self._group_delta = (dx, dy)
+            for i, (rigid, original) in self._group_cables.items():
+                bundle = self.bundles[i]
+                for field, values in original.items():
+                    if field in ("points", "joint_pts"):
+                        bundle[field] = [[x + dx, y + dy] if rigid else [x, y] for x, y in values]
+                    else:
+                        bundle[field] = list(values)
+            self.sync_card_links(self.bundles[i] for i, (rigid, _) in self._group_cables.items() if not rigid)
+        else:
+            self.sync_card_links()
 
     def selected_scale(self):
         return self._selected_cards[0].scale if self._selected_cards else None
 
     def clamp_pair(self, moved):
-        """图片 / 表格相对距离超过“图片与表格最大距离”时把刚拖的块夹回上限。"""
+        """按两块边缘之间的空隙限距，避免较宽的表格限制贴着它的图示。"""
         card = moved.card
         if card is None:
             return
         other = card.table if moved is card.image else card.image
         if other is None or other.isHidden():
             return
-        try:
-            limit = max(40, int(harness_config.num("pair_limit")))
-            mc = QPointF(moved.geometry().center())
-            oc = QPointF(other.geometry().center())
-        except (RuntimeError, TypeError, ValueError):
-            return
-        dx, dy = mc.x() - oc.x(), mc.y() - oc.y()
+        limit = harness_config.num("pair_limit")
+        rect, fixed = QRectF(moved.geometry()), QRectF(other.geometry())
+        dx = max(0.0, rect.left() - fixed.right()) - max(0.0, fixed.left() - rect.right())
+        dy = max(0.0, rect.top() - fixed.bottom()) - max(0.0, fixed.top() - rect.bottom())
         dist = math.hypot(dx, dy)
-        if dist <= limit or dist < 0.01:
+        if dist <= limit:
             return
-        ux, uy = dx / dist, dy / dist
-        target = QPointF(oc.x() + ux * limit, oc.y() + uy * limit)
-        pos = QPoint(int(target.x() - moved.width() / 2),
-                     int(target.y() - moved.height() / 2))
+        pos = moved.pos() + QPoint(int(dx * limit / dist) - int(dx), int(dy * limit / dist) - int(dy))
         bounds = self._paper_bounds()
         if not bounds.isNull():
-            pos = QPoint(max(bounds.left(), min(pos.x(), bounds.right() - moved.width())),
-                         max(bounds.top(), min(pos.y(), bounds.bottom() - moved.height())))
+            offset = moved.rect().center()
+            center = pos + offset
+            pos = QPoint(max(bounds.left(), min(center.x(), bounds.right())),
+                         max(bounds.top(), min(center.y(), bounds.bottom()))) - offset
         moved.move(pos)
         card.update_offsets()
 
-    # ---------- 连线端点吸附（27：取消图片中心，统一吸到引脚表） ----------
+    # ---------- 连线端点吸附 ----------
     def _connect_near(self, pos, tol=None):
-        """吸附到插头卡片：图片中心不再是连接点，一律吸到引脚表中心。"""
+        """靠近插头图示时，吸附到该插头的引脚表边缘。"""
         for card in self._cards:
             try:
                 if not card.table.isVisible():
@@ -5195,8 +5429,8 @@ class _HarnessCanvas(QWidget):
             pad = max(6.0, 36.0 / max(0.2, float(self.view_zoom or 1.0)))
             if (trect.adjusted(-pad, -pad, pad, pad).contains(pos)
                     or rect.adjusted(-pad, -pad, pad, pad).contains(pos)):
-                return QPointF(trect.center()), self._anchor_of(
-                    card, 0.5, 0.5, kind="table", conn=True)
+                origin = self._points[-1] if self._points else None
+                return self._border_point(trect, pos, origin), card
         return None, None
 
     @staticmethod
@@ -5235,7 +5469,8 @@ class _HarnessCanvas(QWidget):
                 continue
             if rect.adjusted(-tol, -tol, tol, tol).contains(pos):
                 rx, ry = self._edge_ratio(pos, rect, tol)
-                return self._anchor_of(card, rx, ry, kind="table", conn=True)
+                if rx in (0.0, 1.0) or ry in (0.0, 1.0):
+                    return self._anchor_of(card, rx, ry, kind="table", conn=True)
         for card in self._cards:
             try:
                 if not card.image.isVisible():
@@ -5257,6 +5492,9 @@ class _HarnessCanvas(QWidget):
         for bundle in self.bundles:
             for key in ("anchor_start", "anchor_end"):
                 anchor = bundle.get(key)
+                if isinstance(anchor, dict) and anchor.get("kind") == "table" and not (
+                        anchor.get("rx") in (0.0, 1.0) or anchor.get("ry") in (0.0, 1.0)):
+                    continue
                 point = self.anchor_point(anchor)
                 if point is None:
                     continue
@@ -5294,15 +5532,20 @@ class _HarnessCanvas(QWidget):
                     changed = True
         return changed
 
-    def anchor_point(self, anchor):
-        """锚点 → 当前画布坐标；卡片已删除返回 None。"""
+    def _anchor_block(self, anchor):
         if not isinstance(anchor, dict):
             return None
         card = self.card_for(anchor.get("part_id"), anchor.get("connector_id"))
         if card is None:
             return None
+        return card.table if anchor.get("kind") == "table" or card.image.isHidden() else card.image
+
+    def anchor_point(self, anchor):
+        """锚点 → 当前画布坐标；卡片已删除返回 None。"""
+        block = self._anchor_block(anchor)
+        if block is None:
+            return None
         try:
-            block = card.table if anchor.get("kind") == "table" or card.image.isHidden() else card.image
             if not block.isVisible():
                 return None
             rect = QRectF(block.geometry())
@@ -5313,7 +5556,7 @@ class _HarnessCanvas(QWidget):
         except (RuntimeError, TypeError, ValueError):
             return None
 
-    def sync_card_links(self):
+    def sync_card_links(self, bundles=None):
         """卡片移动 / 缩放 / 折叠后更新所有带锚点的线束端点。
 
         21：以离卡片最近的连接点（断点 / 折点）为基准——只搬被拖的一端，
@@ -5321,7 +5564,7 @@ class _HarnessCanvas(QWidget):
         它上面的其它电缆共点。没有折点/断点时另一端结尾自然保持不动。
         """
         changed = False
-        for bundle in self.bundles:
+        for bundle in self.bundles if bundles is None else bundles:
             if not isinstance(bundle, dict):
                 continue
             pts = bundle.get("points") or []
@@ -5343,6 +5586,68 @@ class _HarnessCanvas(QWidget):
             changed = True
         if changed:
             self.update()
+
+    def begin_table_anchor_drag(self, pos, *, table=None, hit=None):
+        if self.interaction != "none":
+            return False
+        if hit is None:
+            hit = self._connection_at(pos, tol=max(CONN_RADIUS, 8.0 / max(0.2, self.view_zoom)))
+        if hit is None:
+            return False
+        index, key, anchor, point = hit
+        if not isinstance(anchor, dict) or anchor.get("kind") != "table":
+            return False
+        block = self._anchor_block(anchor)
+        if block is None or (table is not None and block is not table):
+            return False
+        from copy import deepcopy
+
+        records = []
+        for bundle in self.bundles:
+            keys = []
+            for field in ("anchor_start", "anchor_end"):
+                other = bundle.get(field)
+                if self._anchor_block(other) is block and other.get("kind") == "table":
+                    contact = self.anchor_point(other)
+                    if contact is not None and QLineF(contact, point).length() <= 0.01:
+                        keys.append(field)
+            if keys:
+                geometry = deepcopy({field: bundle[field] for field in ("points", "break_fracs", "joint_pts")
+                                     if field in bundle})
+                records.append((bundle, [(field, dict(bundle[field])) for field in keys], geometry))
+        self.clear_selection()
+        self._conn_focus = (index, key)
+        self._table_anchor_drag = (block, point, point - pos, records, point)
+        self.setFocus()
+        self.update()
+        self.selection_changed.emit()
+        return True
+
+    def move_table_anchor(self, pos):
+        if self._table_anchor_drag is None:
+            return
+        block, origin, offset, records, previous = self._table_anchor_drag
+        rect = QRectF(block.geometry())
+        pos = QPointF(pos) + offset
+        point = self._nearest_table_edge(rect, pos)
+        if QLineF(point, previous).length() <= 0.01:
+            return
+        rx, ry = self._edge_ratio(point, rect, 0.01)
+        for bundle, anchors, geometry in records:
+            bundle.update(geometry)
+            for key, original in anchors:
+                bundle[key] = {**original, "rx": rx, "ry": ry}
+            if "joint_pts" in geometry:
+                bundle["joint_pts"] = [[point.x(), point.y()] if QLineF(origin, QPointF(*p)).length() <= 0.01
+                                       else list(p) for p in geometry["joint_pts"]]
+        self.sync_card_links(bundle for bundle, _, _ in records)
+        self._table_anchor_drag = (block, origin, offset, records, point)
+        self.update()
+
+    def end_table_anchor_drag(self):
+        drag, self._table_anchor_drag = self._table_anchor_drag, None
+        if drag is not None and drag[1] != drag[-1]:
+            self.bundles_changed.emit()
 
     # ---------- 线束 ----------
     def set_bundles(self, bundles):
@@ -5412,18 +5717,10 @@ class _HarnessCanvas(QWidget):
         return out
 
     def bundle_render_color(self, bundle):
-        """一条电缆的绘制颜色（hex）；无可用颜色返回空串走默认色。
-
-        优先级（固定）：
-        1. 顶部操作栏色块「线束颜色」——只决定绘图色，与标注颜色无关；
-        2. 该电缆中线号的线材颜色（单条线的颜色修改 / 未设置时的原有默认）；
-        3. 空串 → 默认黑（手画）/ 蓝虚线（自动）。
-        """
-        if not isinstance(bundle, dict):
-            return ""
-        cfg_hex = _global_bundle_hex()
-        if cfg_hex:
-            return cfg_hex
+        """Cable drawing color, independent of the schematic wire annotations."""
+        explicit = bundle.get("draw_color") or _legacy_bundle_color()
+        if explicit:
+            return explicit
         order = []
         main = str(bundle.get("wire") or "").strip()
         if main:
@@ -5434,6 +5731,24 @@ class _HarnessCanvas(QWidget):
             if hexv and QColor(hexv).isValid():
                 return hexv
         return ""
+
+    def segment_render_color(self, bundle, index, fallback=None):
+        colors = bundle.get("segment_colors") or []
+        if 0 <= index < len(colors) and colors[index]:
+            return colors[index]
+        return self.bundle_render_color(bundle) if fallback is None else fallback
+
+    def _inherit_merged_colors(self, merged, sources):
+        # Each remaining segment takes the color of its source at its midpoint.
+        pieces = [(sub, self.segment_render_color(bundle, index))
+                  for bundle in sources
+                  for index, (sub, _mid, _length) in enumerate(self.bundle_segments(bundle))]
+        merged["segment_colors"] = []
+        for _sub, mid, _length in self.bundle_segments(merged):
+            matches = [(QLineF(mid, nearest[0]).length(), color) for sub, color in pieces
+                       if mid is not None and (nearest := _nearest_on_polyline(sub, mid)) is not None]
+            merged["segment_colors"].append(min(matches, key=lambda match: match[0])[1]
+                                            if matches else "")
 
     def first_bundle_with_wires(self, names):
         """返回第一条包含任一名称的电缆中点；无匹配返回 None。"""
@@ -5447,9 +5762,9 @@ class _HarnessCanvas(QWidget):
 
 
     def set_interaction(self, mode):
-        self.interaction = mode if mode in ("draw", "length", "bundle_note",
-                                            "conn_note", "split", "merge",
-                                            "text") else "none"
+        self.interaction = mode if mode in ("draw", "bundle_note", "conn_note", "split", "merge", "text", *SHAPE_MODES) else "none"
+        self._graphic_draft = None
+        self.graphics.clearSelection()
         self._points = []
         self._merge_first = None
         self._cursor = None
@@ -6022,14 +6337,7 @@ class _HarnessCanvas(QWidget):
             dy = toward.y() - rect.center().y()
             start = rect.center()
         if abs(dx) < 0.01 and abs(dy) < 0.01:
-            # 没有方向（例如点在表格正中）：取离光标最近的边框，绝不落在表格内部
-            cands = [(abs(toward.y() - rect.top()), toward.x(), rect.top()),
-                     (abs(toward.y() - rect.bottom()), toward.x(), rect.bottom()),
-                     (abs(toward.x() - rect.left()), rect.left(), toward.y()),
-                     (abs(toward.x() - rect.right()), rect.right(), toward.y())]
-            _d, x, y = min(cands, key=lambda v: v[0])
-            return QPointF(max(rect.left(), min(rect.right(), x)),
-                           max(rect.top(), min(rect.bottom(), y)))
+            return _HarnessCanvas._nearest_table_edge(rect, toward)
         ts = []
         if abs(dx) > 1e-6:
             for x in (rect.left(), rect.right()):
@@ -6046,10 +6354,18 @@ class _HarnessCanvas(QWidget):
                     if rect.left() - 0.5 <= x <= rect.right() + 0.5:
                         ts.append((t, x, y))
         if not ts:
-            return QPointF(toward)
+            return _HarnessCanvas._nearest_table_edge(rect, toward)
         _, x, y = min(ts, key=lambda v: v[0])
         return QPointF(max(rect.left(), min(rect.right(), x)),
                        max(rect.top(), min(rect.bottom(), y)))
+
+    @staticmethod
+    def _nearest_table_edge(rect, pos):
+        x = max(rect.left(), min(rect.right(), pos.x()))
+        y = max(rect.top(), min(rect.bottom(), pos.y()))
+        edges = (QPointF(rect.left(), y), QPointF(rect.right(), y),
+                 QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        return min(edges, key=lambda edge: QLineF(edge, pos).length())
 
     def _dim_table(self, card, value):
         if card is None or card.table is None:
@@ -6128,7 +6444,7 @@ class _HarnessCanvas(QWidget):
         return QPointF(nx, ny)
 
     def _snap_draw_point(self, pos, ortho=False):
-        """落点捕捉：表格边框（连接点）→ 插头卡片中心 → 电缆点/段。
+        """落点捕捉：表格边框（连接点）→ 电缆点/段。
 
         对齐虚线只在“接近水平 / 竖直 / 已存在的对齐线”的容差内出现（约 5 屏幕像素），
         平常不绘制；不做网格吸附。
@@ -6166,18 +6482,11 @@ class _HarnessCanvas(QWidget):
             self._snap_kind = "junction"
             result = junction
         else:
-            # 28：正交模式下不再吸附图片/表格中心（会引入斜线），只走边框 / 电缆点
-            pt, anchor = ((None, None) if (ortho and self._points)
-                          else self._connect_near(pos))
+            pt, card = self._connect_near(pos)
             if pt is not None:
-                if anchor and anchor.get("kind") == "table":
-                    self._snap_kind = "table"
-                elif (anchor and float(anchor.get("rx", 0)) == 0.5
-                        and float(anchor.get("ry", 0)) == 0.5):
-                    self._snap_kind = "center"
-                else:
-                    self._snap_kind = "edge"
-                result = QPointF(pt)
+                self._snap_kind = "table"
+                self._snap_table = card
+                result = pt
             else:
                 pt = self._cable_point_near(raw if ortho else pos)
                 if pt is not None:
@@ -6275,6 +6584,12 @@ class _HarnessCanvas(QWidget):
                         continue
                     if b.get("break_fracs"):
                         continue    # 带独立分段的电缆不拼接，避免分段长度串段
+                    edge_a = len(self.break_fracs(a)) if join == "append" else 0
+                    color_a = self.segment_render_color(a, edge_a)
+                    color_b = self.segment_render_color(b, 0)
+                    if ((color_a or ("#1565c0" if a.get("auto") else BUNDLE_COLOR))
+                            != (color_b or ("#1565c0" if b.get("auto") else BUNDLE_COLOR))):
+                        continue    # 相接的不同颜色线段保持独立编辑
                     # 连接点处强制分段：任一方标记 split_guard，或接合点本身
                     # 是黑断点 / 红设备连接点，都不拼接（否则新线被母缆吞并）
                     if a.get("split_guard") or b.get("split_guard"):
@@ -6628,6 +6943,7 @@ class _HarnessCanvas(QWidget):
                     break
             notes.append(dict(hit) if hit is not None else
                          {"label": "", "label_off": [0.0, 0.0]})
+        _remap_segment_colors(bundle, old, clean)
         bundle["break_fracs"] = clean
         bundle["break_notes"] = notes
         bundle["seg_lengths"] = cls._remap_seg_lengths(
@@ -6706,6 +7022,7 @@ class _HarnessCanvas(QWidget):
         paper = self.frame_rect()
         p.fillRect(paper, QColor(PAGE_COLOR) if self.export_mode else page_color())
         self._paint_bundles(p)
+        self.graphics.draw(p, self.rect())
         self._paint_texts(p)
         # 图框/标题栏最后画：压住穿越图框的电缆与文字，保证图框文字清晰
         self._paint_frame(p)
@@ -6714,10 +7031,11 @@ class _HarnessCanvas(QWidget):
             self._paint_guides(p)
             self._paint_preview(p)
             self._paint_band(p)
+            self._paint_graphic_draft(p)
         if self._snap_pt is not None and not self.export_mode:
             # 吸附视觉反馈：中心吸附画高亮环 + 实心点，其它吸附画方框
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if self._snap_kind in ("center", "junction"):
+            if self._snap_kind == "junction":
                 p.setPen(QPen(QColor("#1565c0"), 2.0))
                 p.setBrush(QColor(21, 101, 192, 60))
                 p.drawEllipse(self._snap_pt, 10.0, 10.0)
@@ -6860,6 +7178,11 @@ class _HarnessCanvas(QWidget):
         p.drawLine(QPointF(x - a, y - a), QPointF(x + a, y + a))
         p.drawLine(QPointF(x + a, y - a), QPointF(x - a, y + a))
 
+    @staticmethod
+    def _paint_segment_path(painter, points):
+        for a, b in zip(points, points[1:]):
+            painter.drawLine(QPointF(*a), QPointF(*b))
+
     def _paint_bundles(self, p):
         f_b, col_b, fm_b = self._annot_font("bundle")
         f_c, col_c, fm_c = self._annot_font("conn")
@@ -6882,41 +7205,37 @@ class _HarnessCanvas(QWidget):
             highlighted = bool(path_segs)
             auto = bool(bundle.get("auto"))
             wire_hex = self.bundle_render_color(bundle)
-            # 5：有连接点的电缆按段独立，不再有“整条电缆”高亮
-            if not self.export_mode and b_idx == self._selected_bundle and not self.break_fracs(bundle):
-                pen = QPen(QColor("#f57c00"), 3.0)
-            elif auto:
-                # 自动电缆默认蓝虚线；有「线束颜色」时按该颜色绘制
-                pen = QPen(self._drawing_ink(wire_hex or "#1565c0"), 1.4, Qt.PenStyle.DashLine)
-            else:
-                # 手画电缆默认黑色实线；有「线束颜色」时按该颜色绘制
-                pen = QPen(self._drawing_ink(wire_hex or BUNDLE_COLOR), 1.6)
             broken = bundle.get("uid") in self.broken_uids
-            if broken:
-                pen = QPen(QColor(HIGHLIGHT_COLOR), 2.0, Qt.PenStyle.DashLine)
             segments = self.bundle_segments(bundle)
             p.setBrush(Qt.BrushStyle.NoBrush)
             seg_sel = {si for (b_i, si) in self.selected_segments
                        if b_i == b_idx} if not self.export_mode else set()
+            whole_selected = (not self.export_mode and b_idx == self._selected_bundle
+                              and not self.break_fracs(bundle))
             for si, (sub, _mid, _length) in enumerate(segments):
-                if si in path_segs and not broken:
-                    seg_pen = QPen(self.wire_path_styles.get((uid, si), wire_find_color(dark=self._dark_paper())),
-                                   2.4, Qt.PenStyle.DashDotLine)
-                elif si in seg_sel:
-                    seg_pen = QPen(QColor("#f57c00"), 3.0)
+                color = self.segment_render_color(bundle, si, wire_hex)
+                if broken:
+                    pen = QPen(QColor(HIGHLIGHT_COLOR), 2.0, Qt.PenStyle.DashLine)
+                elif si in path_segs:
+                    pen = QPen(self.wire_path_styles.get((uid, si), wire_find_color(dark=self._dark_paper())),
+                               2.4, Qt.PenStyle.DashDotLine)
+                elif auto:
+                    pen = QPen(self._drawing_ink(color or "#1565c0"), 1.4, Qt.PenStyle.DashLine)
                 else:
-                    seg_pen = pen
-                p.setPen(seg_pen)
-                for i in range(len(sub) - 1):
-                    p.drawLine(QPointF(sub[i][0], sub[i][1]),
-                               QPointF(sub[i + 1][0], sub[i + 1][1]))
+                    pen = QPen(self._drawing_ink(color or BUNDLE_COLOR), 1.6)
+                if (si in seg_sel or whole_selected) and si not in path_segs and not broken:
+                    p.setPen(QPen(QColor("#f57c00"), 4.0))
+                    self._paint_segment_path(p, sub)
+                p.setPen(pen)
+                self._paint_segment_path(p, sub)
                 if not broken and not self.export_mode:
                     for start, end, color in self.wire_path_branch_edges.get((uid, si), ()):
                         p.setPen(QPen(color, 2.4, Qt.PenStyle.DashDotLine))
                         p.drawLine(QPointF(*start), QPointF(*end))
-            # 18：未连接端头画小叉（×）。实时按当前几何判定，拖动/回滚后不残留。
             for pi in self._dangling_ends(bundle, b_idx):
-                self._paint_open_end(p, pts[0] if pi == 0 else pts[-1], wire_hex)
+                si = 0 if pi == 0 else len(segments) - 1
+                color = self.segment_render_color(bundle, si, wire_hex)
+                self._paint_open_end(p, pts[0] if pi == 0 else pts[-1], color)
             break_pts = self.break_points(bundle)
             # 21：弯折处必须有连接点——普通折点也画实心黑点
             for bp in (() if bundle.get("continuous_polyline") else self.bend_points(bundle)):
@@ -7447,12 +7766,12 @@ class _HarnessCanvas(QWidget):
             if self._snap_pt is None:
                 return
         if len(self._points) >= 2:
-            p.setPen(QPen(self._drawing_ink("#000000"), 1.2))
+            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 1.2))
             for i in range(len(self._points) - 1):
                 p.drawLine(QPointF(self._points[i][0], self._points[i][1]),
                            QPointF(self._points[i + 1][0], self._points[i + 1][1]))
         if self._points and self._cursor is not None:
-            p.setPen(QPen(self._drawing_ink("#000000"), 1.2, Qt.PenStyle.DashLine))
+            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 1.2, Qt.PenStyle.DashLine))
             start = QPointF(*self._points[-1])
             elbow = getattr(self, "_snap_elbow", None)
             if elbow is not None:
@@ -7460,8 +7779,36 @@ class _HarnessCanvas(QWidget):
                 start = QPointF(*elbow)
             p.drawLine(start, self._cursor)
         if self._points:
-            p.setPen(QPen(self._drawing_ink("#000000"), 2.0))
+            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 2.0))
             p.drawEllipse(QPointF(self._points[0][0], self._points[0][1]), 3, 3)
+
+    def _paint_graphic_draft(self, painter):
+        if self._graphic_draft is None:
+            return
+        start, end = self._graphic_draft
+        rect = QRectF(start, end).normalized()
+        painter.save()
+        painter.setPen(QPen(self._drawing_ink(self.graphics.default_shape_color),
+                            1, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self.interaction == "arrow":
+            painter.drawLine(start, end)
+        elif self.interaction == "ellipse":
+            painter.drawEllipse(rect)
+        else:
+            painter.drawRect(rect)
+        painter.restore()
+
+    def place_graphic_image(self, asset_id, pos):
+        if not self.frame_rect().contains(pos):
+            return False
+        self.set_interaction("none")
+        self.mode_exited.emit()
+        if self.graphics.create_image_item(asset_id, pos) is None:
+            return False
+        self.graphics.commit()
+        self.setFocus()
+        return True
 
     # ---------- 鼠标 / 键盘 ----------
     def mousePressEvent(self, event):
@@ -7474,6 +7821,24 @@ class _HarnessCanvas(QWidget):
             self.setFocus()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = QPointF(event.position())
+            if self.interaction in SHAPE_MODES:
+                if self.frame_rect().contains(pos):
+                    start = self.graphics._snap(pos)
+                    self._graphic_draft = (start, start)
+                    self.setFocus()
+                event.accept()
+                return
+            if self.interaction == "none":
+                if self.graphics.object_at(pos) is not None:
+                    self.clear_selection(keep_graphics=True)
+                    self.graphics.mouse_from_canvas(QEvent.Type.GraphicsSceneMousePress, event)
+                    self.setFocus()
+                    event.accept()
+                    return
+                if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    self.graphics.clearSelection()
         if self.interaction in ("bundle_note", "conn_note") \
                 and event.button() == Qt.MouseButton.LeftButton:
             self._pick_note_target(QPointF(event.position()))
@@ -7515,14 +7880,6 @@ class _HarnessCanvas(QWidget):
                 self._guides = []
                 self.setFocus()
                 self.update()
-                event.accept()
-                return
-        elif self.interaction == "length":
-            if event.button() == Qt.MouseButton.LeftButton:
-                found = self._segment_at(event.position())
-                if found is not None:
-                    bi, si, _pt = found
-                    self.segment_picked.emit(bi, si)
                 event.accept()
                 return
         elif self.interaction == "split":
@@ -7568,6 +7925,10 @@ class _HarnessCanvas(QWidget):
             conn_hit = self._connection_at(
                 QPointF(event.position()), tol=max(CONN_RADIUS, 16.0 / max(0.2, self.view_zoom)))
             if conn_hit is not None:
+                if self.begin_table_anchor_drag(event.position(), hit=conn_hit):
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return
                 bi_c, key_c, _anchor_c, ep_c = conn_hit
                 # 1：连接点优先命中且只选点本身——不选段、不选整条电缆
                 self._selected_cards = []
@@ -7628,6 +7989,14 @@ class _HarnessCanvas(QWidget):
             seg = self._selectable_segment_at(event.position())
             if seg is not None:
                 bi, si = seg[0], seg[1]
+                if (not (ctrl or shift) and self._selected_cards
+                        and ((bi, si) in self.selected_segments or bi == self._selected_bundle)):
+                    self._start_group_drag()
+                    self._group_wire_press = QPointF(event.position())
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    self.setFocus()
+                    event.accept()
+                    return
                 self.select_segment(bi, si, additive=ctrl, extend=shift,
                                     anchor_pos=event.position())
                 if not (ctrl or shift):
@@ -7741,6 +8110,12 @@ class _HarnessCanvas(QWidget):
         if self.title_block_rect().contains(pos) or self.title_band_rect().contains(pos):
             self.frame_edit_requested.emit()
             return True
+        graphic = self.graphics.object_at(pos)
+        if graphic is not None:
+            self.clear_selection()
+            graphic.setSelected(True)
+            self.graphic_edit_requested.emit(graphic)
+            return True
         annotation = self._annotation_at(pos)
         if annotation is not None:
             self._label_drag = None
@@ -7804,7 +8179,7 @@ class _HarnessCanvas(QWidget):
                 val = float(raw)
             except (TypeError, ValueError):
                 val = None
-            if val is not None and val > 0 and 0 <= bi < len(self.bundles):
+            if val is not None and math.isfinite(val) and val > 0 and 0 <= bi < len(self.bundles):
                 b = self.bundles[bi]
                 self.ensure_bundle_segments(b)
                 lens = list(b.get("seg_lengths") or [])
@@ -7917,6 +8292,11 @@ class _HarnessCanvas(QWidget):
         if rect.width() < 3 or rect.height() < 3:
             self.update()
             return
+        area = QPainterPath()
+        area.addRect(rect)
+        operation = (Qt.ItemSelectionOperation.AddToSelection if self._band_additive
+                     else Qt.ItemSelectionOperation.ReplaceSelection)
+        self.graphics.setSelectionArea(area, operation, Qt.ItemSelectionMode.IntersectsItemShape)
         cards = []
         for card in self._cards:
             try:
@@ -7974,6 +8354,24 @@ class _HarnessCanvas(QWidget):
         self.selection_changed.emit()
 
     def mouseMoveEvent(self, event):
+        if self._graphic_draft is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._graphic_draft = (self._graphic_draft[0], self.graphics._snap(event.position()))
+            self.update()
+            event.accept()
+            return
+        if self.graphics.mouseGrabberItem() is not None:
+            self.graphics.mouse_from_canvas(QEvent.Type.GraphicsSceneMouseMove, event)
+            event.accept()
+            return
+        if self._table_anchor_drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move_table_anchor(event.position())
+            event.accept()
+            return
+        if self._group_wire_press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            delta = event.position() - self._group_wire_press
+            self.update_group_drag(delta.x(), delta.y())
+            event.accept()
+            return
         if getattr(self, "_junction_drag", None) and event.buttons() & Qt.MouseButton.LeftButton:
             moved = self._slide_junction(self._junction_drag, event.position())
             self._junction_moved = self._junction_moved or moved
@@ -8163,6 +8561,36 @@ class _HarnessCanvas(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._graphic_draft is not None:
+                start, _ = self._graphic_draft
+                end = self.graphics._snap(event.position())
+                kind = self.interaction
+                self.set_interaction("none")
+                self.mode_exited.emit()
+                if self.graphics.create_shape(kind, start, end) is not None:
+                    self.graphics.commit()
+                event.accept()
+                return
+            if self.graphics.mouseGrabberItem() is not None:
+                self.graphics.mouse_from_canvas(QEvent.Type.GraphicsSceneMouseRelease, event)
+                self.graphics.commit()
+                event.accept()
+                return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._table_anchor_drag is not None:
+                self.end_table_anchor_drag()
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                event.accept()
+                return
+            if self._group_wire_press is not None:
+                moved = self._group_delta != (0, 0)
+                self.end_group_drag()
+                if moved:
+                    self.bundles_changed.emit()
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                event.accept()
+                return
         if getattr(self, "_junction_drag", None) and event.button() == Qt.MouseButton.LeftButton:
             self._junction_drag = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -8304,6 +8732,8 @@ class _HarnessCanvas(QWidget):
     def keyPressEvent(self, event):
         from .selection import is_select_all
         if is_select_all(event) and self.interaction == "none":
+            for item in self.graphics.items():
+                item.setSelected(True)
             self._selected_cards = list(self._cards)
             self.selected_segments = [(bi, si) for bi, bundle in enumerate(self.bundles)
                                       for si in range(len(self.bundle_segments(bundle)))]
@@ -8495,8 +8925,24 @@ def write_harness_list_sheet(sheet, rows, *, include_drawing=False):
         sheet.column_dimensions[chr(ord("A") + column)].width = width
 
 
-class HarnessWindow(QMainWindow):
+def write_harness_connection_sheet(sheet, rows):
+    from .schematic_tools import add_table_borders
+
+    sheet.title = "插头接线表"
+    sheet.append(["线束图纸", "插头", "引脚号", "线号", "线径(mm²)", "颜色"])
+    for row in rows:
+        sheet.append(row)
+    add_table_borders(sheet)
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column, width in zip("ABCDEF", (24, 42, 12, 20, 14, 16)):
+        sheet.column_dimensions[column].width = width
+
+
+class HarnessWindow(QMainWindow, ImageAssetLibrary):
     """线束图独立窗口：左树列出柜外零部件与柜子插头，拖到右侧生成卡片。"""
+
+    _asset_import_source = "线束图 · 导入图形"
 
     def __init__(self, db, parent=None, *, export_only=False):
         super().__init__(parent)
@@ -8545,10 +8991,13 @@ class HarnessWindow(QMainWindow):
         self.canvas.set_title_text(entry.get("title") or entry.get("name") or "")
         self.canvas.title_changed_cb = self._on_title_changed
         self.canvas.set_texts(entry.get("texts") or [])
+        self.canvas.graphics.load(entry.get("graphics") or [])
         self.canvas.texts_changed_cb = self._on_texts_changed
         self._populate_harness_combo()
+        self.refresh_asset_list()
         self.refresh()
         self._loading = False
+        self._save_active_into_doc()
         self._undo_current = self._history_signature()
         self._update_hint()
         self._setup_shortcuts()
@@ -8569,6 +9018,7 @@ class HarnessWindow(QMainWindow):
         outer.setSpacing(6)
 
         bar = QHBoxLayout()
+        drawing_bar = QHBoxLayout()
         self.btn_select = QToolButton()
         self.btn_select.setCheckable(True)
         self.btn_select.setChecked(True)
@@ -8595,12 +9045,6 @@ class HarnessWindow(QMainWindow):
         self.btn_ortho.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_ortho.setToolTip("正交模式：画线只走水平 / 垂直（也可按住 Shift 临时启用）")
         bar.addWidget(self.btn_ortho)
-        self.btn_length = QToolButton()
-        self.btn_length.setCheckable(True)
-        self.btn_length.setIcon(self._tool_icon("length"))
-        self.btn_length.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.btn_length.setToolTip("输入线段长度：点击对应电缆分段，输入该段长度 mm")
-        bar.addWidget(self.btn_length)
         self.btn_note = QToolButton()
         self.btn_note.setIcon(self._tool_icon("note"))
         self.btn_note.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -8631,7 +9075,28 @@ class HarnessWindow(QMainWindow):
         self.btn_text.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_text.setToolTip("图纸文字：点图标后在图纸中单击放置文字，支持多行 / 字体 / 字号 / 颜色；"
                                  "双击可再次编辑，拖动可移动，Delete 删除")
-        bar.addWidget(self.btn_text)
+        drawing_bar.addWidget(self.btn_text)
+        self._shape_buttons = {}
+        self._drawing_asset_buttons = {}
+        for kind, title in (("rect", "矩形"), ("ellipse", "椭圆"), ("arrow", "箭头")):
+            button = QToolButton()
+            button.setIcon(drawing_icons.mode_icon(kind))
+            button.setToolTip(i18n.tr(title))
+            button.setAccessibleName(i18n.tr(title))
+            button.setCheckable(True)
+            button.toggled.connect(lambda checked, k=kind: self._on_shape_tool(k, checked))
+            drawing_bar.addWidget(button)
+            self._shape_buttons[kind] = button
+        for kind, title, slot in (
+                ("image", "导入图形…", lambda: self._import_image_asset()),
+                ("gallery", "从图库导入…", self._import_image_asset_from_gallery)):
+            button = QToolButton()
+            button.setIcon(self._asset_icon(kind))
+            button.setToolTip(i18n.tr(title))
+            button.setAccessibleName(i18n.tr(title))
+            button.clicked.connect(slot)
+            drawing_bar.addWidget(button)
+            self._drawing_asset_buttons[kind] = button
         self.btn_delete = QToolButton()
         self.btn_delete.setIcon(self._tool_icon("delete"))
         self.btn_delete.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -8655,13 +9120,14 @@ class HarnessWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, k=kind: self._arrange_tables(k))
             self._table_arrange_buttons[kind] = button
             bar.addWidget(button)
-        bar.addSpacing(8)
-        bar.addWidget(QLabel("图纸尺寸"))
+        drawing_bar.addSpacing(8)
+        drawing_bar.addWidget(QLabel("图纸尺寸"))
         self.cb_paper_size = QComboBox()
-        for name, (w, h) in PAPER_SIZES.items():
-            self.cb_paper_size.addItem(f"{name}  {w} × {h} mm", name)
-        self.cb_paper_size.addItem("自定义", CUSTOM_PAPER)
-        bar.addWidget(self.cb_paper_size)
+        for name in PAPER_SIZES:
+            self.cb_paper_size.addItem(name, name)
+        self.cb_paper_size.addItem(i18n.tr("自定义"), CUSTOM_PAPER)
+        self.cb_paper_size.setFixedWidth(84)
+        drawing_bar.addWidget(self.cb_paper_size)
         self.sp_frame_w = QDoubleSpinBox()
         self.sp_frame_w.setRange(50.0, FRAME_MAX / harness_config.PX_PER_MM)
         self.sp_frame_w.setDecimals(2)
@@ -8678,9 +9144,10 @@ class HarnessWindow(QMainWindow):
         self.sp_frame_h.setSuffix(" mm")
         self.sp_frame_h.setFixedWidth(82)
         self.sp_frame_h.setToolTip("当前线束图纸高度：修改后立即生效，并按每张图纸分别保存")
-        bar.addWidget(self.sp_frame_w)
-        bar.addWidget(QLabel("×"))
-        bar.addWidget(self.sp_frame_h)
+        drawing_bar.addWidget(self.sp_frame_w)
+        drawing_bar.addWidget(QLabel("×"))
+        drawing_bar.addWidget(self.sp_frame_h)
+        drawing_bar.addStretch(1)
         bar.addSpacing(8)
         # 32：线束颜色 —— 顶部操作栏色块（与原理图导线颜色按钮同一风格）。
         # 只决定线束图中线条的画图颜色；选中即生效（已画好的线 / 选中的线一起变）。
@@ -8689,7 +9156,7 @@ class HarnessWindow(QMainWindow):
         self.btn_bundle_color.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_bundle_color.clicked.connect(self._pick_bundle_color)
         bar.addWidget(self.btn_bundle_color)
-        self._sync_bundle_color_button(_global_bundle_hex() or BUNDLE_COLOR)
+        self._sync_bundle_color_button(_default_drawing_color())
         self.btn_settings = QToolButton()
         self.btn_settings.setIcon(self._tool_icon("settings"))
         self.btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -8731,10 +9198,11 @@ class HarnessWindow(QMainWindow):
         eb.addWidget(self.btn_export_list)
         bar.addWidget(export_box)
         self._icon_buttons = [
-            self.btn_select, self.btn_draw, self.btn_polyline, self.btn_ortho, self.btn_length,
+            self.btn_select, self.btn_draw, self.btn_polyline, self.btn_ortho,
             self.btn_note, self.btn_conn_note, self.btn_text,
             self.btn_split, self.btn_merge, self.btn_delete, self.btn_fit, self.btn_settings,
-            *self._table_arrange_buttons.values()]
+            *self._table_arrange_buttons.values(), *self._shape_buttons.values(),
+            *self._drawing_asset_buttons.values()]
         self._export_buttons = [self.btn_export_pdf, self.btn_export_dxf,
                                 self.btn_export_list]
         for btn in self._export_buttons:
@@ -8746,9 +9214,9 @@ class HarnessWindow(QMainWindow):
             theme.style_export_button(btn)
         for btn in self._icon_buttons:
             theme.style_toolbar_button(btn)
-        outer.addWidget(theme.drawing_toolbar(bar))
+        outer.addWidget(theme.drawing_toolbar(bar, drawing_bar))
 
-        # 三栏常显：左侧结构导航固定 250px，不提供折叠 / 拖拽分隔条
+        # 三栏常显，左侧结构导航宽度固定为 250px。
         body = QHBoxLayout()
         body.setSpacing(6)
         outer.addLayout(body, 1)
@@ -8759,33 +9227,39 @@ class HarnessWindow(QMainWindow):
         left.setMaximumWidth(250)
         lv = QVBoxLayout(left)
         lv.setContentsMargins(4, 4, 6, 4)
-        # 1：左上角 = 线束图纸（图纸）管理，其下方才是零部件 / 插头
-        lv.addWidget(QLabel("线束图纸（图纸）"))
-        self.lst_harness = QListWidget(left)
+        self.harness_left_split = QSplitter(Qt.Orientation.Vertical, left)
+        self.harness_left_split.setObjectName("harnessLeftSplitter")
+        self.harness_left_split.setChildrenCollapsible(False)
+        lv.addWidget(self.harness_left_split)
+
+        drawings = QWidget()
+        drawings_layout = QVBoxLayout(drawings)
+        drawings_layout.setContentsMargins(0, 0, 0, 0)
+        drawings_layout.addWidget(QLabel("线束图纸（图纸）"))
+        self.lst_harness = QListWidget(drawings)
         self.lst_harness.setObjectName(DRAWING_LIST_NAME)
         # 31：行距恒定 —— 统一行高 + 三态相同内边距，选中只换颜色
         self.lst_harness.setUniformItemSizes(True)
         self.lst_harness.setSpacing(0)
         self.lst_harness.setStyleSheet(_drawing_list_qss())
-        self.lst_harness.setMinimumHeight(90)
-        self.lst_harness.setMaximumHeight(130)
+        self.lst_harness.setMinimumHeight(50)
         self.lst_harness.setToolTip("本工程的线束图纸；点选即切换，卡片/电缆/图框各自独立保存")
-        lv.addWidget(self.lst_harness)
+        drawings_layout.addWidget(self.lst_harness, 1)
         # 单击切图会重建列表项，Qt 的系统双击可能因此丢失 → 自己判定“两次按下”
         self._harness_last_click = (0.0, QPoint())
         self._harness_dbl_guard = 0.0
         self.lst_harness.viewport().installEventFilter(self)
         hb = QHBoxLayout()
         hb.setSpacing(2)
-        self.btn_new_harness = QToolButton(left)
+        self.btn_new_harness = QToolButton(drawings)
         self.btn_new_harness.setText("新建")
         self.btn_new_harness.setToolTip("新建一份线束图纸并切换到该图")
         hb.addWidget(self.btn_new_harness)
-        self.btn_rename_harness = QToolButton(left)
+        self.btn_rename_harness = QToolButton(drawings)
         self.btn_rename_harness.setText("重命名")
         self.btn_rename_harness.setToolTip("重命名选中的线束图纸（图名标题条联动）")
         hb.addWidget(self.btn_rename_harness)
-        self.btn_del_harness = QToolButton(left)
+        self.btn_del_harness = QToolButton(drawings)
         self.btn_del_harness.setText("删除")
         self.btn_del_harness.setToolTip("删除选中的线束图纸（至少保留一张）")
         hb.addWidget(self.btn_del_harness)
@@ -8798,14 +9272,55 @@ class HarnessWindow(QMainWindow):
             _btn.setMinimumWidth(56)
             _btn.setFont(QFont("Microsoft YaHei", 9))
         hb.addStretch(1)
-        lv.addLayout(hb)
-        self.connector_tree_tip = QLabel()
-        self.connector_tree_tip.setWordWrap(True)
-        lv.addWidget(self.connector_tree_tip)
-        self.tree = _HarnessTree(left)
+        drawings_layout.addLayout(hb)
+        self.harness_left_split.addWidget(drawings)
+
+        parts = QWidget()
+        parts_layout = QVBoxLayout(parts)
+        parts_layout.setContentsMargins(0, 0, 0, 0)
+        self.tree = _HarnessTree(parts)
+        part_tools = QGridLayout()
+        part_tools.setSpacing(4)
+        part_tools.setColumnStretch(0, 1)
+        self.connector_search = QLineEdit(parts)
+        self.connector_search.setPlaceholderText(i18n.tr("搜索元件、型号或备注"))
+        self.connector_search.setClearButtonEnabled(True)
+        self.connector_search.textChanged.connect(self.tree.filter_parts)
+        part_tools.addWidget(self.connector_search, 0, 0)
+        self._parts_browse_buttons = {}
+        for column, (kind, tip, slot) in enumerate((
+                ("tree_expand", "展开全部元件", self.tree.expandAll),
+                ("tree_collapse", "折叠元件列表", self.tree.collapseAll)), start=1):
+            button = QToolButton(parts)
+            button.setAutoRaise(True)
+            button.setIconSize(QSize(20, 20))
+            button.setIcon(drawing_icons.tool_icon(kind))
+            button.setToolTip(i18n.tr(tip))
+            button.setAccessibleName(i18n.tr(tip))
+            button.clicked.connect(slot)
+            part_tools.addWidget(button, 0, column)
+            self._parts_browse_buttons[kind] = button
+        parts_layout.addLayout(part_tools)
+        self.connector_placement_filter = QComboBox(parts)
+        self.connector_placement_filter.addItem(i18n.tr("全部元件"), False)
+        self.connector_placement_filter.addItem(i18n.tr("未放置"), True)
+        self.connector_placement_filter.currentIndexChanged.connect(
+            lambda _: self.tree.set_unplaced_only(bool(self.connector_placement_filter.currentData())))
+        part_tools.addWidget(self.connector_placement_filter, 1, 0)
         # 双击左侧插头：定位到它所在的线束图纸并选中高亮（必要时跨图切换）
         self.tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
-        lv.addWidget(self.tree, 1)
+        parts_layout.addWidget(self.tree, 1)
+        self._build_image_asset_library()
+        self.parts_tabs = QTabWidget()
+        self.parts_tabs.setObjectName("harnessPartsTabs")
+        self.parts_tabs.tabBar().setDrawBase(False)
+        self.parts_tabs.tabBar().setExpanding(False)
+        self.parts_tabs.addTab(parts, i18n.tr("元件列表"))
+        self.parts_tabs.addTab(self.asset_page, i18n.tr("图片素材库"))
+        self.harness_left_split.addWidget(self.parts_tabs)
+        self.harness_left_split.setStretchFactor(1, 1)
+        self.harness_left_split.setSizes([155, 500])
+        remember_splitter(self.harness_left_split, "ui/harness_left_split")
         body.addWidget(left)
 
         middle = QWidget(central)
@@ -8814,7 +9329,13 @@ class HarnessWindow(QMainWindow):
         # 画布顶部不再放图纸页签：统一由左侧“线束图纸”列表切换
         # 画布不能先挂到普通父控件上，否则 QGraphicsScene.addWidget 无法嵌入，
         # 视图里只会看到一片空白（图框/网格/插头都画不出来）
-        self.canvas = _HarnessCanvas()
+        self.canvas = _HarnessCanvas(db=self.db)
+        self.canvas.graphics.default_shape_color = _default_drawing_color()
+        self.canvas.graphics.selectionChanged.connect(
+            self._refresh_drawing_color_button, Qt.ConnectionType.QueuedConnection)
+        self.canvas.graphics.committed.connect(self._on_graphics_changed)
+        self.canvas.graphic_edit_requested.connect(self._edit_drawing_graphic)
+        self.canvas.graphic_context_requested.connect(self._drawing_graphic_menu)
         self.canvas.drawing_languages = drawing_languages.for_project(self.db)
         # 39：合并两段线号不同时由本窗口弹窗选择保留哪个
         self.canvas.merge_designation_cb = self._choose_merge_designation
@@ -8834,6 +9355,8 @@ class HarnessWindow(QMainWindow):
         self.ed_wire_filter = QLineEdit()
         self.ed_wire_filter.setPlaceholderText("搜索线号 / 插头 / 引脚")
         rv.addWidget(self.ed_wire_filter)
+        self.wire_color_legend = WireColorLegend(columns=3, dark=self.canvas._dark_paper(), parent=right)
+        rv.addWidget(self.wire_color_legend)
         self.lst_wires = QTreeWidget(right)
         self.lst_wires.setHeaderHidden(True)
         self.lst_wires.header().setStretchLastSection(False)
@@ -8870,7 +9393,6 @@ class HarnessWindow(QMainWindow):
         self.canvas.cross_blocked.connect(self._on_cross_blocked)
         self.canvas.overlap_blocked.connect(self._on_overlap_blocked)
         self.canvas.connection_blocked.connect(self._on_connection_blocked)
-        self.canvas.segment_picked.connect(self._on_segment_picked)
         self.canvas.bundle_label_requested.connect(self._edit_cable_label)
         self.canvas.connection_label_requested.connect(self._edit_connection_label)
         self.canvas.bundles_changed.connect(self._on_bundles_changed)
@@ -8894,7 +9416,6 @@ class HarnessWindow(QMainWindow):
         self.btn_ortho.setChecked(QSettings().value("ui/harness_ortho", False, type=bool))
         self.canvas.set_ortho(self.btn_ortho.isChecked())
         self.btn_ortho.toggled.connect(self._on_ortho_toggled)
-        self.btn_length.toggled.connect(self._on_length_toggled)
         self.btn_note.clicked.connect(self._on_note_tool)
         self.btn_conn_note.clicked.connect(self._on_conn_note_tool)
         self.btn_split.toggled.connect(self._on_split_tool)
@@ -8932,7 +9453,7 @@ class HarnessWindow(QMainWindow):
              与原理图线束识别 `wire_bundles` 的几何口径一致）；
           3) 同页同一元件点位 `(el_uid, pin)` 被多根导线引用；
           4) `aux_base.uid` / `end_conn` 指向另一根导线的 uid；
-          5) 相同 `cross_ref`（同名跨接）。
+          5) 同名跨接点、同名跨接块的对应可见点位。
 
         返回 [{"wires": [(page_index, wire_dict), ...],
                  "designations": {线号...}, "endpoints": [(pid, cid, pin), ...],
@@ -9008,9 +9529,12 @@ class HarnessWindow(QMainWindow):
             uid = str(e["wire"].get("uid") or "")
             if uid:
                 by_uid.setdefault((e["page"], uid), i)
-        pin_owner, cross_owner, des_owner = {}, {}, {}
+        blocks = cross_blocks_by_uid(pages)
+        pin_owner, cross_members, des_owner = {}, {}, {}
+        endpoint_entries = {}
         for i, e in enumerate(entries):
             w = e["wire"]
+            e["endpoints"] = []
             # 同一线号本身就是同一电气网络（同名导线天然同网）
             des = str(w.get("wire_designation") or "").strip()
             if des:
@@ -9025,6 +9549,12 @@ class HarnessWindow(QMainWindow):
                 el, pin = ref.get("el"), ref.get("pin")
                 if el is None or pin is None:
                     continue
+                element = el_maps[e["page"]].get(el)
+                if element is not None and element.get("part_id") is not None:
+                    endpoint = (element["part_id"], element.get("connector_id"), pin)
+                    if endpoint not in e["endpoints"]:
+                        e["endpoints"].append(endpoint)
+                        endpoint_entries.setdefault(endpoint, set()).add(i)
                 slot = (e["page"], str(el), str(pin))
                 if slot in pin_owner:
                     link(i, pin_owner[slot])
@@ -9042,12 +9572,16 @@ class HarnessWindow(QMainWindow):
                         host = by_uid.get((e["page"], v))
                         if host is not None:
                             link(i, host)
-            cr = str(w.get("cross_ref") or "").strip()
-            if cr:
-                if cr in cross_owner:
-                    link(i, cross_owner[cr])
-                else:
-                    cross_owner[cr] = i
+            cross_ref = str(w.get("cross_ref") or "").strip()
+            cross_names = cross_block_wire_names(w, blocks)
+            if cross_ref:
+                cross_names += (cross_ref,)
+            for name in dict.fromkeys(cross_names):
+                members = cross_members.setdefault(name, [])
+                # 同名的多个跨页落点直接相通，取最近线号时各算一次跨页。
+                for other in members:
+                    link(i, other)
+                members.append(i)
 
         def annotation_at(index):
             seen = set()
@@ -9068,9 +9602,10 @@ class HarnessWindow(QMainWindow):
 
         annotations = [annotation_at(i) for i in range(n)]
 
-        def nearest_annotations(index):
-            visited = {index}
-            frontier = visited
+        def nearest_annotations(index, endpoint):
+            # 各引线独立找线号，搜索时不能经本端子绕进另一根引线。
+            visited = set(endpoint_entries[endpoint])
+            frontier = {index}
             distance = 0
             while frontier:
                 found = [annotations[i] for i in sorted(frontier) if annotations[i] is not None]
@@ -9096,19 +9631,12 @@ class HarnessWindow(QMainWindow):
                 des = str(w.get("wire_designation") or "").strip()
                 if des:
                     designations.add(des)
-                el_map = el_maps[e["page"]]
-                sources = None
-                for side in ("a", "b"):
-                    ref = w.get(side) or {}
-                    el = el_map.get(ref.get("el"))
-                    if el is None or el.get("part_id") is None:
-                        continue
-                    ep = (el.get("part_id"), el.get("connector_id"), ref.get("pin"))
+                for ep in e["endpoints"]:
                     if ep not in endpoints:
                         endpoints.append(ep)
-                    if sources is None:
-                        sources = nearest_annotations(i)
-                    pin_sources.setdefault(ep, []).extend(sources)
+                    sources = nearest_annotations(i, ep)
+                    if len({info["designation"] for _, info in sources}) == 1:
+                        pin_sources.setdefault(ep, []).extend(sources)
                 # 用户规则：网络「颜色」= 原理图标注颜色（实物色）；
                 # line_colors 另存画图颜色，供需要区分画图色/实物色的场景使用。
                 ac = str(w.get("annot_color") or "").strip()
@@ -9119,7 +9647,7 @@ class HarnessWindow(QMainWindow):
                     an = _annot_color_label(ac)
                     if an and an not in color_names:
                         color_names.append(an)
-                lh = _wire_line_color(w)
+                lh = wire_bundle_color(w)
                 if lh:
                     if lh not in line_colors:
                         line_colors.append(lh)
@@ -9175,7 +9703,7 @@ class HarnessWindow(QMainWindow):
 
     @staticmethod
     def _wire_map_for_components(components):
-        """Resolve the closest unambiguous schematic annotation for each connector pin."""
+        """保留同一引脚分别接入的线号，并独立解析每根导线的规格。"""
         sources_by_pin = {}
         specifications = {}
         for component in components:
@@ -9198,20 +9726,20 @@ class HarnessWindow(QMainWindow):
         for pin, sources in sources_by_pin.items():
             if not sources:
                 continue
-            distance = min(distance for distance, _ in sources)
-            nearest = [info for steps, info in sources if steps == distance]
-            names = {info["designation"] for info in nearest}
-            if len(names) != 1:
-                # Keep ambiguous pins blank rather than borrowing a different wire number.
-                out[pin] = {}
-                continue
-            name = names.pop()
-            result = {"designation": name}
-            for field in ("width", "color", "color_name"):
-                local = {info[field] for info in nearest if info[field] not in (None, "")}
-                values = local or specifications.get(name, {}).get(field, set())
-                result[field] = next(iter(values)) if len(values) == 1 else None
-            out[pin] = result
+            by_name = {}
+            for distance, info in sources:
+                by_name.setdefault(info["designation"], []).append((distance, info))
+            results = []
+            for name, candidates in sorted(by_name.items()):
+                distance = min(steps for steps, _ in candidates)
+                nearest = [info for steps, info in candidates if steps == distance]
+                result = {"designation": name}
+                for field in ("width", "color", "color_name"):
+                    local = {info[field] for info in nearest if info[field] not in (None, "")}
+                    values = local or specifications.get(name, {}).get(field, set())
+                    result[field] = next(iter(values)) if len(values) == 1 else None
+                results.append(result)
+            out[pin] = results
         return out
 
     def _build_wire_color_map(self, pages=None):
@@ -9257,6 +9785,7 @@ class HarnessWindow(QMainWindow):
                     continue
                 body = next((p for p in parts
                              if p.get("kind") == "cabinet"
+                             and p.get("cabinet_id") == cab["id"]
                              and p.get("link_cabinet_id") == cab["id"]), None)
                 if body is None:
                     continue
@@ -9599,9 +10128,11 @@ class HarnessWindow(QMainWindow):
             if any(c is None for c in cards.values()):
                 continue
             ca, cb = cards[tuple(items[0]["a"])], cards[tuple(items[0]["b"])]
-            # 27：图片中心不再是连接点，自动电缆接到引脚表中心
-            pa = QPointF(QRectF(ca.table.geometry()).center())
-            pb = QPointF(QRectF(cb.table.geometry()).center())
+            ra, rb = QRectF(ca.table.geometry()), QRectF(cb.table.geometry())
+            pa = self.canvas._border_point(ra, rb.center())
+            pb = self.canvas._border_point(rb, ra.center())
+            arx, ary = self.canvas._edge_ratio(pa, ra, 0.01)
+            brx, bry = self.canvas._edge_ratio(pb, rb, 0.01)
             # A1：原理图单根线的“中断点”不是物理分支，自动电缆不据此切段
             fracs = []
             bundle = {
@@ -9614,9 +10145,9 @@ class HarnessWindow(QMainWindow):
                 "break_fracs": fracs,
                 "seg_lengths": [None] * (len(fracs) + 1),
                 "anchor_start": self.canvas._anchor_of(
-                    ca, 0.5, 0.5, kind="table", conn=True),
+                    ca, arx, ary, kind="table", conn=True),
                 "anchor_end": self.canvas._anchor_of(
-                    cb, 0.5, 0.5, kind="table", conn=True),
+                    cb, brx, bry, kind="table", conn=True),
             }
             self.canvas.ensure_bundle_segments(bundle)
             self.canvas.add_bundle(bundle)
@@ -9837,10 +10368,8 @@ class HarnessWindow(QMainWindow):
             while len(notes) < len(clean):
                 notes.append({"label": "", "label_off": [0.0, 0.0]})
             notes = notes[:len(clean)]
-            hide = [bool(v) for v in (b.get("seg_len_hide") or [])]
-            while len(hide) < n_seg:
-                hide.append(False)
-            hide = hide[:n_seg]
+            # 旧工程中隐藏的长度仍保留原数值，重新显示该标注。
+            hide = [False] * n_seg
             # 22：末端连接点（视觉黑点）——只保留合法坐标并去重
             joints = []
             for v in b.get("joint_pts") or []:
@@ -9867,6 +10396,9 @@ class HarnessWindow(QMainWindow):
                     "seg_lengths": lens,
                     "seg_len_hide": hide,
                     "joint_pts": joints,
+                    "draw_color": wire_color_hex(b.get("draw_color")),
+                    "segment_colors": [wire_color_hex(value) for value in
+                                       _segment_colors(b, n_seg)] if b.get("segment_colors") else [],
                     "extra_conn_notes": {
                         key: {"label": str(note.get("label") or ""),
                               "label_off": self._clean_offset(note.get("label_off"))}
@@ -9963,6 +10495,11 @@ class HarnessWindow(QMainWindow):
         # 标题栏内容按图纸独立保存
         item["frame"] = self._clean_frame(raw.get("frame"))
         item["texts"] = _clean_texts(raw.get("texts"))
+        item["graphics"] = [dict(element) for element in (raw.get("graphics") or [])
+                            if isinstance(element, dict) and (
+                                element.get("type") == "image"
+                                or (element.get("type") == "shape"
+                                    and element.get("kind") in SHAPE_MODES))]
         item["selected_wire"] = str(raw.get("selected_wire") or "")
         sel = [str(n).strip() for n in (raw.get("selected_wires") or [])
                if str(n or "").strip()]
@@ -10043,6 +10580,7 @@ class HarnessWindow(QMainWindow):
         } for c in self._cards]
         entry["bundles"] = [dict(b) for b in self.canvas.bundles]
         entry["texts"] = [dict(t) for t in self.canvas.texts]
+        entry["graphics"] = self.canvas.graphics.elements()
         entry["selected_wires"] = sorted(self.canvas.selected_wires)
         entry["selected_wire"] = entry["selected_wires"][0] \
             if entry["selected_wires"] else ""
@@ -10088,16 +10626,17 @@ class HarnessWindow(QMainWindow):
             return
         self._restoring = True
         try:
-            self._doc = snap.get("doc") or self._doc
-            self._active_id = snap.get("active") or self._doc.get("active") or ""
+            doc = snap.get("doc") or self._doc
+            active = snap.get("active") or doc.get("active") or ""
             style = snap.get("style") or harness_config.table_style()
-            harness_config.set_table_style(
-                ratio=style.get("ratio"), head_pt=style.get("head_pt"),
-                body_pt=style.get("body_pt"), row_factor=style.get("row_factor"))
-            self._populate_harness_combo()
-            self._activate_harness(self._active_id)
-            for card in self._cards:
-                card.table.apply_table_style(style)
+            if not self._restore_harness_positions(doc, active, style):
+                self._doc = doc
+                self._active_id = active
+                harness_config.set_table_style(
+                    ratio=style.get("ratio"), head_pt=style.get("head_pt"),
+                    body_pt=style.get("body_pt"), row_factor=style.get("row_factor"),
+                    col_widths=style.get("col_widths"))
+                self._activate_harness(active)
             self.canvas.update()
         finally:
             self._restoring = False
@@ -10107,13 +10646,63 @@ class HarnessWindow(QMainWindow):
         self._save_active_into_doc()
         self._doc["version"] = DOC_VERSION
         self._doc["active"] = self._active_id
-        try:
-            self.db.set_setting(STATE_KEY,
-                                json.dumps(self._doc, ensure_ascii=False))
-        except Exception:
-            pass
+        self._write_harness_state()
         self._undo_current = self._history_signature()
         self._update_undo_label()
+
+    def _restore_harness_positions(self, doc, active, style):
+        """仅复原坐标和连线几何，复用已显示的插头图示、表格及其数据。"""
+        if active != self._active_id or style != harness_config.table_style():
+            return False
+        current = self._active_harness()
+        target = next((drawing for drawing in doc["harnesses"] if drawing["id"] == active), None)
+        if current is None or target is None:
+            return False
+        if ([d for d in self._doc["harnesses"] if d is not current]
+                != [d for d in doc["harnesses"] if d is not target]):
+            return False
+
+        def excluding(data, fields):
+            return {key: value for key, value in data.items() if key not in fields}
+
+        if excluding(current, {"cards", "bundles"}) != excluding(target, {"cards", "bundles"}):
+            return False
+        cards = target["cards"]
+        if len(cards) != len(current["cards"]) or len(cards) != len(self._cards):
+            return False
+        card_fields = {"table_pos", "image_pos"}
+        for card, before, after in zip(self._cards, current["cards"], cards):
+            if (excluding(before, card_fields) != excluding(after, card_fields)
+                    or (card.part_id, card.connector_id) != (after["part_id"], after["connector_id"])):
+                return False
+        wires = target["bundles"]
+        fields = {"points", "break_fracs", "joint_pts"}
+        if (len(wires) != len(current["bundles"])
+                or any(excluding(a, fields) != excluding(b, fields)
+                       for a, b in zip(current["bundles"], wires))):
+            return False
+        self._doc = doc
+        for card, specs in zip(self._cards, cards):
+            card.table.move(_safe_pos(specs["table_pos"], card.table.pos()))
+            card.image.move(_safe_pos(specs["image_pos"], card.image.pos()))
+            card.update_offsets()
+        self.canvas.set_bundles(wires)
+        self._compute_wire_path()
+        self._update_content_extent()
+        self._update_hint()
+        return True
+
+    def _write_harness_state(self):
+        revision = self._harness_db_revision()
+        try:
+            self.db.set_setting(STATE_KEY, json.dumps(self._doc, ensure_ascii=False))
+        except Exception:
+            return
+        # 只写线束布局不会改变原理图或库；已经待处理的其他改动仍留给刷新定时器。
+        if revision is not None and revision == self._last_refresh_revision:
+            after = self._harness_db_revision()
+            if after is not None and revision[1:] == after[1:]:
+                self._last_refresh_revision = after
 
     def _save_state(self, action=None):
         if self._export_only or getattr(self, "_loading", False) or self.db is None:
@@ -10132,11 +10721,7 @@ class HarnessWindow(QMainWindow):
                 self._redo_stack.clear()
                 self._undo_current = sig
             self._update_undo_label()
-        try:
-            self.db.set_setting(STATE_KEY,
-                                json.dumps(self._doc, ensure_ascii=False))
-        except Exception:
-            pass
+        self._write_harness_state()
 
     # ---------- 多线束导航（左侧“线束图纸”列表） ----------
     def _drawing_row_height(self):
@@ -10305,9 +10890,11 @@ class HarnessWindow(QMainWindow):
         return True
 
     def _clear_cards(self):
-        for card in list(self._cards):
-            self._remove_card(card)
-        self._cards = []
+        # 切图紧接着装入另一份线束快照，不需要逐个断线和刷新列表。
+        self.canvas.clear_selection()
+        for card in self._cards:
+            self._dispose_card(card)
+        self._cards.clear()
         self._pending_cards = []
 
     def _activate_harness(self, hid):
@@ -10332,6 +10919,7 @@ class HarnessWindow(QMainWindow):
             self.canvas.set_title_text(entry.get("title") or entry.get("name") or "")
             self.canvas.title_changed_cb = self._on_title_changed
             self.canvas.set_texts(entry.get("texts") or [])
+            self.canvas.graphics.load(entry.get("graphics") or [])
             self.canvas.texts_changed_cb = self._on_texts_changed
             # 切图后不恢复线号选中：否则点插头/切图会带出上一张图纸的线号高亮
             self._selected_wire = ""
@@ -10451,6 +11039,8 @@ class HarnessWindow(QMainWindow):
         for card in self._cards:
             used.add((card.part_id, card.connector_id))
         for h in self._doc.get("harnesses") or []:
+            if h.get("id") == self._active_id:
+                continue
             for c in h.get("cards") or []:
                 pid = _safe_int(c.get("part_id"))
                 cid = _safe_int(c.get("connector_id"))
@@ -10469,29 +11059,50 @@ class HarnessWindow(QMainWindow):
 
     def _populate_tree(self, entries=None):
         self.tree.ensurePolished()
+        state = self.tree.browse_state()
         self.tree.clear()
         entries = self._connector_entries() if entries is None else entries
         used = self._used_connector_keys()
         no_cabinet = self.db.get_project_mode() == "none"
-        self.connector_tree_tip.setText(i18n.tr(
-            "全部零部件\n拖动插头到右侧图中" if no_cabinet else
-            "柜外零部件 / 柜子插头\n拖动插头到右侧图中"))
-        outside = QTreeWidgetItem([i18n.tr("全部零部件" if no_cabinet else "柜外零部件")])
-        cabinet = QTreeWidgetItem([i18n.tr("柜子插头")])
+        ungrouped = QTreeWidgetItem([i18n.tr("全部零部件" if no_cabinet else "（未分配柜子）")])
+        ungrouped.setData(0, self.tree.KEY_ROLE, "ungrouped")
+        cabinet_groups = {}
+        if not no_cabinet:
+            for cab in self.db.list_cabinets():
+                root = QTreeWidgetItem(self.tree, [cab["name"]])
+                root.setData(0, self.tree.KEY_ROLE, f"cabinet:{cab['id']}")
+                category_icons.set_item_icon(root, folder="cabinet")
+                plugs = QTreeWidgetItem(root, [i18n.tr("柜子插头")])
+                plugs.setData(0, self.tree.KEY_ROLE, f"plugs:{cab['id']}")
+                category_icons.set_item_icon(plugs, folder="cabinet_connectors")
+                outside = QTreeWidgetItem(root, [i18n.tr("柜外零部件")])
+                outside.setData(0, self.tree.KEY_ROLE, f"outside:{cab['id']}")
+                category_icons.set_item_icon(outside, folder="outside")
+                cabinet_groups[cab["id"]] = (plugs, outside)
         groups = {}
         part_keys = {}
         for part_id, part_name, connector_id, part, conn, conns in entries:
-            target = cabinet if not no_cabinet and part.get("kind") == "cabinet" else outside
-            gk = (id(target), part_id)
-            node = groups.get(gk)
-            if node is None:
-                node = QTreeWidgetItem(target, [part_name or i18n.tr("未命名")])
-                node.setExpanded(True)
-                groups[gk] = node
-                part_keys[gk] = []
-            part_keys[gk].append((part_id, connector_id))
             title = _connector_title_text(part_name, conn, conns)
-            item = QTreeWidgetItem(node, [title])
+            sections = cabinet_groups.get(part.get("cabinet_id"))
+            part_details = [str(part.get(field) or "") for field in ("device_name", "part_number", "remark")]
+            plug_details = [str(conn.get(field) or "") for field in ("model", "model_wire")]
+            if sections and part.get("kind") == "cabinet":
+                item = QTreeWidgetItem(sections[0], [_plug_seq(conn, conns) or i18n.tr("插头")])
+                plug_details.extend(part_details)
+            else:
+                target = sections[1] if sections else ungrouped
+                node = groups.get(part_id)
+                if node is None:
+                    node = QTreeWidgetItem(target, [part_name or i18n.tr("未命名")])
+                    node.setData(0, self.tree.KEY_ROLE, f"part:{part_id}")
+                    node.setData(0, self.tree.SEARCH_ROLE, " ".join(part_details))
+                    groups[part_id] = node
+                    part_keys[part_id] = []
+                part_keys[part_id].append((part_id, connector_id))
+                item = QTreeWidgetItem(node, [title])
+            item.setData(0, self.tree.KEY_ROLE, f"connector:{part_id}:{connector_id}")
+            item.setData(0, self.tree.SEARCH_ROLE, " ".join(plug_details))
+            item.setData(0, self.tree.PLACED_ROLE, (part_id, connector_id) in used)
             item.setData(0, Qt.ItemDataRole.UserRole, {
                 "type": "connector",
                 "part_id": part_id,
@@ -10501,10 +11112,12 @@ class HarnessWindow(QMainWindow):
             self._tint_tree_item(item, (part_id, connector_id) in used, title)
             # 树里只保留插头层级，不再挂引脚子项
         # 零部件行：所有插头都已放入线束图才显示绿色
-        for gk, node in groups.items():
-            keys = part_keys.get(gk) or []
-            if not keys:
-                continue
+        if no_cabinet or not cabinet_groups or ungrouped.childCount():
+            self.tree.addTopLevelItem(ungrouped)
+            if not ungrouped.childCount():
+                QTreeWidgetItem(ungrouped, [i18n.tr("（无零部件）")]).setDisabled(True)
+        for part_id, node in groups.items():
+            keys = part_keys[part_id]
             self._tint_tree_item(node, all(k in used for k in keys), node.text(0))
             # 只有一个插头的零部件，拖零部件行等同于拖该插头
             if len(keys) == 1 and node.data(0, Qt.ItemDataRole.UserRole) is None:
@@ -10515,22 +11128,13 @@ class HarnessWindow(QMainWindow):
                     "connector_id": cid,
                     "label": node.text(0),
                 })
-        roots = [outside]
-        if not no_cabinet:
-            roots.append(cabinet)
-        for root in roots:
-            self.tree.addTopLevelItem(root)
-            root.setExpanded(True)
-            # 注意：必须先插入到树里再展开，否则子项仍保持折叠
-            for i in range(root.childCount()):
-                root.child(i).setExpanded(True)
-        if outside.childCount() == 0:
-            ph = QTreeWidgetItem(outside, [i18n.tr(
-                "（无零部件）" if no_cabinet else "（无柜外零部件）")])
-            ph.setDisabled(True)
-        if not no_cabinet and cabinet.childCount() == 0:
-            ph = QTreeWidgetItem(cabinet, [i18n.tr("（无柜子插头）")])
-            ph.setDisabled(True)
+        for plugs, outside in cabinet_groups.values():
+            for section, empty_label in ((plugs, "（无柜子插头）"),
+                                         (outside, "（无柜外零部件）")):
+                if not section.childCount():
+                    QTreeWidgetItem(section, [i18n.tr(empty_label)]).setDisabled(True)
+        self.tree.apply_filter()
+        self.tree.restore_browse_state(state)
 
     def _selected_cable(self):
         """当前选中的电缆 → (索引, bundle)；优先取按段选中的那一条。"""
@@ -10836,10 +11440,27 @@ class HarnessWindow(QMainWindow):
             })
         return {"cables": cable_rows}
 
+    def _harness_connection_rows(self, drawing):
+        keys = dict.fromkeys((card.part_id, card.connector_id) for card in self._cards)
+        for part_id, connector_id in keys:
+            info = self._connector_info(part_id, connector_id, include_image=False)
+            if info is None:
+                continue
+            title, _, rows = info
+            for pin, name, width, color, _, _ in rows:
+                if name != "—":
+                    try:
+                        diameter = float(width)
+                    except (ValueError, TypeError):
+                        diameter = None if width == "—" else width
+                    yield [drawing, title, pin, name, diameter, color if color != "—" else ""]
+
     def export_harness_list_to(self, path):
         """导出线束清单。"""
         rows = self.harness_list_data()["cables"]
         cable_head, values = harness_list_cells(rows)
+        entry = self._active_harness() or {}
+        connections = list(self._harness_connection_rows(entry.get("name") or entry.get("title") or ""))
         try:
             from openpyxl import Workbook
         except ImportError:      # pragma: no cover - 环境缺库时退回 CSV
@@ -10849,13 +11470,19 @@ class HarnessWindow(QMainWindow):
                 w = csv.writer(fh)
                 w.writerow(cable_head)
                 w.writerows(values)
+            with open(str(path).replace(".xlsx", "_插头接线表.csv"), "w",
+                      encoding="utf-8-sig", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["线束图纸", "插头", "引脚号", "线号", "线径(mm²)", "颜色"])
+                w.writerows(connections)
             return len(rows)
         wb = Workbook()
         write_harness_list_sheet(wb.active, rows)
+        write_harness_connection_sheet(wb.create_sheet(), connections)
         wb.save(str(path))
         return len(rows)
 
-    def export_project_harnesses(self, pdf_path, *, on_page=None):
+    def export_project_harnesses(self, pdf_path, *, on_page=None, connection_rows=None):
         """Export all saved harness drawings and return their individual wire rows."""
         rows = []
         pages_collected = 0
@@ -10864,6 +11491,8 @@ class HarnessWindow(QMainWindow):
             nonlocal pages_collected
             name = str(entry.get("name") or entry.get("title") or "")
             rows.extend(dict(row, drawing=name) for row in self.harness_list_data()["cables"])
+            if connection_rows is not None:
+                connection_rows.extend(self._harness_connection_rows(name))
             pages_collected += 1
             if on_page is not None:
                 on_page(pages_collected, len(ids))
@@ -10880,7 +11509,7 @@ class HarnessWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(
             self, i18n.tr("导出线束清单"),
             f"{self._project_name()}_线束清单.xlsx",
-            "Excel 工作簿 (*.xlsx);;所有文件 (*.*)")
+            i18n.tr("Excel 工作簿 (*.xlsx);;所有文件 (*.*)"))
         if not path:
             return
         if not path.lower().endswith(".xlsx"):
@@ -11181,6 +11810,7 @@ class HarnessWindow(QMainWindow):
 
     def _on_canvas_selection_changed(self):
         """2：画布内清除线号选择（空白点击 / Esc）→ 列表同步取消选中。"""
+        self._refresh_drawing_color_button()
         count = len(self.canvas._selected_cards)
         for kind, button in self._table_arrange_buttons.items():
             button.setEnabled(count >= (3 if kind.endswith("dist") else 2))
@@ -11359,8 +11989,8 @@ class HarnessWindow(QMainWindow):
         else:
             base_th = harness_config.num("table_h")
             th = int(round(base_th * scale)) if base_th > 0 else 0
-        # 列数优先用卡片自身保存值；新建卡片才读取设置里的“表格列数”
-        cols = spec.get("table_cols") or harness_config.num("table_cols")
+        # 新卡片始终单组。旧工程仍按卡片保存的列组数恢复。
+        cols = spec.get("table_cols") or 1
         try:
             cols = max(1, int(cols))
         except (TypeError, ValueError):
@@ -11671,18 +12301,26 @@ class HarnessWindow(QMainWindow):
         return write_drawing_dxf(path, bytes(data), monochrome=True, outlines=outlines)
 
     # ---------- 设置 ----------
-    def _open_table_style(self):
-        """双击表格打开样式设置，可修改列数、字号和逐列列宽。
-
-        宽高只靠画布上手拖，这里不再提供输入，也不覆盖各表已拖好的尺寸。
-        列数只作为「新拖入表格」的全局默认，不改动已放置表格（各自列数随卡片保存）。
-        """
-        dlg = _TableStyleDialog(self)
+    def _open_table_style(self, card):
+        """列组数只用于当前表格，通用样式仍应用于当前图纸。"""
+        previous_style = harness_config.table_style()
+        previous_columns = card.table._cols
+        dlg = _TableStyleDialog(self, columns=previous_columns,
+                                column_widths=card.table.layout_state()[0])
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         style = dlg.style()
-        for card in self._cards:
-            card.table.apply_table_style(style)
+        columns = dlg.table_cols()
+        for placed in self._cards:
+            target = placed is card
+            if not target and style == previous_style:
+                continue
+            placed.table.apply_table_style(style, columns=columns if target else None,
+                                           apply_widths=dlg.widths_changed,
+                                           fit_widths=target and dlg.widths_changed)
+        if dlg.widths_changed or columns != previous_columns:
+            card.update_table_base_size()
+        self.canvas.sync_card_links()
         self.canvas.update()
         self._update_content_extent()
         if not self._loading:
@@ -11722,27 +12360,50 @@ class HarnessWindow(QMainWindow):
         self.btn_bundle_color.setText("")
         self.btn_bundle_color.setToolTip(i18n.trf("线束颜色（{color}）", color=show))
 
+    def _drawing_color_selection(self):
+        segments = self.canvas.selected_segments
+        bundle_index = self.canvas._selected_bundle
+        if not segments and bundle_index is not None:
+            segments = [(bundle_index, 0)]
+        shapes = [item for item in self.canvas.graphics.selectedItems()
+                  if isinstance(item, ShapeItem)]
+        return segments, shapes
+
+    def _current_drawing_color(self, segments, shapes):
+        if shapes:
+            return shapes[-1].element["line_color"]
+        if segments:
+            bi, si = segments[-1]
+            bundle = self.canvas.bundles[bi]
+            return (self.canvas.segment_render_color(bundle, si)
+                    or ("#1565c0" if bundle.get("auto") else BUNDLE_COLOR))
+        return _default_drawing_color()
+
+    def _refresh_drawing_color_button(self):
+        self._sync_bundle_color_button(self._current_drawing_color(*self._drawing_color_selection()))
+
     def _pick_bundle_color(self):
-        """顶部色块：选色即生效，已画好的线与选中的线一起变色。"""
-        cur = QColor(_global_bundle_hex() or BUNDLE_COLOR)
-        col = choose_color(cur, self, i18n.tr("线束颜色"))
-        if not col.isValid():
+        segments, shapes = self._drawing_color_selection()
+        current = self._current_drawing_color(segments, shapes)
+        color = choose_color(QColor(current), self, i18n.tr("线束颜色"))
+        if not color.isValid():
             return
-        harness_config.set_text("bundle_color", col.name())
-        self.apply_bundle_color()
-        self.statusBar().showMessage(
-            i18n.trf("线束颜色已改为 {color}", color=col.name()), 3000)
-
-    def apply_bundle_color(self):
-        """顶部线束颜色变更：只影响画布线，不改表格颜色，也不改右侧列表。
-
-        用户规则：画图颜色与线束实物颜色是两套语义；表格「颜色」列和右侧
-        「原理图的线」列表都只认原理图标注颜色 annot_color，因此这里只重绘
-        画布，不重建 `_wire_map`、不刷新卡片表格与线号列表。
-        """
-        self._sync_bundle_color_button(_global_bundle_hex() or BUNDLE_COLOR)
+        hex_color = color.name()
+        for bi, si in segments:
+            bundle = self.canvas.bundles[bi]
+            colors = _segment_colors(bundle, len(self.canvas.bundle_segments(bundle)))
+            colors[si] = hex_color
+            bundle["segment_colors"] = colors
+        for shape in shapes:
+            shape.set_line_color(hex_color)
+        if segments or shapes:
+            self.canvas.graphics.dirty = False
+            self._save_state(i18n.tr("修改绘图颜色"))
+        else:
+            harness_config.set_text("drawing_color", hex_color)
+            self.canvas.graphics.default_shape_color = hex_color
+        self._refresh_drawing_color_button()
         self.canvas.update()
-        self.view.viewport().update()
 
     def refresh_drawing_language(self):
         for card in self._cards:
@@ -11753,11 +12414,12 @@ class HarnessWindow(QMainWindow):
     def apply_ui_theme(self):
         """主题切换：刷新视图底色、局部按钮样式并重绘画布。"""
         self.view.setBackgroundBrush(desk_color())
+        self.wire_color_legend.refresh_colors(self.canvas._dark_paper())
         for btn in getattr(self, "_theme_buttons", []):
             btn.setStyleSheet(theme.border_qss())
         for kind, btn in (
                 ("select", self.btn_select), ("ortho", self.btn_ortho),
-                ("length", self.btn_length), ("note", self.btn_note),
+                ("note", self.btn_note),
                 ("conn_note", self.btn_conn_note), ("split", self.btn_split),
                 ("merge", self.btn_merge), ("text", self.btn_text),
                 ("delete", self.btn_delete), ("fit", self.btn_fit),
@@ -11767,6 +12429,12 @@ class HarnessWindow(QMainWindow):
         self.btn_polyline.setIcon(self._cable_icon(continuous=True))
         for kind, button in self._table_arrange_buttons.items():
             button.setIcon(drawing_icons.align_icon(kind))
+        for kind, button in self._shape_buttons.items():
+            button.setIcon(drawing_icons.mode_icon(kind))
+        for button, kind in self._asset_icon_buttons:
+            button.setIcon(self._asset_icon(kind))
+        for kind, button in self._drawing_asset_buttons.items():
+            button.setIcon(self._asset_icon(kind))
         for btn in self._icon_buttons:
             theme.style_toolbar_button(btn)
         for btn in self._export_buttons:
@@ -11774,6 +12442,9 @@ class HarnessWindow(QMainWindow):
         if getattr(self, "work_timer_label", None) is not None:
             self.work_timer_label.refresh()
         # 31/39：线号列表文字色按主题重新计算亮度（颜色取原理图标注色）
+        for kind, button in self._parts_browse_buttons.items():
+            button.setIcon(drawing_icons.tool_icon(kind))
+        category_icons.refresh_tree(self.tree)
         refresh_status_red(self.tree)
         if hasattr(self, "lst_wires"):
             self._populate_wire_list()
@@ -11813,11 +12484,6 @@ class HarnessWindow(QMainWindow):
             # 23：正交模式图标 = 正相交的“十”字（横竖两条线）
             p.drawLine(QPointF(5, 12), QPointF(19, 12))
             p.drawLine(QPointF(12, 5), QPointF(12, 19))
-        elif kind == "length":
-            p.drawRect(QRectF(3, 9, 18, 7))
-            for i in range(1, 5):
-                x = 3 + i * 3.6
-                p.drawLine(QPointF(x, 9), QPointF(x, 12))
         elif kind == "note":
             p.drawRoundedRect(QRectF(3, 4, 18, 13), 3, 3)
             p.drawLine(QPointF(7, 17), QPointF(7, 21))
@@ -11987,14 +12653,8 @@ class HarnessWindow(QMainWindow):
                 if self.canvas.detach_anchored_end(idx, which):
                     detached += 1
         self._cards.remove(card)
-        self.canvas.unregister_card(card)
-        self.canvas.unregister_image_block(card.image)
-        if card in self.canvas._selected_cards:
-            self.canvas._selected_cards.remove(card)
+        self._dispose_card(card)
         self.canvas._apply_selection()
-        for block in (card.image, card.table):
-            block.setParent(None)
-            block.deleteLater()
         self.canvas.update()
         self._update_content_extent()
         self._update_hint()
@@ -12007,6 +12667,13 @@ class HarnessWindow(QMainWindow):
         self.statusBar().showMessage(
             i18n.trf("已删除插头 · 断开 {n} 段电缆", n=detached), 4000)
         return True
+
+    def _dispose_card(self, card):
+        self.canvas.unregister_card(card)
+        self.canvas.unregister_image_block(card.image)
+        for block in (card.image, card.table):
+            block.setParent(None)
+            block.deleteLater()
 
     def _scale_card(self, card, scale):
         """整卡等比缩放（图片 / 表格 / 字号 / 行高 / 列宽同一比例），并记忆比例。"""
@@ -12033,6 +12700,7 @@ class HarnessWindow(QMainWindow):
         if not ok or int(value) == int(card.table._cols):
             return
         card.table.set_columns(int(value))
+        card.update_table_base_size()
         self.canvas.sync_card_links()
         self.canvas.update()
         self._update_content_extent()
@@ -12041,7 +12709,7 @@ class HarnessWindow(QMainWindow):
         self.statusBar().showMessage(
             i18n.trf("表格列数已改为 {n} 组（总 {c} 列）",
                      n=card.table._cols,
-                     c=card.table.table.columnCount()), 4000)
+                     c=card.table._field_columns()), 4000)
 
     def _on_card_moved(self, block):
         card = getattr(block, "card", None)
@@ -12098,15 +12766,19 @@ class HarnessWindow(QMainWindow):
                     h = max(h, int(pt[1]))
                 except (TypeError, ValueError, IndexError):
                     continue
+        if self.canvas.graphics.items():
+            bounds = self.canvas.graphics.itemsBoundingRect()
+            w = max(w, math.ceil(bounds.right()))
+            h = max(h, math.ceil(bounds.bottom()))
         self.canvas.set_content_size(min(w + 60, FRAME_MAX),
                                       min(h + 60, FRAME_MAX))
         self.view.sync_canvas()
 
     # ---------- 线束 ----------
     def _uncheck_tools(self, keep=None):
-        for btn in (self.btn_select, self.btn_draw, self.btn_polyline, self.btn_length,
+        for btn in (self.btn_select, self.btn_draw, self.btn_polyline,
                     self.btn_note, self.btn_conn_note,
-                    self.btn_split, self.btn_merge, self.btn_text):
+                    self.btn_split, self.btn_merge, self.btn_text, *self._shape_buttons.values()):
             if btn is not keep:
                 btn.blockSignals(True)
                 btn.setChecked(False)
@@ -12177,6 +12849,82 @@ class HarnessWindow(QMainWindow):
         if not done:
             self.statusBar().showMessage(i18n.tr("没有可删除的选中对象"), 3000)
 
+    def _on_shape_tool(self, kind, checked):
+        if checked:
+            self._uncheck_tools(self._shape_buttons[kind])
+            self.canvas.set_interaction(kind)
+        elif self.canvas.interaction == kind:
+            self.canvas.set_interaction("none")
+        self._update_hint()
+
+    def _on_graphics_changed(self):
+        self._save_state(i18n.tr("编辑图形"))
+        self._update_content_extent()
+
+    def _show_asset_library(self):
+        self.parts_tabs.setCurrentWidget(self.asset_page)
+
+    def _asset_library_changed(self, asset_id=None):
+        self._refresh_shared_image_assets(asset_id)
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "_asset_library_changed"):
+            parent._asset_library_changed(asset_id, notify_harness=False)
+
+    def _refresh_shared_image_assets(self, asset_id=None):
+        self.refresh_asset_list()
+        if asset_id is None:
+            return
+        pixmap = self.canvas.graphics._pixmap_for_asset(asset_id)
+        if pixmap is None:
+            for entry in self._doc["harnesses"]:
+                entry["graphics"] = [element for element in entry.get("graphics", [])
+                                     if element.get("asset_id") != asset_id]
+        for item in self.canvas.graphics.items():
+            if not isinstance(item, ImageItem) or item.element.get("asset_id") != asset_id:
+                continue
+            if pixmap is None:
+                self.canvas.graphics.removeItem(item)
+            else:
+                item.reload_pixmap(pixmap)
+
+    def _edit_drawing_graphic(self, item):
+        from .main_window import edit_arrow_properties, pick_color_grid
+
+        if isinstance(item, ImageItem):
+            self._open_asset_editor(item.element.get("asset_id"))
+            return
+        if item.kind == "arrow":
+            if not edit_arrow_properties(self, item):
+                return
+        else:
+            default = "#00ffffff"
+            color = pick_color_grid(self, item.element.get("fill_color") or default,
+                                    i18n.tr("填充颜色"), default_color=default)
+            if not color:
+                return
+            item.set_fill_color(color if QColor(color).alpha() else "")
+        self.canvas.graphics.mark_dirty()
+        self.canvas.graphics.commit()
+
+    def _drawing_graphic_menu(self, item, pos):
+        self.canvas.clear_selection()
+        item.setSelected(True)
+        menu = QMenu(self)
+        is_image = isinstance(item, ImageItem)
+        reset = menu.addAction(i18n.tr("恢复默认尺寸")) if is_image else None
+        edit = menu.addAction(i18n.tr("编辑图片…" if is_image else "属性…"))
+        remove = menu.addAction(i18n.tr("删除"))
+        chosen = menu.exec(pos)
+        if chosen is None:
+            return
+        if chosen is edit:
+            self._edit_drawing_graphic(item)
+        elif chosen is reset:
+            item.reset_default_size()
+            self.canvas.graphics.commit()
+        elif chosen is remove:
+            self._on_delete_tool()
+
     def _on_text_tool(self, checked):
         """29：文字工具——进入后在图纸中单击放置文字（双击可再次编辑）。"""
         if checked:
@@ -12211,10 +12959,10 @@ class HarnessWindow(QMainWindow):
         val = dlg.values()
         if not val["text"].strip():
             return
-        self.canvas.add_text(x, y, val["text"], font=val["font"],
-                             size=val["size"], color=val["color"], formatting=val)
         # 放置成功后回到选择模式（新文字已选中，可立即拖动或双击编辑）
         self.canvas.set_interaction("none")
+        self.canvas.add_text(x, y, val["text"], font=val["font"],
+                             size=val["size"], color=val["color"], formatting=val)
         self._uncheck_tools()
         self._restore_select_button()
         self._update_hint()
@@ -12309,7 +13057,6 @@ class HarnessWindow(QMainWindow):
             "select": self.btn_select,
             "draw": self.btn_draw,
             "ortho": self.btn_ortho,
-            "length": self.btn_length,
             "note": self.btn_note,
             "conn_note": self.btn_conn_note,
             "delete": self.btn_delete,
@@ -12386,14 +13133,6 @@ class HarnessWindow(QMainWindow):
             self._restore_select_button()
             self._update_hint()
 
-    def _on_length_toggled(self, checked):
-        if checked:
-            self._uncheck_tools(self.btn_length)
-            self.canvas.set_interaction("length")
-        elif self.canvas.interaction == "length":
-            self.canvas.set_interaction("none")
-        self._update_hint()
-
     def _on_split_tool(self, checked):
         if checked:
             self._uncheck_tools(self.btn_split)
@@ -12451,6 +13190,7 @@ class HarnessWindow(QMainWindow):
         uid = uuid.uuid4().hex
         bundle = {"uid": uid, "points": [list(p) for p in pts],
                   "label": "", "wire": "", "wires": [], "auto": False,
+                  "draw_color": _default_drawing_color(),
                   "break_fracs": [], "seg_lengths": [None],
                   "split_guard": False}
         if self.btn_polyline.isChecked():
@@ -12528,6 +13268,7 @@ class HarnessWindow(QMainWindow):
             new_idx = bf.index(frac)
             lens = list(ob.get("seg_lengths") or [])
             lens = lens[:new_idx] + [None] + lens[new_idx:]
+            _remap_segment_colors(ob, old, bf)
             ob["break_fracs"] = bf
             ob["seg_lengths"] = lens
             self.canvas.ensure_bundle_segments(ob)
@@ -12582,36 +13323,6 @@ class HarnessWindow(QMainWindow):
             i18n.tr("该连接点无法跟随移动：已阻止（请先删除连接点或对应线束）"),
             4000)
 
-
-    def _on_segment_picked(self, bi, si):
-        """“输入线束长度”点击某一段：只给该段赋值（与电缆 label 完全独立）。"""
-        if not (0 <= bi < len(self.canvas.bundles)):
-            return
-        bundle = self.canvas.bundles[bi]
-        segs = self.canvas.bundle_segments(bundle)
-        if not (0 <= si < len(segs)):
-            return
-        lens = list(bundle.get("seg_lengths") or [])
-        if len(lens) != len(segs):
-            lens = [None] * len(segs)
-        cur = lens[si] if lens[si] is not None else 0.0
-        dlg = _LengthDialog(i18n.tr("分段长度"),
-                            i18n.trf("第 {n} 段长度（mm）：", n=si + 1),
-                            float(cur), self)
-        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.value() is None:
-            return
-        value = dlg.value()
-        lens[si] = value if value > 0 else None
-        bundle["seg_lengths"] = lens
-        self.canvas.update()
-        self._update_hint()
-        self._save_state()
-        if lens[si] is None:
-            self.statusBar().showMessage(
-                i18n.trf("第 {n} 段长度已清空，请重新输入", n=si + 1), 4000)
-        else:
-            self.statusBar().showMessage(
-                i18n.trf("第 {n} 段长度：{v:g} mm", n=si + 1, v=lens[si]), 4000)
 
     def _ask_multiline_text(self, title, prompt, value):
         """多行标注输入框（回车换行）；单行时与普通输入框手感一致。"""
@@ -12735,16 +13446,14 @@ class HarnessWindow(QMainWindow):
     def _update_hint(self):
         if self.canvas.interaction == "draw" and self.btn_polyline.isChecked():
             self.lbl_hint.setText(i18n.tr(
-                "连续折线：点击添加拐点，接到插头或导线时完成，悬空端按 Enter 完成"))
+                "连续折线：点击添加拐点，接到插头或导线时完成"))
         elif self.canvas.interaction == "draw":
             self.lbl_hint.setText(i18n.tr(
                 "电缆绘制：左键落点（点插头卡片任意位置即连到该插头中心），"
-                "双击 / Enter 完成，Esc 退出（右键=平移）"))
-        elif self.canvas.interaction == "length":
-            self.lbl_hint.setText(i18n.tr("分段长度：点击某一段电缆后输入该段 mm"))
+                "双击完成，按住右键拖动可平移"))
         elif self.canvas.interaction == "text":
             self.lbl_hint.setText(i18n.tr(
-                "文字模式：在图纸中单击放置文字（双击文字可编辑，拖动移动，Delete 删除）"))
+                "文字模式：在图纸中单击放置文字（双击文字可编辑，拖动可移动）"))
         else:
             segs = [self.canvas.bundle_segments(b) for b in self.canvas.bundles]
             unset = sum(1 for rows in segs for _sub, _mid, length in rows

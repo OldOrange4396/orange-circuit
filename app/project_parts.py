@@ -1,18 +1,19 @@
 """项目零部件、柜子与图纸分界线对话框。"""
 import os
 
-from PySide6.QtCore import QSize, QSettings, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, QSettings, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter,
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
                                QTabBar, QTreeWidget, QVBoxLayout, QWidget)
 
 from . import category_icons, i18n, theme
+from .branch_tree import BranchTree, iter_tree_items
 from .canvas import DEFAULT_DIVIDER_COLOR, color_to_str, pick_color_alpha
-from .db import (MOUNT_NAMES, CATEGORIES, decode_point_remarks, point_remark_key,
-                 supports_point_remarks, terminal_pin_label, terminal_sequence)
+from .db import (MOUNT_NAMES, CATEGORIES, connector_remark_key, decode_point_remarks, point_remark_key,
+                 supports_connector_remarks, supports_point_remarks, terminal_pin_label, terminal_sequence)
 from .device_dialog import (NewDeviceDialog, fill_device_tree, last_device_scope,
                             remember_device_scope)
 from .layout_state import remember_splitter
@@ -168,7 +169,7 @@ class _PartTextColor(QWidget):
 
 
 class _PointRemarkEditor(QFrame):
-    def __init__(self, part=None):
+    def __init__(self, part=None, *, compact=False, reserve_connector=False):
         super().__init__()
         self.setObjectName("pointRemarkPanel")
         self.setStyleSheet(
@@ -179,25 +180,43 @@ class _PointRemarkEditor(QFrame):
         self._choices = []
         self._selection = {}
         self._key = None
+        self._connector_keys = set()
+        self._compact = compact
+        self._reserve_connector = reserve_connector
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
         self.tabs.setUsesScrollButtons(True)
+        if compact:
+            self.tabs.addTab("1")
+            self.tabs.setFixedHeight(self.tabs.sizeHint().height())
+            self.tabs.removeTab(0)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setFixedHeight(92)
+        self.scroll.setFixedHeight(30 if compact else 92)
         self.text = QPlainTextEdit()
-        self.text.setFixedHeight(64)
+        self.text.setFixedHeight(44 if compact else 64)
         grid = QGridLayout(self)
         grid.setContentsMargins(10, 8, 10, 8)
         grid.setColumnStretch(1, 1)
+        if compact:
+            grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+            self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         label_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         grid.addWidget(self.tabs, 0, 1)
-        grid.addWidget(QLabel(i18n.tr("点位:")), 1, 0, label_align)
+        self.points_label = QLabel(i18n.tr("点位:"))
+        grid.addWidget(self.points_label, 1, 0, label_align)
         grid.addWidget(self.scroll, 1, 1)
-        remark_label = QLabel(i18n.tr("点位备注:"))
-        remark_label.setBuddy(self.text)
-        grid.addWidget(remark_label, 2, 0, label_align)
+        self.remark_label = QLabel(i18n.tr("点位备注:"))
+        self.remark_label.setBuddy(self.text)
+        grid.addWidget(self.remark_label, 2, 0, label_align)
         grid.addWidget(self.text, 2, 1)
+        self.connector_label = QLabel(i18n.tr("插头备注:"))
+        self.connector_text = QPlainTextEdit()
+        self.connector_text.setFixedHeight(28 if compact else 56)
+        self.connector_label.setBuddy(self.connector_text)
+        grid.addWidget(self.connector_label, 3, 0, label_align)
+        grid.addWidget(self.connector_text, 3, 1)
+        self.connector_text.textChanged.connect(self._save_connector_remark)
         self.tabs.currentChanged.connect(self._show_points)
         self.text.textChanged.connect(self._save_remark)
 
@@ -207,21 +226,25 @@ class _PointRemarkEditor(QFrame):
         self._choices = []
         device = device or {}
         supported = supports_point_remarks(device)
+        connector_supported = supports_connector_remarks(device)
+        self._connector_keys = set()
         current = 0
         with QSignalBlocker(self.tabs):
             while self.tabs.count():
                 self.tabs.removeTab(self.tabs.count() - 1)
-            if supported:
+            if supported or connector_supported:
                 for index, conn in enumerate(device.get("connectors") or (), 1):
                     term = device.get("category") == "terminal"
                     group = (terminal_sequence(conn, index) if term else
                              conn.get("plug_no") or conn.get("model") or str(index))
                     tab = self.tabs.addTab(str(group))
                     self.tabs.setTabData(tab, conn["id"])
+                    if connector_supported:
+                        self._connector_keys.add(connector_remark_key(conn["id"]))
                     if conn["id"] == previous:
                         current = tab
                     points = []
-                    for ordinal, pin in enumerate(conn.get("pins") or (), 1):
+                    for ordinal, pin in enumerate((conn.get("pins") or ()) if supported else (), 1):
                         label = (terminal_pin_label(group, pin) if term else
                                  str(pin.get("number") or ordinal))
                         points.append({"text": label,
@@ -229,7 +252,13 @@ class _PointRemarkEditor(QFrame):
                                        "tooltip": pin.get("description") or label})
                     self._choices.append(points)
             self.tabs.setCurrentIndex(current)
-        self.setVisible(supported and bool(self._choices))
+        self.setVisible(self._compact or bool(self._choices))
+        for widget in (self.points_label, self.scroll, self.remark_label, self.text):
+            widget.setVisible(self._compact or supported)
+        show_connector = self._reserve_connector if self._compact else connector_supported
+        self.connector_label.setVisible(show_connector)
+        self.connector_text.setVisible(show_connector)
+        self.connector_text.setEnabled(bool(self._connector_keys))
         self._show_points(self.tabs.currentIndex())
 
     def _show_points(self, index):
@@ -240,6 +269,14 @@ class _PointRemarkEditor(QFrame):
         chip_index = next((i for i, point in enumerate(points) if point["payload"] == remembered), 0)
         self._pick_point(points[chip_index]["payload"] if points else None,
                          grid.chips[chip_index] if points else None)
+        key = connector_remark_key(self.tabs.tabData(index))
+        with QSignalBlocker(self.connector_text):
+            self.connector_text.setPlainText(self._drafts.get(self._device_id, {}).get(key, ""))
+
+    def _save_connector_remark(self):
+        key = connector_remark_key(self.tabs.tabData(self.tabs.currentIndex()))
+        if key in self._connector_keys:
+            self._drafts.setdefault(self._device_id, {})[key] = self.connector_text.toPlainText()
 
     def _pick_point(self, key, chip):
         self._key = key
@@ -256,7 +293,7 @@ class _PointRemarkEditor(QFrame):
             self._drafts.setdefault(self._device_id, {})[self._key] = self.text.toPlainText()
 
     def values(self):
-        active_keys = {point["payload"] for points in self._choices for point in points}
+        active_keys = self._connector_keys | {point["payload"] for points in self._choices for point in points}
         return {key: text for key, text in self._drafts.get(self._device_id, {}).items()
                 if key in active_keys and text.strip()}
 
@@ -570,15 +607,14 @@ class TerminalPartDialog(QDialog):
         self.db = db
         self._default_folder_id = default_folder_id
         self.setWindowTitle(i18n.tr("新建端子排"))
-        self.resize(540, 420)
+        self.resize(540, 725)
         form = QFormLayout(self)
-        self.cb_device = QComboBox()
-        self._fill_devices()
-        self.lbl_layers = QLabel("")
-        self.lbl_layers.setWordWrap(True)
-        self.lbl_layers.setStyleSheet("color:palette(mid);")
+        self.device_tree = BranchTree()
+        self.device_tree.setHeaderHidden(True)
+        self.device_tree.setMinimumHeight(125)
+        self.device_tree.viewport().installEventFilter(self)
+        reserve_connector = self._fill_devices()
         self.ed_name = QLineEdit()
-        self.ed_name.setPlaceholderText("留空则自动使用型号名称")
         self.sp_count = QSpinBox()
         self.sp_count.setRange(1, 500)
         self.sp_count.setValue(10)
@@ -618,8 +654,7 @@ class TerminalPartDialog(QDialog):
         folder_w.setLayout(folder_row)
 
         form.addRow("端子排名称:", self.ed_name)
-        form.addRow("端子型号（设备库）:", self.cb_device)
-        form.addRow(self.lbl_layers)
+        form.addRow("端子型号（设备库）:", self.device_tree)
         form.addRow("端子数量:", self.sp_count)
         form.addRow("所属柜子:", self.cb_cabinet)
         self.lbl_mount = QLabel("位置:")
@@ -635,7 +670,7 @@ class TerminalPartDialog(QDialog):
         form.addRow(i18n.tr("元件备注:"), self.ed_remark)
         self.text_color = _PartTextColor()
         form.addRow(i18n.tr("文字颜色:"), self.text_color)
-        self.point_remarks = _PointRemarkEditor()
+        self.point_remarks = _PointRemarkEditor(compact=True, reserve_connector=reserve_connector)
         form.addRow(self.point_remarks)
         # 无柜子项目不需要区分柜内/柜外：隐藏位置行
         if self._no_cabinet:
@@ -648,7 +683,7 @@ class TerminalPartDialog(QDialog):
         btns.rejected.connect(self.reject)
         form.addRow(btns)
 
-        self.cb_device.currentIndexChanged.connect(self._sync_layers)
+        self.device_tree.itemSelectionChanged.connect(self._sync_layers)
         self.sp_count.valueChanged.connect(self._sync_layers)
         self.cb_cabinet.currentIndexChanged.connect(lambda *_: self._refresh_folders())
         self.cb_mount.currentIndexChanged.connect(lambda *_: self._refresh_folders())
@@ -656,38 +691,54 @@ class TerminalPartDialog(QDialog):
         self._refresh_folders()
 
     def _fill_devices(self):
-        self.cb_device.clear()
-        for d in self.db.list_devices(""):
-            if d.get("category") != "terminal":
+        devices = [d for d in self.db.list_devices("") if d.get("category") == "terminal"]
+        # 用设备库同一套分类树，保留多层子类型与无子类型的型号。
+        fill_device_tree(self.device_tree, devices, devices[0]["id"] if devices else None,
+                         category="terminal")
+        reserve_connector = False
+        for item in iter_tree_items(self.device_tree):
+            device_id = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(device_id, int):
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
                 continue
-            full = self.db.get_device_full(d["id"]) or {}
+            full = self.db.get_device_full(device_id) or {}
+            reserve_connector = reserve_connector or supports_connector_remarks(full)
             conns = full.get("connectors") or []
             # 1 片端子 = 1 个端子序号，引脚数由端子序号内的引脚决定
             pins = sum(len(c.get("pins") or []) for c in conns)
-            text = f"{d['name']}"
-            if d.get("part_number"):
-                text += f"  {d['part_number']}"
-            text += (i18n.trf("（{n} 个引脚）", n=pins) if conns
-                     else i18n.tr("（未定义点位）"))
-            self.cb_device.addItem(text, d["id"])
+            suffix = (i18n.trf("（{n} 个引脚）", n=pins) if conns
+                      else i18n.tr("（未定义点位）"))
+            item.setText(0, item.text(0) + suffix)
+        return reserve_connector
+
+    def _selected_device_id(self):
+        item = next(iter(self.device_tree.selectedItems()), None)
+        data = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        return data if isinstance(data, int) else None
+
+    def eventFilter(self, watched, event):
+        if (watched is self.device_tree.viewport()
+                and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton):
+            item = self.device_tree.itemAt(event.position().toPoint())
+            if item is None or not (item.flags() & Qt.ItemFlag.ItemIsSelectable):
+                self.device_tree.clearSelection()
+        return super().eventFilter(watched, event)
 
     def _sync_layers(self):
-        did = self.cb_device.currentData()
+        did = self._selected_device_id()
         full = (self.db.get_device_full(did) or {}) if did is not None else {}
         connectors = full.get("connectors") or []
-        pins = sum(len(c.get("pins") or []) for c in connectors)
         self.point_remarks.set_device(
             did, self.db.expand_terminal_block({"quantity": self.sp_count.value()}, full))
-        if not full:
-            self.lbl_layers.setText(i18n.tr("该型号还没有插头与引脚，请先在设备库中定义。"))
-        elif len(connectors) != 1:
-            self.lbl_layers.setText(
-                i18n.trf("该型号含 {n} 个端子序号（多层端子）：每片端子会复制全部端子序号。",
-                         n=len(connectors)))
+        if full and not any(c.get("pins") for c in connectors):
+            hint = i18n.tr("该型号还没有插头与引脚，请先在设备库中定义。")
+        elif len(connectors) > 1:
+            hint = i18n.trf("该型号含 {n} 个端子序号（多层端子）：每片端子会复制全部端子序号。",
+                            n=len(connectors))
         else:
-            self.lbl_layers.setText(
-                i18n.trf("1 片端子 = 1 个端子序号，含 {pins} 个引脚。", pins=pins)
-                + i18n.tr("新建后按端子数量生成 1..N 号端子，每个端子含全部引脚。"))
+            hint = ""
+        self.point_remarks.setToolTip(hint)
 
     def _refresh_folders(self, select_id=None):
         if select_id is None:
@@ -717,9 +768,13 @@ class TerminalPartDialog(QDialog):
         self._refresh_folders(fid)
 
     def _on_ok(self):
-        if self.cb_device.currentData() is None:
+        if self._selected_device_id() is None:
             QMessageBox.warning(self, i18n.tr("未选择型号"),
                                 i18n.tr("请先在设备库中新建端子排型号（端子分类）。"))
+            return
+        if not self.ed_name.text().strip():
+            QMessageBox.warning(self, i18n.tr("名称不能为空"), i18n.tr("请填写端子排名称。"))
+            self.ed_name.setFocus()
             return
         if (not self._no_cabinet and self.db.list_cabinets()
                 and self.cb_cabinet.currentData() is None):
@@ -729,7 +784,7 @@ class TerminalPartDialog(QDialog):
 
     def result_fields(self):
         return {
-            "base_device_id": self.cb_device.currentData(),
+            "base_device_id": self._selected_device_id(),
             "remark": self.ed_remark.toPlainText(),
             "pin_remarks": self.point_remarks.values(),
             "text_color": self.text_color.value(),

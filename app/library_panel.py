@@ -126,6 +126,7 @@ class LibraryPanel(QWidget):
         self.category_filter = QComboBox()
         self.category_filter.setAccessibleName(i18n.tr("设备类型筛选"))
         self.category_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.category_filter.setMinimumContentsLength(5)
         self.tabs = QTabWidget()
         self.tabs.tabBar().setExpanding(False)
         self.tabs.tabBar().setUsesScrollButtons(True)
@@ -153,8 +154,11 @@ class LibraryPanel(QWidget):
         self.preview_split.addWidget(self.thumbnail)
         self.preview_split.setSizes([330, 220])
         remember_splitter(self.preview_split, "ui/library_preview_split")
-        v.addWidget(self.search)
-        v.addWidget(self.category_filter)
+        filters = QHBoxLayout()
+        filters.setSpacing(4)
+        filters.addWidget(self.search, 1)
+        filters.addWidget(self.category_filter)
+        v.addLayout(filters)
         v.addWidget(self.preview_split, 1)
         self.restore_view_settings()
 
@@ -330,7 +334,7 @@ class LibraryPanel(QWidget):
             }
             delete = menu.addAction(i18n.tr("删除"))
             rename = menu.addAction(i18n.tr("重命名"))
-            delete.setEnabled(not fixed)
+            delete.setEnabled(not category_presentation.category_deletion_protected(category, path))
             rename.setEnabled(not fixed)
             type_actions[delete] = lambda: _delete_category(self, self.db, category, path)
             type_actions[rename] = lambda: _rename_category(self, self.db, category, path) is not None

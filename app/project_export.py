@@ -22,14 +22,16 @@ def write_project_pdf(path, sections):
         result.save(path, garbage=3, deflate=True)
 
 
-def write_project_workbook(path, bom, wires):
+def write_project_workbook(path, bom, wires, connections=()):
     from openpyxl import Workbook
-    from .harness_window import write_harness_list_sheet
-    from .schematic_tools import write_bom_sheet
+    from .harness_window import write_harness_connection_sheet, write_harness_list_sheet
+    from .schematic_tools import write_bom_sheets
 
     book = Workbook()
-    write_bom_sheet(book.active, bom)
     write_harness_list_sheet(book.create_sheet(), wires, include_drawing=True)
+    if connections:
+        write_harness_connection_sheet(book.create_sheet(), connections)
+    write_bom_sheets(book, bom)
     book.save(path)
 
 

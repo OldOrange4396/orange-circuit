@@ -5175,7 +5175,7 @@ class HoleWindow(QWidget):
             self.show_status("请先在模板下拉中选择要改名的孔模板。")
             return
         name, ok = QInputDialog.getText(
-            self, "重命名", "新的名称：", text=shape["name"])
+            self, i18n.tr("重命名"), i18n.tr("新的名称："), text=shape["name"])
         name = str(name or "").strip()
         if not ok or not name or name == shape["name"]:
             return
@@ -5231,7 +5231,8 @@ class HoleWindow(QWidget):
             self.show_status("请先在形状下拉中选择要导出的自定义孔。")
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出自定义孔 DXF", project_filename(self.db, shape["name"] + ".dxf"), "DXF (*.dxf)")
+            self, i18n.tr("导出自定义孔 DXF"),
+            project_filename(self.db, shape["name"] + ".dxf"), "DXF (*.dxf)")
         if not path:
             return
         try:
@@ -5774,7 +5775,7 @@ class HoleWindow(QWidget):
             labels.append("%s（%s）" % (hname, dim_text))
             ids.append(hole.get("id"))
         text, ok = QInputDialog.getItem(
-            self, "关联孔位", "选择要关联的孔位：", labels, 0, False)
+            self, i18n.tr("关联孔位"), i18n.tr("选择要关联的孔位："), labels, 0, False)
         if not ok:
             return False
         return self.link_part_to_hole(ids[labels.index(text)], part_id, name)
@@ -6829,8 +6830,8 @@ class HoleWindow(QWidget):
             return new_item
         base = rec.get("label") or "孔"
         default = self._unique_label(base + "-副本")
-        name, ok = QInputDialog.getText(self, "复制孔位", "新孔名称：",
-                                        QLineEdit.EchoMode.Normal, default)
+        name, ok = QInputDialog.getText(
+            self, i18n.tr("复制孔位"), i18n.tr("新孔名称："), QLineEdit.EchoMode.Normal, default)
         if not ok:
             return None
         name = str(name or "").strip()
@@ -6871,7 +6872,7 @@ class HoleWindow(QWidget):
         """把当前选中的孔（含导入孔 / 文字）放进内部剪贴板，可跨面粘贴。"""
         items = [it for it in self.canvas.items if it.isSelected()]
         if not items:
-            self.show_status("请先选中要复制的孔（Ctrl+C）。", warn=True)
+            self.show_status("请先选中要复制的孔。", warn=True)
             return False
         self.canvas._hole_clipboard = []
         for it in items:
@@ -6890,7 +6891,7 @@ class HoleWindow(QWidget):
                 "dims": copy.deepcopy(rec.get("dims") or []),
                 "label": rec.get("label") or "",
             })
-        self.show_status("已复制 %d 个孔，可在任意面按 Ctrl+V 粘贴。"
+        self.show_status("已复制 %d 个孔，可在任意面粘贴。"
                          % len(items))
         return True
 
@@ -6900,7 +6901,7 @@ class HoleWindow(QWidget):
             return False
         clip = getattr(self.canvas, "_hole_clipboard", []) or []
         if not clip:
-            self.show_status("剪贴板为空，请先选中孔按 Ctrl+C 复制。", warn=True)
+            self.show_status("剪贴板为空，请先选中孔并复制。", warn=True)
             return False
         if self.canvas.board_w <= 0 or self.canvas.board_h <= 0:
             self.show_status("当前面无板面，无法粘贴。", warn=True)
@@ -7160,7 +7161,7 @@ class HoleWindow(QWidget):
         if self.canvas.board_w <= 0 or self.current_cabinet_id is None:
             return False
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 DXF（整体工程图）", project_filename(self.db, "孔位图.dxf"),
+            self, i18n.tr("导出 DXF（整体工程图）"), project_filename(self.db, "孔位图.dxf"),
             "DXF (*.dxf)")
         if not path:
             return False
@@ -7182,7 +7183,7 @@ class HoleWindow(QWidget):
         if self.canvas.board_w <= 0 or self.current_cabinet_id is None:
             return False
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 PDF（整体工程图）", project_filename(self.db, "孔位图.pdf"),
+            self, i18n.tr("导出 PDF（整体工程图）"), project_filename(self.db, "孔位图.pdf"),
             "PDF (*.pdf)")
         if not path:
             return False

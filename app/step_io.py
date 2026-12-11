@@ -336,12 +336,43 @@ def parse_step(path, *, exterior_only=False):
         return parse_step_bytes(handle.read(), exterior_only=exterior_only)
 
 
+def _assembly_occurrences(entities):
+    """返回装配关系的编号及其 (父产品定义, 子产品定义)。"""
+    shape_definitions = {}
+    products_by_rep = {}
+    contexts = []
+    for eid, ent in entities.items():
+        kind = ent["kind"]
+        if kind == "PRODUCT_DEFINITION_SHAPE":
+            shape_definitions[eid] = _first_ref(ent["args"])
+        elif kind == "SHAPE_DEFINITION_REPRESENTATION":
+            refs = _refs(ent["args"])
+            if len(refs) >= 2:
+                products_by_rep[refs[1]] = refs[0]
+        elif kind == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION":
+            refs = _refs(ent["args"])
+            if len(refs) >= 2:
+                contexts.append((refs[0], refs[1]))
+    product_by_rep = {rep: shape_definitions.get(shape)
+                      for rep, shape in products_by_rep.items()}
+    occurrences = {}
+    for relation, shape in contexts:
+        usage = entities.get(shape_definitions.get(shape))
+        if usage and usage["kind"] in ("NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+                                      "ASSEMBLY_COMPONENT_USAGE"):
+            refs = _refs(usage["args"])
+            if len(refs) >= 2:
+                occurrences[relation] = tuple(refs[:2])
+    return occurrences, product_by_rep
+
+
 def parse_step_bytes(raw, *, exterior_only=False):
     text = _decode_text(raw)
     entities = _scan_instances(text)
     if not entities:
         raise ValueError("文件不是有效的 STP / STEP 文本（未找到任何 #编号 = 实体定义）。")
     scale = _unit_scale(text)
+    occurrences, product_by_rep = _assembly_occurrences(entities)
 
     points = {}
     directions = {}
@@ -452,9 +483,7 @@ def parse_step_bytes(raw, *, exterior_only=False):
         elif kind == "ITEM_DEFINED_TRANSFORMATION":
             refs = _refs(args)
             if len(refs) >= 2:
-                # STEP 约定：item_1 = 子装配内的原始坐标系，item_2 = 父装配内的
-                # 目标坐标系 → 子 → 父 的局部变换 = M(item_2) · M(item_1)⁻¹。
-                # （旧实现取 M1·M2⁻¹，Creo / SW 导出的装配会整体反向跑偏。）
+                # 先计算从 item_1 到 item_2 的变换，建装配树时再确定子到父的方向。
                 m1 = placements.get(refs[0], _identity())
                 m2 = placements.get(refs[1], _identity())
                 transforms[eid] = _mat_mul(m2, _mat_inv_rigid(m1))
@@ -505,12 +534,24 @@ def parse_step_bytes(raw, *, exterior_only=False):
                     local = transforms.get(tref, _identity())
                     source, target = transform_axes.get(tref, (None, None))
                     first, second = reps.get(rep1, ()), reps.get(rep2, ())
-                    # Creo 装配可能先写子零件。按两个坐标系实际所属的表示判定。
-                    if (source in first and target in second
-                            and (source not in second or target not in first)):
-                        extra_links.append((rep1, rep2, local))
+                    forward = source in first and target in second
+                    backward = source in second and target in first
+                    products = (product_by_rep.get(rep1), product_by_rep.get(rep2))
+                    occurrence = occurrences.get(eid)
+                    # 坐标系的归属只确定变换方向。装配实例的产品关系确定谁是父级。
+                    if occurrence is not None and occurrence == products:
+                        child, parent = rep2, rep1
+                        invert = forward or not backward
+                    elif occurrence is not None and occurrence == products[::-1]:
+                        child, parent = rep1, rep2
+                        invert = backward and not forward
+                    elif forward and not backward:
+                        child, parent, invert = rep1, rep2, False
                     else:
-                        extra_links.append((rep2, rep1, _mat_inv_rigid(local)))
+                        child, parent, invert = rep2, rep1, True
+                    if invert:
+                        local = _mat_inv_rigid(local)
+                    extra_links.append((child, parent, local))
                 else:
                     relationships.append((refs[1], refs[0], None))
 

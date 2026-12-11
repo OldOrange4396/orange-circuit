@@ -213,12 +213,12 @@ EN_MAP = {
     "垂直均分：按 Y 排序，两端固定、中间等距":
         "Distribute Vertically: sort by Y, keep both ends fixed, space the rest evenly",
     "添加柜内/柜外分界线": "Add Inside/Outside Divider",
-    "手动线号标注：点击导线，为整束导线设置线号 / 线径 / 颜色；Esc 退出":
-        "Manual wire designation: click a wire to set the designation / size / color for the whole bundle; Esc to exit",
-    "选择模式：单击选中元件，拖动平移画布（右键按住）；Esc 可随时回到此模式":
-        "Select mode: click to select a part, drag to pan the canvas (hold the right button); press Esc to return to this mode",
-    "画线模式（F8）：单击起点 → 单击加折点；点引脚 / 线束端点 / 已有线自动相连；双击 / 右键 / Enter 结束，Backspace 撤销上一点，Esc 退出":
-        "Draw Wire Mode (F8): click the start point → click to add a bend; clicking a pin / bundle end / existing wire connects automatically; double-click / right-click / Enter to finish, Backspace to undo the last point, Esc to exit",
+    "手动线号标注：点击导线，为整束导线设置线号 / 线径 / 颜色":
+        "Manual wire designation: click a wire to set the designation / size / color for the whole bundle",
+    "选择模式：单击选中元件，按住右键拖动平移画布":
+        "Select mode: click to select a part, right-drag to pan the canvas",
+    "画线模式：单击起点 → 单击加折点；点引脚 / 线束端点 / 已有线自动相连；双击或右键结束":
+        "Draw Wire Mode: click the start point → click to add a bend; clicking a pin / bundle end / existing wire connects automatically; double-click or right-click to finish",
     "查找模式：点击一根导线，随后弹出查找窗口；命中的页面与导线显示为绿色":
         "Find Mode: click a wire to open the Find window; matching pages and wires are shown in green",
     "文字模式：点击图纸空白处添加备注；双击已有备注可修改内容（留空删除）":
@@ -227,17 +227,17 @@ EN_MAP = {
         "Rectangle tool: drag with the left button; line color/style come from the wire toolbar above, fill color from the Fill button",
     "椭圆工具：按住左键拖出椭圆；线色/线型取上方导线属性工具栏，填充色取填充按钮":
         "Ellipse tool: drag with the left button; line color/style come from the wire toolbar above, fill color from the Fill button",
-    "跨接模式：点击导线任意点输入跨接名称，不同页面同名自动连通；Esc 退出":
-        "Cross Reference Mode: click any point on a wire to enter a cross name; same names on different pages connect automatically; Esc to exit",
-    "跨接块模式：点击空白放置虚线方块，双击方块编辑名称与点位数；Esc 退出":
-        "Cross Block Mode: click empty space to place a dashed block; double-click it to edit its name and pin count; Esc to exit",
-    "线号标注：点击导线为其线束设置线号 / 线径 / 颜色；代表线自动显示标签；Esc 退出":
-        "Wire Designation: click a wire to set the designation / size / color for its bundle; the representative wire shows a label automatically; Esc to exit",
-    "点位放置：点击图纸放置选中点位；Esc 取消": "Pin placement: click the drawing to place the selected pin; Esc to cancel",
-    "电控柜端子放置：点击图纸放置下一个点位；Esc 退出":
-        "Cabinet terminal placement: click the drawing to place the next pin; Esc to exit",
-    "端子排放置：点击图纸放置下一个端子点位；Esc 退出":
-        "Terminal block placement: click the drawing to place the next terminal pin; Esc to exit",
+    "跨接模式：点击导线任意点输入跨接名称，不同页面同名自动连通":
+        "Cross Reference Mode: click any point on a wire to enter a cross name; same names on different pages connect automatically",
+    "跨接块模式：点击空白放置虚线方块，双击方块编辑名称与点位数":
+        "Cross Block Mode: click empty space to place a dashed block; double-click it to edit its name and pin count",
+    "线号标注：点击导线为其线束设置线号 / 线径 / 颜色；代表线自动显示标签":
+        "Wire Designation: click a wire to set the designation / size / color for its bundle; the representative wire shows a label automatically",
+    "点位放置：点击图纸放置选中点位": "Pin placement: click the drawing to place the selected pin",
+    "电控柜端子放置：点击图纸放置下一个点位":
+        "Cabinet terminal placement: click the drawing to place the next pin",
+    "端子排放置：点击图纸放置下一个端子点位":
+        "Terminal block placement: click the drawing to place the next terminal pin",
     "画线": "Draw Wire",
     "正交折线：单击起点/折点，点到引脚或已有线自动相连；双击 / 右键 / Enter 结束，Backspace 撤销上一点；再点一下退出":
         "Orthogonal polyline: click the start point/bend; clicking a pin or existing wire connects automatically; double-click / right-click / Enter to finish, Backspace to undo the last point; click again to exit",
@@ -322,6 +322,9 @@ EN_MAP = {
     "搜索元件、型号或备注": "Search parts, models or notes",
     "元件放置状态筛选": "Part placement filter",
     "全部元件": "All parts",
+    "主线": "Main wire",
+    "{n}级子线": "Branch {n}",
+    "{n}级及以上子线": "Branch {n}+",
     "当前页": "Current page",
     "未放置": "Unplaced",
     "没有匹配的元件": "No matching parts",
@@ -358,11 +361,11 @@ EN_MAP = {
     "公司地址": "Company address",
     "公司电话": "Company phone",
     "继电器、开关等无插件元件无需填写插头型号。"
-    "插头序号填写功能名称（如线圈、常开触点），无需上传插头图示（仅用于线束图）。":
+    "插头序号填写功能名称（如线圈、常开触点），无需上传线束端插头图示（仅用于线束图）。":
         "For components without plugs, such as relays and switches, leave the plug models "
         "empty. Use a function name (such as Coil or Normally Open) as the plug number. "
-        "No plug image is needed (plug images are used only in harness diagrams).",
-    "插头图示（仅用于线束图）": "Plug image (harness diagrams only)",
+        "No harness-side connector image is needed.",
+    "线束端插头图示（仅用于线束图）": "Harness-side connector image (harness diagrams only)",
     "公司 Logo": "Company logo",
     "导入 Logo…": "Import Logo…",
     "移除 Logo": "Remove Logo",
@@ -405,6 +408,15 @@ EN_MAP = {
     "选择导线颜色": "Select Wire Color",
     "自动线号标注": "Auto Wire Designation",
     "当前柜子全部图纸": "All Drawings of Current Cabinet",
+    "全部图纸（所有柜子）": "All Drawings (All Cabinets)",
+    "表格与插头图最大距离": "Maximum Table–Connector Image Distance",
+    "双击查找导线": "Double-click to find this wire",
+    "单独拖动时，表格与插头图边缘之间允许的最大空隙": "Maximum gap between the table and connector image edges when dragging either separately.",
+    "正交画线": "Draw Orthogonal Wire",
+    "画斜线": "Draw Diagonal Wire",
+    "画斜线：单击起点，再单击终点，直接连接两点": "Draw diagonal wire: click a start point and an end point to connect them directly.",
+    "第 2 步：单击确定终点，完成斜线": "Step 2: Click the end point to complete the diagonal wire.",
+    "点图标画线，点右侧小三角选择正交画线或两点斜线。": "Click the icon to draw. Use the arrow to choose orthogonal or two-point diagonal wiring.",
     "标注范围": "Range",
     "前缀 + 数字，如 W12 / A3": "Prefix + number, e.g. W12 / A3",
     "线号前缀": "Wire Prefix",
@@ -414,8 +426,8 @@ EN_MAP = {
     # ---------- 对话框：端子 / 跨接 / 备注 ----------
     "端子排放置": "Place Terminal Block",
     "个端子": "terminals",
-    "按端子序号从大到小依次放置未使用的端子点位；\n每次点击图纸放置一个点位，Esc 退出放置模式。":
-        "Place unused terminal pins in descending terminal-number order;\neach click places one pin on the drawing; press Esc to exit placement mode.",
+    "按端子序号从大到小依次放置未使用的端子点位；\n每次点击图纸放置一个点位。":
+        "Place unused terminal pins in descending terminal-number order;\neach click places one pin on the drawing.",
     "输入或选择跨接名称（同名跨接点自动跨页连通）":
         "Enter or select a cross name (same names connect across pages automatically)",
     "跨接名称:": "Cross name:",
@@ -463,6 +475,7 @@ EN_MAP = {
     "编辑文字位置…": "Edit Text Positions…",
     "默认（全透明白色）": "Default (fully transparent white)",
     "默认（黑色）": "Default (black)",
+    "默认（橘色）": "Default (orange)",
     "（留空按序号对应；可选已有跨接点）":
         "(empty = match by index; existing cross references can be selected)",
     "文字备注": "Text Note",
@@ -502,6 +515,10 @@ EN_MAP = {
     "备注": "Remark",
     "更改记录": "Revision history",
     "导入图形…": "Import Graphic…",
+    "截图时隐藏软件窗口": "Hide App Windows While Capturing",
+    "从图库导入…": "Import from Gallery…",
+    "箭头": "Arrow",
+    "编辑图形": "Edit Graphic",
     "从本地选择图片，加入图片素材库（随工程保存）":
         "Choose an image from disk and add it to the image asset library (saved with the project)",
     "删除图片素材库中选中的图片": "Delete the selected image from the image asset library",
@@ -533,6 +550,8 @@ EN_MAP = {
     "新建零部件文件夹": "New Part Folder",
     "文件夹名称：": "Folder name:",
     "零部件已移动到文件夹": "Part moved to the folder",
+    "零部件已移至{mount}（未分类）": "Part moved to {mount} (uncategorized)",
+    "{mount}（未分类）": "{mount} (uncategorized)",
     "零部件已移出文件夹（未分类）": "Part moved out of the folder (uncategorized)",
     "重命名文件夹": "Rename Folder",
     "删除文件夹": "Delete Folder",
@@ -668,8 +687,8 @@ EN_MAP = {
     "覆盖": "Overwrite",
     "找不到对应的当前图纸。": "The corresponding current drawing cannot be found.",
     "将正式版图纸覆盖当前图纸": "Overwrite Current Drawing with Release",
-    "已用正式版图纸覆盖当前图纸；如需恢复，请点击撤销（Ctrl+Z）。":
-        "The current drawing has been overwritten by the release; click Undo (Ctrl+Z) to restore it.",
+    "已用正式版图纸覆盖当前图纸；如需恢复，请点击撤销。":
+        "The current drawing has been overwritten by the release; click Undo to restore it.",
 
     # ---------- 文字 / 查找 / 线束导航 ----------
     "新建文字": "New Text",
@@ -715,15 +734,15 @@ EN_MAP = {
     "个点位": "pins",
     "点位放置": "Pin Placement",
     "点位": "Pin",
-    "按插头 / 引脚顺序依次放置未使用的点位；\n每次点击图纸放置一个点位，Esc 退出放置模式。":
-        "Place unused pins in connector/pin order;\neach click places one pin on the drawing; press Esc to exit placement mode.",
+    "按插头 / 引脚顺序依次放置未使用的点位；\n每次点击图纸放置一个点位。":
+        "Place unused pins in connector/pin order;\neach click places one pin on the drawing.",
     "该零部件已全部放置。": "All pins of this part have been placed.",
     "已全部放置": "All Placed",
     "该零部件的全部点位已放置完成。": "All pins of this part have been placed.",
     "下一个：": "Next: ",
     "：已选 “": ": selected “",
     "”，剩余 ": "”, remaining ",
-    " 个点位；点击图纸放置，Esc 退出": " pin(s); click the drawing to place, Esc to exit",
+    " 个点位；点击图纸放置": " pin(s); click the drawing to place",
     "已选点位 “": "Selected pin “",
     "”：点击图纸放置；Esc 取消": "”: click the drawing to place; Esc to cancel",
 
@@ -782,9 +801,9 @@ EN_MAP = {
 
     # ---------- 动态结构节点（trf 模板） ----------
     "跨接点（{n}组）": "Cross References ({n} groups)",
-    "⟲{name}（{n}处）": "⟲{name} ({n} locations)",
+    "{name}（{n}处）": "{name} ({n} locations)",
     "跨接块（{n}组）": "Cross Blocks ({n} groups)",
-    "▣{name}（{n}块 · {p}点）": "▣{name} ({n} blocks · {p} pins)",
+    "{name}（{n}块 · {p}点）": "{name} ({n} blocks · {p} pins)",
     "{prefix}（{n}）": "{prefix} ({n})",
     "{des}    {count} 根 / {pages} 页": "{des}    {count} wires / {pages} pages",
     "{label}（{shortcut}）": "{label} ({shortcut})",

@@ -22,6 +22,8 @@ def _sample_batches(counts, active):
 class CabinetDepthBuffer:
     def __init__(self, width, height, background, *, track_faces=False):
         self.width, self.height = int(width), int(height)
+        self._x_centers = np.arange(self.width) + 0.5
+        self._y_centers = np.arange(self.height) + 0.5
         self.depth = np.full((self.height, self.width), np.inf, dtype=np.float32)
         self.pixels = np.empty((self.height, self.width, 3), dtype=np.uint8)
         self.pixels[:] = background
@@ -55,14 +57,13 @@ class CabinetDepthBuffer:
                         column = min(right, max(left, math.ceil(x - 0.5)))
                         parity[row - top, column - left] ^= True
                     continue
-                rows = np.arange(first, last)
-                xs = a[0] + (rows + 0.5 - a[1]) * slope
-                columns = np.clip(np.ceil(xs - 0.5).astype(int), left, right)
-                parity[rows - top, columns - left] ^= True
+                xs = a[0] + (self._y_centers[first:last] - a[1]) * slope
+                columns = np.ceil(xs - 0.5).astype(int).clip(left, right)
+                parity[np.arange(first - top, last - top), columns - left] ^= True
         inside = np.bitwise_xor.accumulate(parity, axis=1)[:, :-1]
         ax, ay, z = plane
-        surface = (ax * (np.arange(left, right) + 0.5)
-                   + ay * (np.arange(top, bottom)[:, None] + 0.5) + z)
+        surface = (ax * self._x_centers[left:right]
+                   + ay * self._y_centers[top:bottom, None] + z)
         depth = self.depth[top:bottom, left:right]
         visible = inside & (surface < depth)
         depth[visible] = surface[visible]

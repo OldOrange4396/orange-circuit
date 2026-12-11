@@ -5,7 +5,6 @@ import math
 import os
 import re
 import time
-from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
@@ -19,7 +18,7 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, Q
                            QFontMetrics, QIcon,
                            QImage, QImageReader, QKeySequence, QLinearGradient, QPageSize, QPainter,
                            QPainterPath, QPalette, QPdfWriter, QPen, QPicture, QPixmap,
-                           QRegularExpressionValidator, QTransform,
+                           QRegularExpressionValidator, QRegion, QTransform,
                            QWheelEvent)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
                                QComboBox, QDialog,
@@ -33,7 +32,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QScrollArea,
                                QSpinBox, QSlider, QSplitter, QStackedWidget, QStyle,
                                QStyledItemDelegate, QStyleOptionToolButton, QStyleOptionViewItem,
-                               QStylePainter, QToolBar, QTabWidget,
+                               QStylePainter, QToolBar, QTabBar, QTabWidget,
                                QTableWidget, QTableWidgetItem, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QLineEdit,
                                QLabel, QListWidget, QListWidgetItem, QDoubleSpinBox,
@@ -52,30 +51,34 @@ from .theme import ORDER as THEME_ORDER
 from .theme import normalize as _theme_normalize
 from . import i18n
 from . import APP_VERSION
-from .branch_tree import BranchTree
+from .branch_tree import BranchTree, iter_tree_items
 from .layout_state import remember_header, remember_splitter
 from .text_format import TextFormatButtons, apply_text_format
-from .canvas import (ANNOT_DEFAULT_WIDTH_KEY, ANNOT_FONT_FAMILY_KEY, ANNOT_FONT_SIZE_DEFAULT,
+from .canvas import (ANNOT_DEFAULT_WIDTH, ANNOT_FONT_FAMILY_KEY, ANNOT_FONT_SIZE_DEFAULT,
                      ANNOT_FONT_SIZE_KEY, ANNOT_HORIZ_SIDE_KEY, ANNOT_MAX_DIST_DEFAULT,
                      ANNOT_MAX_DIST_KEY, ANNOT_SLASH_COLOR_KEY, ANNOT_TEXT_COLOR_KEY,
-                     ANNOT_VERT_SIDE_KEY, ANNOT_TEXT_FORMAT_KEY, DEFAULT_DIVIDER_COLOR, DEFAULT_SCHEMATIC_WIRE_COLOR,
-                     REPEAT_CONNECT_MODES,
-                     annotation_default_width, apply_line_style, SchematicScene,
+                     ANNOT_VERT_SIDE_KEY, ANNOT_TEXT_FORMAT_KEY, DEFAULT_DIVIDER_COLOR, DEFAULT_SCHEMATIC_WIRE_COLOR, GRID,
+                     BRANCH_PASS_THROUGH_CATEGORIES, REPEAT_CONNECT_MODES, WIRE_DRAW_MODES,
+                     apply_line_style, clear_wire_designation, SchematicScene,
                      SchematicView, CrossBlockItem, CrossRefNoteItem,
-                     DeviceItem, ImageItem, ShapeItem, TextNoteItem, WireItem, color_to_str,
-                     css_background, pick_color_alpha, wire_bundles, wire_color_hex)
+                     DeviceItem, ImageItem, ShapeItem, TextNoteItem, WireItem, INK, color_to_str,
+                     cross_block_wire_names, cross_blocks_by_uid, css_background, pick_color_alpha,
+                     wire_bundles, wire_color_hex)
 from .db import (Database, FRAME_CHANGE_COLUMNS, FRAME_CHANGE_ROWS, FRAME_CONTENT_KEYS,
-                 MOUNT_NAMES, PARTS_DOC_FOLDER,
+                 MOUNT_NAMES, PARTS_DOC_FOLDER, connector_remark_key, supports_connector_remarks,
                  WIRE_DEFAULTS, WIRE_LINE_WIDTHS, WIRE_LINE_TYPES, WIRE_SPACING_RANGE, line_spacing,
-                 frame_size_px, terminal_pin_label, terminal_sequence, uses_pin_level_symbols)
+                 frame_size_px, point_remark_key, terminal_pin_label, terminal_sequence, uses_pin_level_symbols,
+                 wire_pin_removal_updates)
+from .schematic_remarks import (CROSS_TABLE_FIELDS, CROSS_TABLE_STYLE_KEY, DeviceRemarkItem,
+                                PART_REMARK, STYLE_KEY, cross_table_style, remark_style, remark_text)
 from .device_dialog import CategoryManagerDialog, DeviceLibraryDialog, NewDeviceDialog
-from .gallery import (configured_gallery_dir, default_gallery_root, gallery,
-                      record_import, reset_gallery, set_gallery_dir,
-                      type_of_name, warmup_gallery)
-from .gallery_ui import GalleryDialog, pick_gallery_files
+from .gallery import (configured_gallery_dir, default_gallery_root, reset_gallery,
+                      set_gallery_dir, warmup_gallery)
+from .gallery_ui import GalleryDialog
 from .project_filenames import project_filename, project_import_location, project_name
+from .image_asset_library import ImageAssetLibrary
 from .import_progress import ImportProgress, run_import
-from .harness_window import STATE_KEY as HARNESS_STATE_KEY, HarnessWindow
+from .harness_window import STATE_KEY as HARNESS_STATE_KEY, HarnessWindow, WireColorLegend
 from .library_panel import LibraryPanel
 from .logo import logo_icon, logo_pixmap
 from .pin_grid import PinPointGrid
@@ -97,33 +100,11 @@ def add_expand_collapse_actions(menu, tree):
     menu.addAction(i18n.tr("一键折叠"), tree.collapseAll)
 
 
-_TOOLBAR_ARROW_WIDTH = 12
-
-
-def _paint_toolbar_triangle(painter, widget, active=False):
-    colors = theme.palette(theme.current())
-    separator = "#ef9a9a" if active else colors["border"]
-    arrow = theme.tool_icon_color(active) if widget.isEnabled() else colors["disabled_fg"]
-    x = widget.width() - _TOOLBAR_ARROW_WIDTH
-    cy = widget.height() / 2
-    painter.save()
-    painter.setPen(QPen(QColor(separator), 1))
-    painter.drawLine(x, 5, x, widget.height() - 6)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(arrow))
-    triangle = QPainterPath()
-    cx = x + _TOOLBAR_ARROW_WIDTH / 2
-    triangle.moveTo(cx - 2.1, cy - 2.0)
-    triangle.lineTo(cx + 2.1, cy - 2.0)
-    triangle.quadTo(cx + 2.9, cy - 2.0, cx + 2.4, cy - 1.3)
-    triangle.lineTo(cx + 0.5, cy + 2.1)
-    triangle.quadTo(cx, cy + 2.9, cx - 0.5, cy + 2.1)
-    triangle.lineTo(cx - 2.4, cy - 1.3)
-    triangle.quadTo(cx - 2.9, cy - 2.0, cx - 2.1, cy - 2.0)
-    triangle.closeSubpath()
-    painter.drawPath(triangle)
-    painter.restore()
+def _add_cabinet_edit_actions(menu, db, cabinet_id, edit_cabinet, edit_device):
+    menu.addAction(i18n.tr("修改元件…"), lambda: edit_cabinet(cabinet_id))
+    device_id = db.get_cabinet_body_device_id(cabinet_id)
+    action = menu.addAction(i18n.tr("修改零部件…"), lambda: edit_device(device_id))
+    action.setEnabled(bool(device_id and db.get_device_full(device_id)))
 
 
 class _TriangleButton(QToolButton):
@@ -133,7 +114,7 @@ class _TriangleButton(QToolButton):
     不参与图标布局（原生 QToolButton 会按整钮居中图标，导致主区视觉偏右）。
     """
 
-    ARROW_W = _TOOLBAR_ARROW_WIDTH  # 右侧小三角绘制/点击区宽度
+    ARROW_W = theme.TOOL_BUTTON_ARROW_WIDTH
     ICON_SIZE = 20    # 所有工具图标的统一绘制区
     HEIGHT = 28
 
@@ -165,7 +146,7 @@ class _TriangleButton(QToolButton):
         painter.drawComplexControl(QStyle.ComplexControl.CC_ToolButton, opt)
         mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
         self.icon().paint(painter, self.icon_rect(), Qt.AlignmentFlag.AlignCenter, mode)
-        _paint_toolbar_triangle(painter, self, self.isChecked())
+        theme.paint_tool_button_arrow(painter, self, self.isChecked())
         painter.end()
 
 
@@ -1074,12 +1055,12 @@ class _ToolbarCombo(QComboBox):
         painter.setPen(QPen(QColor(colors["border"])))
         painter.setBrush(QColor(fill))
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
-        label = self.rect().adjusted(6, 0, -(_TOOLBAR_ARROW_WIDTH + self.SAMPLE_W + 8), 0)
+        label = self.rect().adjusted(6, 0, -(theme.TOOL_BUTTON_ARROW_WIDTH + self.SAMPLE_W + 8), 0)
         painter.setPen(QColor(fg))
         painter.drawText(label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                          self.fontMetrics().elidedText(self.currentText(), Qt.TextElideMode.ElideRight,
                                                        label.width()))
-        _paint_toolbar_triangle(painter, self)
+        theme.paint_tool_button_arrow(painter, self)
         painter.end()
 
 
@@ -1270,7 +1251,7 @@ class CoverInfoDialog(QDialog):
     def _choose_logo(self):
         path, _ = QFileDialog.getOpenFileName(
             self, i18n.tr("导入 Logo…"), "",
-            "图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.ico);;所有文件 (*.*)")
+            i18n.tr("图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.ico);;所有文件 (*.*)"))
         if not path:
             return
         def load_logo():
@@ -1654,12 +1635,29 @@ class _PartsHighlightDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
 
 
+class _PartsHeader(QHeaderView):
+    def paintSection(self, painter, rect, logical_index):
+        super().paintSection(painter, rect, logical_index)
+        if self.sectionPosition(logical_index) + self.sectionSize(logical_index) < self.length():
+            theme.paint_short_separator(painter, rect.right(), rect.top(), rect.height())
+
+
 class _PartsTree(BranchTree):
     """元件列表树：点位沿树层级缩进，使用本行剩余的可见宽度。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        header = _PartsHeader(Qt.Orientation.Horizontal, self)
+        header.setSectionsMovable(True)
+        header.setFirstSectionMovable(False)
+        header.setHighlightSections(False)
+        self.setHeader(header)
         self._grid_rows = []
+        self._manual_horizontal_offset = 0
+        self._horizontal_bar_pressed = False
+        # 覆盖层和 viewport 同层，点位位置使用树的滚动偏移统一计算。
+        self._pin_layer = QWidget(self)
+        self._pin_layer.hide()
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._grid_fit_timer = QTimer(self)
         self._grid_fit_timer.setSingleShot(True)
@@ -1668,34 +1666,60 @@ class _PartsTree(BranchTree):
         self.itemCollapsed.connect(self.schedule_grid_fit)
         # 点位图标相对本层级的附加缩进（由设置窗口调节）
         self.left_margin = 10
-        # 横向滚轮步长（像素）：比 Qt 默认的整行滚动慢，便于精确定位
-        self._hstep = 16
         bar = self.horizontalScrollBar()
         bar.setSingleStep(8)
-        bar.installEventFilter(self)      # 拦截滑条自身的滚轮事件
+        bar.installEventFilter(self)
+        bar.actionTriggered.connect(self._remember_horizontal_action)
+        bar.valueChanged.connect(self._restore_horizontal_offset)
+
+    def _remember_horizontal_action(self, _action):
+        # 滑条操作先更新 sliderPosition，再触发 valueChanged。
+        if self._horizontal_bar_pressed:
+            self._manual_horizontal_offset = self.horizontalScrollBar().sliderPosition()
+
+    def _restore_horizontal_offset(self):
+        # Qt 定位选中项和重排列表都会写滑条值。保留用户选定的位置，
+        # 即使列表暂时变窄，也只在当前有效范围内显示。
+        bar = self.horizontalScrollBar()
+        offset = max(bar.minimum(), min(self._manual_horizontal_offset, bar.maximum()))
+        if bar.value() != offset:
+            bar.setValue(offset)
 
     def eventFilter(self, obj, ev):
-        """横向滑条上的滚轮：按固定小步长滚动，降低默认速度。"""
-        if obj is self.horizontalScrollBar() and ev.type() == QEvent.Type.Wheel:
-            d = ev.angleDelta().y() or ev.angleDelta().x()
-            bar = self.horizontalScrollBar()
-            bar.setValue(bar.value() - int(d / 120.0 * self._hstep))
-            return True
+        if obj is self.horizontalScrollBar():
+            event_type = ev.type()
+            if event_type == QEvent.Type.Wheel:
+                return True
+            if event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                self._horizontal_bar_pressed = True
+            elif event_type in (QEvent.Type.MouseButtonRelease, QEvent.Type.Hide,
+                                QEvent.Type.UngrabMouse):
+                self._horizontal_bar_pressed = False
         return super().eventFilter(obj, ev)
 
     def wheelEvent(self, ev):
-        """Shift+滚轮 = 缓慢横向滚动（每格 16px）；其余保持原生纵向滚动。"""
-        if ev.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            d = ev.angleDelta().y() or ev.angleDelta().x()
-            bar = self.horizontalScrollBar()
-            bar.setValue(bar.value() - int(d / 120.0 * self._hstep))
+        if (ev.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                or (not ev.angleDelta().y() and not ev.pixelDelta().y())):
             ev.accept()
             return
         super().wheelEvent(ev)
 
-    def set_grid_rows(self, rows):
-        """登记含点位网格的行，等待树更新完行列几何后排布。"""
-        self._grid_rows = [r for r in rows if r is not None]
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            data = (item.data(0, Qt.ItemDataRole.UserRole) or {}) if item is not None else {}
+            if data.get("type") == "part" and self.visualItemRect(item).contains(pos):
+                # 元件行双击打开属性，展开与收起仍由左侧箭头控制。
+                event.accept()
+                self.itemDoubleClicked.emit(item, self.indexAt(pos).column())
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def add_grid_row(self, item, grid):
+        """点位挂在覆盖层，通过所属树行确定位置。"""
+        grid.setParent(self._pin_layer)
+        self._grid_rows.append((item, grid))
         self.schedule_grid_fit()
 
     def schedule_grid_fit(self, *_):
@@ -1712,8 +1736,11 @@ class _PartsTree(BranchTree):
         bar.setValue(bar.value() + offset)
 
     def clear(self):
-        # 清空会销毁所有行，先丢掉登记，避免几何更新时访问已删除的 C++ 对象
+        for _, grid in self._grid_rows:
+            grid.hide()
+            grid.deleteLater()
         self._grid_rows = []
+        self._pin_layer.hide()
         super().clear()
 
     def _fit_grid_rows(self):
@@ -1722,34 +1749,50 @@ class _PartsTree(BranchTree):
             return
         viewport_width = vp.width()
         scroll_x = self.horizontalOffset()
+        self._pin_layer.setGeometry(vp.geometry())
+        hit_region = QRegion()
         alive = []
         pending_heights = []
-        for it in self._grid_rows:
+        for it, wid in self._grid_rows:
             try:
-                wid = self.itemWidget(it, 0)
-                if wid is None:
-                    continue
-                r = self.visualRect(self.indexFromItem(it, 0))
+                index = self.indexFromItem(it, 0)
+                r = self.visualRect(index)
             except RuntimeError:
+                wid.hide()
+                wid.deleteLater()
                 continue          # 该行已被销毁（列表重建中）
-            alive.append(it)
+            alive.append((it, wid))
             if r.height() <= 0:
+                wid.hide()
                 continue
             minimum_width = wid.minimum_grid_width()
             if viewport_width < minimum_width:
                 wid.hide()
                 continue
-            left = max(0, min(r.x() - scroll_x + self.left_margin, viewport_width - minimum_width))
+            depth = int(self.rootIsDecorated())
+            while (index := index.parent()).isValid():
+                depth += 1
+            left = max(0, min(depth * self.indentation() + self.left_margin,
+                              viewport_width - minimum_width))
             width = viewport_width - left
             height = wid.fit_width(width)
             if it.sizeHint(0).height() != height:
                 pending_heights.append((it, height))
-            if height <= r.height():
-                wid.setGeometry(left, r.y(), width, height)
+            if height <= r.height() and r.y() < vp.height() and r.y() + height > 0:
+                wid.setGeometry(left - scroll_x, r.y(), width, height)
                 wid.show()
+                for chip in wid.chips:
+                    hit_region |= QRegion(chip.geometry().translated(wid.pos()))
             else:
                 wid.hide()  # 等待树行增高，避免一帧内覆盖下一行
         self._grid_rows = alive
+        hit_region &= QRegion(vp.rect())
+        if hit_region.isEmpty():
+            self._pin_layer.hide()
+        else:
+            self._pin_layer.setMask(hit_region)
+            self._pin_layer.raise_()
+            self._pin_layer.show()
         for item, height in pending_heights:
             item.setSizeHint(0, QSize(0, height))
         if pending_heights:
@@ -1757,11 +1800,13 @@ class _PartsTree(BranchTree):
 
     def updateGeometries(self):
         super().updateGeometries()
+        self._restore_horizontal_offset()
         self.schedule_grid_fit()
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
-        self.schedule_grid_fit()
+        if (dx or dy) and self._grid_rows:
+            self._fit_grid_rows()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2075,14 +2120,17 @@ class SettingsDialog(QDialog):
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
         self._page_layouts = {}
+        cross_table_settings = start_page == "跨接块点位备注表"
+        if cross_table_settings:
+            start_page = "备注设置"
         for title in ("外观配色", "界面语言", "元件列表", "背景", "窗口与布局",
-                      "线号标注", "线束图", "开孔与布局图", "共享设备库", "图库", "导入导出", "快捷键"):
+                      "线号标注", "备注设置", "线束图", "开孔与布局图", "共享设备库", "图库", "导入导出", "快捷键"):
             self.nav.addItem(i18n.tr(title))
             page = QWidget()
             lay = QVBoxLayout(page)
             lay.setContentsMargins(0, 0, 0, 0)
             self.pages.addWidget(page)
-            if title in ("线束图", "背景", "线号标注"):
+            if title in ("线束图", "背景", "线号标注", "备注设置"):
                 # 1：线束设置项较多，整页放进滚动区，窗口变矮时控件不被压扁 / 截断
                 scroll = QScrollArea(page)
                 scroll.setWidgetResizable(True)
@@ -2095,6 +2143,8 @@ class SettingsDialog(QDialog):
                 cl = QVBoxLayout(content)
                 cl.setContentsMargins(0, 0, 8, 0)
                 scroll.setWidget(content)
+                if title == "备注设置":
+                    remarks_scroll = scroll
                 lay.addWidget(scroll)
                 self._page_layouts[title] = cl
             else:
@@ -2120,6 +2170,90 @@ class SettingsDialog(QDialog):
         lg = self._page_layouts["图库"]
         lie = self._page_layouts["导入导出"]
         lk = self._page_layouts["快捷键"]
+
+        remarks_page = self._page_layouts["备注设置"]
+        remark_form = QFormLayout()
+        style = remark_style()
+        self.cb_remark_font = QFontComboBox()
+        if style["family"]:
+            self.cb_remark_font.setCurrentFont(QFont(style["family"]))
+        self.sp_remark_size = QDoubleSpinBox()
+        self.sp_remark_size.setRange(4, 72)
+        self.sp_remark_size.setSingleStep(0.5)
+        self.sp_remark_size.setSuffix(" pt")
+        self.sp_remark_size.setValue(style["size"])
+        self.btn_remark_color = self._color_button(style["color"], "备注文字颜色",
+                                                   default_color="#000000")
+        self.sp_remark_distance = QSpinBox()
+        self.sp_remark_distance.setRange(0, 2000)
+        self.sp_remark_distance.setSingleStep(10)
+        self.sp_remark_distance.setSuffix(" px")
+        self.sp_remark_distance.setValue(round(style["max_dist"]))
+        self.sp_remark_distance.setToolTip(i18n.tr("备注文字中心到元件中心或对应点位的最大距离"))
+        remark_form.addRow(i18n.tr("字体"), self.cb_remark_font)
+        remark_form.addRow(i18n.tr("字号"), self.sp_remark_size)
+        remark_form.addRow(i18n.tr("文字颜色"), self.btn_remark_color)
+        remark_form.addRow(i18n.tr("最大距离"), self.sp_remark_distance)
+        remarks_page.addLayout(remark_form)
+        cross_style = cross_table_style()
+        cross_box = QGroupBox(i18n.tr("跨接块点位备注表"))
+        cross_form = QFormLayout(cross_box)
+        self.cross_table_font = QFontComboBox()
+        if cross_style["family"]:
+            self.cross_table_font.setCurrentFont(QFont(cross_style["family"]))
+        cross_form.addRow(i18n.tr("字体"), self.cross_table_font)
+        self.cross_table_fields = {}
+        for key, label, suffix in (
+            ("header_pt", "表头字号", " pt"), ("body_pt", "正文字号", " pt"),
+            ("width", "表格宽度", " px"), ("row_height", "最小行高", " px"),
+            ("gap", "表格与跨接块距离", " px"), ("number_percent", "序号列宽比例", " %"),
+        ):
+            field = QSpinBox()
+            _, low, high = CROSS_TABLE_FIELDS[key]
+            field.setRange(low, high)
+            field.setSuffix(suffix)
+            field.setValue(cross_style[key])
+            self.cross_table_fields[key] = field
+            cross_form.addRow(i18n.tr(label), field)
+        preview = QTableWidget(2, 2)
+        preview.setHorizontalHeaderLabels([i18n.tr("序号"), i18n.tr("备注")])
+        preview.verticalHeader().hide()
+        preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        preview.setFixedSize(300, 105)
+        for row in range(2):
+            preview.setItem(row, 0, QTableWidgetItem(f"P{row + 1}"))
+        preview.setItem(0, 1, QTableWidgetItem(i18n.tr("点位备注")))
+        header = preview.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        ratio = self.cross_table_fields["number_percent"]
+
+        def update_preview():
+            family = self.cross_table_font.currentFont()
+            family.setPointSize(self.cross_table_fields["body_pt"].value())
+            preview.setFont(family)
+            header_font = QFont(family)
+            header_font.setPointSize(self.cross_table_fields["header_pt"].value())
+            header_font.setBold(True)
+            header.setFont(header_font)
+            with QSignalBlocker(header):
+                header.resizeSection(0, round(preview.viewport().width() * ratio.value() / 100))
+
+        def preview_column_moved(section, _old, width):
+            if section == 0:
+                ratio.setValue(round(100 * width / max(1, preview.viewport().width())))
+                update_preview()
+
+        header.sectionResized.connect(preview_column_moved)
+        for key in ("number_percent", "header_pt", "body_pt"):
+            self.cross_table_fields[key].valueChanged.connect(update_preview)
+        self.cross_table_font.currentFontChanged.connect(update_preview)
+        update_preview()
+        cross_form.addRow(preview)
+        remarks_page.addWidget(cross_box)
+        remarks_page.addStretch(1)
+        if cross_table_settings:
+            QTimer.singleShot(0, lambda: remarks_scroll.ensureWidgetVisible(cross_box, 0, 12))
 
         cabinet_page = self._page_layouts["开孔与布局图"]
         self.cabinet_name_editors = {}
@@ -2339,15 +2473,6 @@ class SettingsDialog(QDialog):
             str(QSettings().value(ANNOT_SLASH_COLOR_KEY, "#212121") or "#212121"),
             "线标斜杠颜色")
         apos.addRow("斜杠颜色:", self.btn_annot_slash_color)
-        # 线标默认线径：新建/重设线号后自动生成的线标按此值填写（0.75 默认）
-        self.sp_annot_width = QDoubleSpinBox()
-        self.sp_annot_width.setRange(0.01, 1000.0)
-        self.sp_annot_width.setDecimals(2)
-        self.sp_annot_width.setSingleStep(0.25)
-        self.sp_annot_width.setSuffix(" mm²")
-        self.sp_annot_width.setValue(annotation_default_width())
-        self.sp_annot_width.setToolTip("新建或自动生成的线标默认线径，可在线标对话框里单独修改")
-        apos.addRow("默认线径:", self.sp_annot_width)
         # 文字拖动限距（px）：不写死 160
         self.sp_annot_dist = QSpinBox()
         self.sp_annot_dist.setRange(20, 600)
@@ -2368,7 +2493,7 @@ class SettingsDialog(QDialog):
         apos.addRow(tip_apos)
         for field in (self.cb_annot_vert, self.cb_annot_horiz, self.cb_annot_font,
                       self.annot_format, self.sp_annot_font_size, self.btn_annot_text_color,
-                      self.btn_annot_slash_color, self.sp_annot_width, self.sp_annot_dist):
+                      self.btn_annot_slash_color, self.sp_annot_dist):
             field.setMinimumHeight(field.sizeHint().height())
         box_annot_pos.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         lan.addWidget(box_annot_pos)
@@ -2417,6 +2542,9 @@ class SettingsDialog(QDialog):
         self.sp_har_title_h = _mm(harness_config.num("title_block_h"), 40, 250)
         hf.addRow("标题栏宽度:", self.sp_har_title_w)
         hf.addRow("标题栏高度:", self.sp_har_title_h)
+        self.sp_har_pair_limit = _mm(harness_config.num("pair_limit"), 10, 10000)
+        self.sp_har_pair_limit.setToolTip(i18n.tr("单独拖动时，表格与插头图边缘之间允许的最大空隙"))
+        hf.addRow(i18n.tr("表格与插头图最大距离"), self.sp_har_pair_limit)
 
         # 3：连接点 / 线束标注文字框中心到目标点的最大距离（默认 160px ≈ 40mm）
         self.sp_har_label_dist = _mm(
@@ -2823,7 +2951,6 @@ class SettingsDialog(QDialog):
             "font_size": float(self.sp_annot_font_size.value()),
             "text_color": getattr(self.btn_annot_text_color, "_color", "#212121"),
             "slash_color": getattr(self.btn_annot_slash_color, "_color", "#212121"),
-            "default_width": float(self.sp_annot_width.value()),
             "max_dist": int(self.sp_annot_dist.value()),
         }
 
@@ -2832,6 +2959,7 @@ class SettingsDialog(QDialog):
         return {
             "title_block_w": harness_config.mm_to_px(self.sp_har_title_w.value()),
             "title_block_h": harness_config.mm_to_px(self.sp_har_title_h.value()),
+            "pair_limit": harness_config.mm_to_px(self.sp_har_pair_limit.value()),
             "label_max_dist": harness_config.mm_to_px(
                 self.sp_har_label_dist.value()),
             "len_label_max_dist": harness_config.mm_to_px(
@@ -2910,7 +3038,7 @@ class SettingsDialog(QDialog):
 
     def _pick_gallery_dir(self):
         path = QFileDialog.getExistingDirectory(
-            self, "选择图库文件夹", self._gallery_dir_preview())
+            self, i18n.tr("选择图库文件夹"), self._gallery_dir_preview())
         if path:
             self.ed_gallery_dir.setText(path)
 
@@ -2934,8 +3062,8 @@ class SettingsDialog(QDialog):
 
     def _pick_welcome_bg(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择起始页背景图片", "",
-            "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;所有文件 (*.*)")
+            self, i18n.tr("选择起始页背景图片"), "",
+            i18n.tr("图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;所有文件 (*.*)"))
         if path:
             self._welcome_bg = path
             self.lbl_welcome_bg.setText(self._welcome_bg_name())
@@ -2957,8 +3085,8 @@ class SettingsDialog(QDialog):
             os.path.expanduser("~"),
             project_filename(self._db, time.strftime("配置备份_%Y%m%d.ozip")))
         path, _flt = QFileDialog.getSaveFileName(
-            self, "整体导出配置", default,
-            "配置备份包 (*.ozip);;所有文件 (*)")
+            self, i18n.tr("整体导出配置"), default,
+            i18n.tr("配置备份包 (*.ozip);;所有文件 (*)"))
         if not path:
             return
         if not path.lower().endswith(".ozip"):
@@ -2985,9 +3113,9 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "整体导入", "当前没有可导入的工程数据库。")
             return
         path, _flt = QFileDialog.getOpenFileName(
-            self, "整体导入配置",
+            self, i18n.tr("整体导入配置"),
             project_import_location(self._db, time.strftime("配置备份_%Y%m%d.ozip")),
-            "配置备份包 (*.ozip);;所有文件 (*)")
+            i18n.tr("配置备份包 (*.ozip);;所有文件 (*)"))
         if not path:
             return
         from .config_backup import import_backup, read_backup
@@ -3376,14 +3504,13 @@ class WireSplitDesignationDialog(QDialog):
                         self, "线号重复",
                         i18n.trf("线号 {des} 已被其它导线占用，请更换线号。", des=value))
                     return
-        default_width = annotation_default_width()
         dialog_uids = {str(seg.wire.get("uid") or "") for seg in self.segments}
         for i, seg in enumerate(self.segments):
             try:
                 des = texts[i]
                 seg.wire["wire_designation"] = des
                 if des and seg.wire.get("annot_width") in (None, ""):
-                    seg.wire["annot_width"] = default_width
+                    seg.wire["annot_width"] = ANNOT_DEFAULT_WIDTH
                 seg.refresh()
             except RuntimeError:
                 continue
@@ -3402,7 +3529,7 @@ class WireSplitDesignationDialog(QDialog):
                     continue
                 w.wire["wire_designation"] = des
                 if w.wire.get("annot_width") in (None, ""):
-                    w.wire["annot_width"] = default_width
+                    w.wire["annot_width"] = ANNOT_DEFAULT_WIDTH
                 w.refresh()
         scene = getattr(parent, "scene", None)
         if scene is not None:
@@ -3499,9 +3626,9 @@ class WirePropertiesDialog(QDialog):
             for w in ANNOT_WIDTHS:
                 self.cb_diameter.addItem(f"{w:g}", w)
             try:
-                cur_dia = float(wire.get("annot_width") or 0.75)
+                cur_dia = float(wire.get("annot_width") or ANNOT_DEFAULT_WIDTH)
             except (TypeError, ValueError):
-                cur_dia = 0.75
+                cur_dia = ANNOT_DEFAULT_WIDTH
             idx = self.cb_diameter.findData(cur_dia)
             if idx < 0:
                 self.cb_diameter.addItem(f"{cur_dia:g}", cur_dia)
@@ -3549,14 +3676,10 @@ class WirePropertiesDialog(QDialog):
             for w in ANNOT_WIDTHS:
                 self.cb_annot_width.addItem(f"{w:g}", w)
             saved_width = wire.get("annot_width")
-            if saved_width in (None, ""):
-                saved_width = (annotation_default_width() if self.branch_of else
-                               QSettings().value("wire_annotation/last_manual_width",
-                                                 annotation_default_width()))
             try:
-                cur_annot_w = float(saved_width) if saved_width != "" else ""
+                cur_annot_w = float(saved_width) if saved_width not in (None, "") else ANNOT_DEFAULT_WIDTH
             except (TypeError, ValueError):
-                cur_annot_w = annotation_default_width()
+                cur_annot_w = ANNOT_DEFAULT_WIDTH
             idx = self.cb_annot_width.findData(cur_annot_w)
             if idx < 0:
                 self.cb_annot_width.addItem(f"{cur_annot_w:g}", cur_annot_w)
@@ -3824,9 +3947,6 @@ class WirePropertiesDialog(QDialog):
                     wire["annot_width"] = float(text_w)
                 except (TypeError, ValueError):
                     wire.pop("annot_width", None)
-            if not self.read_only and not self.branch_of and ("annot_width" in wire or text_w in ("", "（不填）")):
-                QSettings().setValue("wire_annotation/last_manual_width",
-                                     wire.get("annot_width", ""))
             return wire
         c = QColor(self.color_code.text().strip())
         wire["color"] = c.name() if c.isValid() else WIRE_DEFAULTS["color"]
@@ -3838,7 +3958,7 @@ class WirePropertiesDialog(QDialog):
         try:
             wire["annot_width"] = float(self.cb_diameter.currentText().strip())
         except (TypeError, ValueError):
-            wire["annot_width"] = 0.75
+            wire["annot_width"] = ANNOT_DEFAULT_WIDTH
         name = str(self.cb_bundle.currentText() or "").strip()
         wire["bundle_color"] = name
         h = wire_color_hex(name)
@@ -3886,8 +4006,9 @@ class AutoAnnotateDialog(QDialog):
         self.setMinimumWidth(320)
         form = QFormLayout(self)
         self.cb_scope = QComboBox()
-        self.cb_scope.addItem("当前页面", "page")
-        self.cb_scope.addItem("当前柜子全部图纸", "cabinet")
+        self.cb_scope.addItem(i18n.tr("当前页面"), "page")
+        self.cb_scope.addItem(i18n.tr("当前柜子全部图纸"), "cabinet")
+        self.cb_scope.addItem(i18n.tr("全部图纸（所有柜子）"), "all")
         form.addRow("标注范围", self.cb_scope)
         self.ed_prefix = QLineEdit("W")
         self.ed_prefix.setMaxLength(8)
@@ -3915,39 +4036,114 @@ class AutoAnnotateDialog(QDialog):
         return self.ed_prefix.text().strip() or "W"
 
 
-class TerminalPlaceDialog(QDialog):
-    """端子排 / 电控柜端子放置：选择要放置的零部件。"""
+class _PlacementRowDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        size.setHeight(max(22, option.fontMetrics.height() + 8))
+        return size
 
-    def __init__(self, parts, default_id=None, parent=None, title="端子排放置",
-                 label="端子排", unit="个端子", hint=None):
+
+class TerminalPlaceDialog(QDialog):
+    """按柜子选择要放置的端子排或插头。"""
+
+    def __init__(self, parts, cabinets, default_id=None, parent=None, *, kind="terminal",
+                 title="端子排放置", default_cabinet_id=None):
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(i18n.tr(title))
+        self.resize(520, 330)
         self.setMinimumWidth(360)
-        form = QFormLayout(self)
-        self.cb_part = QComboBox()
-        for p in parts or []:
-            self.cb_part.addItem(
-                f"{p.get('name') or label}（{int(p.get('count') or 0)} {unit}）",
-                p.get("id"))
-        if default_id is not None and self.cb_part.findData(default_id) >= 0:
-            self.cb_part.setCurrentIndex(self.cb_part.findData(default_id))
-        form.addRow(label, self.cb_part)
-        form.addRow(QLabel(hint or ("按端子序号从大到小依次放置未使用的端子点位；\n"
-                                    "每次点击图纸放置一个点位，Esc 退出放置模式。")))
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
-        form.addRow(btns)
+        confirm = btns.button(QDialogButtonBox.StandardButton.Ok)
+        layout.addWidget(QLabel(i18n.tr("每次点击图纸放置一个未放置的点位。")))
+        layout.addWidget(btns)
+
+        names = {cab["id"]: cab["name"] for cab in cabinets}
+        groups = {cab_id: [] for cab_id in names}
+        for part in parts:
+            groups.setdefault(part.get("cabinet_id"), []).append(part)
+        default_tab = None
+        for cab_id, entries in groups.items():
+            tree = QTreeWidget()
+            tree.setRootIsDecorated(False)
+            tree.setUniformRowHeights(True)
+            tree.setItemDelegate(_PlacementRowDelegate(tree))
+            if kind == "terminal":
+                tree.setHeaderLabels([i18n.tr("端子排"), i18n.tr("元件备注")])
+                tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+                tree.setColumnWidth(0, 132)
+                tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            else:
+                tree.setHeaderHidden(True)
+            self.tabs.addTab(tree, names.get(cab_id, i18n.tr("（未分配柜子）")))
+            if default_cabinet_id is not None and cab_id == default_cabinet_id:
+                default_tab = tree
+            for part in entries:
+                name = part["name"]
+                text = [name]
+                if kind == "terminal":
+                    remark = part.get("remark") or ""
+                    text = [i18n.trf("{name}（{count} 个端子）", name=name, count=part["count"]),
+                            " ".join(line.strip() for line in remark.splitlines() if line.strip())]
+                item = QTreeWidgetItem(tree, text)
+                item.setData(0, Qt.ItemDataRole.UserRole, part["id"])
+                if kind == "terminal":
+                    item.setToolTip(0, text[0])
+                    item.setToolTip(1, remark)
+                if part["id"] == default_id:
+                    tree.setCurrentItem(item)
+            if tree.currentItem() is None:
+                if first := tree.topLevelItem(0):
+                    tree.setCurrentItem(first)
+            tree.currentItemChanged.connect(lambda *_: confirm.setEnabled(self.part_id() is not None))
+            tree.itemDoubleClicked.connect(lambda *_: self.accept())
+        if default_tab is not None:
+            self.tabs.setCurrentWidget(default_tab)
+        self.tabs.currentChanged.connect(lambda *_: confirm.setEnabled(self.part_id() is not None))
+        confirm.setEnabled(self.part_id() is not None)
 
     def part_id(self):
-        return self.cb_part.currentData()
+        tree = self.tabs.currentWidget()
+        item = tree.currentItem() if tree is not None else None
+        return item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+
+
+class _CrossNameCombo(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setEditable(True)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj is self.lineEdit() and event.type() == QEvent.Type.Wheel:
+            self.wheelEvent(event)
+            return True
+        return super().eventFilter(obj, event)
+
+    def wheelEvent(self, event):
+        area = self.parentWidget()
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is None:
+            event.ignore()
+            return
+        viewport = area.viewport()
+        forwarded = QWheelEvent(viewport.mapFromGlobal(event.globalPosition()), event.globalPosition(),
+                                event.pixelDelta(), event.angleDelta(), event.buttons(),
+                                event.modifiers(), event.phase(), event.inverted(), event.source(),
+                                event.pointingDevice())
+        QApplication.sendEvent(viewport, forwarded)
+        event.accept()
 
 
 def _cross_name_combo(current, choices, object_name, placeholder):
-    combo = QComboBox()
+    combo = _CrossNameCombo()
     combo.setObjectName(object_name)
-    combo.setEditable(True)
     combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     combo.addItem("")
@@ -3994,19 +4190,17 @@ class CrossRefDialog(QDialog):
         tab_bar.setDrawBase(False)
         tab_bar.setExpanding(False)
         self._add_points_tab("跨接点", ((name, name) for name in points))
-        name_counts = Counter(name for name, _, _ in blocks)
-        tab_counts = Counter()
-        for name, page_name, pins in blocks:
-            title = f"{name}（{page_name}）" if name_counts[name] > 1 else name
-            tab_counts[title] += 1
-            label = f"{title} {tab_counts[title]}" if tab_counts[title] > 1 else title
-            rows = ((f"{key} · {custom}" if custom else key, f"{name}.{custom or key}")
-                    for key, custom in pins)
-            self._add_points_tab(label, rows, page_name)
+        seen_blocks = set()
+        for name, _, pins in blocks:
+            if name in seen_blocks:
+                continue
+            seen_blocks.add(name)
+            rows = ((f"{key} · {remark}" if remark else key, f"{name}.{key}")
+                    for key, remark in pins)
+            self._add_points_tab(name, rows)
         v.addWidget(self.tabs, 1)
 
-        self.lbl_hint = QLabel(
-            "选择跨接块点位时会填入“跨接块名称.点名”。留空可取消跨接点。")
+        self.lbl_hint = QLabel(i18n.tr("选择跨接块点位时会填入“跨接块名称.点位编号”。留空可取消跨接点。"))
         self.lbl_hint.setObjectName("xrefHint")
         self.lbl_hint.setWordWrap(True)
         v.addWidget(self.lbl_hint)
@@ -4118,7 +4312,7 @@ class _BlockLabelText(QGraphicsTextItem):
         f = QFont()
         f.setPointSizeF(6.5)
         self.setFont(apply_text_format(f, formatting))
-        self.setDefaultTextColor(QColor(color))
+        self.setDefaultTextColor(INK(color))
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
@@ -4153,7 +4347,7 @@ class CrossBlockLabelDialog(QDialog):
 
     def __init__(self, name="", points=2, w=100.0, h=60.0, spacing=40.0,
                  pin_refs=None, label_offsets=None, parent=None,
-                 spec_text=None, hidden_labels=None, *, colors=None):
+                 spec_text=None, hidden_labels=None, *, colors=None, pins_at_top=False, pin_x=None):
         super().__init__(parent)
         self.setWindowTitle("调整跨接块文字位置")
         self.resize(700, 480)
@@ -4163,6 +4357,8 @@ class CrossBlockLabelDialog(QDialog):
             "type": "cross_block", "uid": "preview", "name": str(name or "跨接块"),
             "points": max(1, int(points)), "w": float(w), "h": float(h),
             "spacing": float(spacing), "pin_refs": dict(pin_refs or {}),
+            "pins_at_top": pins_at_top, "pin_x": pin_x,
+            "hide_point_labels": list(hidden_labels or ()),
             "spec_text": default_spec if spec_text is None else str(spec_text),
             **(colors or {})}
         hidden = set(str(k) for k in (hidden_labels or []))
@@ -4175,10 +4371,11 @@ class CrossBlockLabelDialog(QDialog):
         self._scene.addItem(self._block)
         self._view = QGraphicsView(self._scene)
         self._view.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self._view.setBackgroundBrush(QBrush(QColor("#fafafa")))
+        self._view.setBackgroundBrush(QBrush(QColor(theme.canvas(theme.current())["paper"])))
         self._view.setMinimumHeight(300)
         v.addWidget(self._view, 1)
         offs = label_offsets if isinstance(label_offsets, dict) else {}
+        self._hidden_offsets = {key: offs[key] for key in hidden if key in offs}
         self._handles = []
         items = [("name", self._block.block_name, self._block.name_rect())]
         if self._element.get("spec_text"):
@@ -4217,7 +4414,7 @@ class CrossBlockLabelDialog(QDialog):
 
     def result_offsets(self):
         """返回 {P键: [dx, dy]}（仅保留非零偏移）。"""
-        out = {}
+        out = dict(self._hidden_offsets)
         for hd in self._handles:
             dx, dy = hd.offset
             if abs(dx) >= 0.5 or abs(dy) >= 0.5:
@@ -4226,7 +4423,7 @@ class CrossBlockLabelDialog(QDialog):
 
 
 class CrossBlockDialog(QDialog):
-    """跨接块编辑：名称、点位数、尺寸、点距、背景颜色与每点跨接名称。
+    """跨接块编辑：名称、点位数、尺寸、点距、背景颜色与点位备注。
 
     - 不同图纸同名跨接块的对应序号点位（P1↔P1）自动连通；
     - 某个点填写了跨接名称后，该点按名称与所有同名跨接点/点位跨页连通。
@@ -4235,13 +4432,23 @@ class CrossBlockDialog(QDialog):
     def __init__(self, name="", points=2, w=100.0, h=60.0, spacing=40.0, pin_refs=None,
                  bg_color="", label_offsets=None, parent=None, show_name=True,
                  spec_text=None, pin_radius=3.5, pin_color="", pin_connected="",
-                 hidden_labels=None, dark=None, *, choices=(), border_color="", text_color="",
-                 formatting=None):
+                 hidden_labels=None, dark=None, *, border_color="", text_color="",
+                 formatting=None, templates=(), pins_at_top=False, pin_x=None,
+                 pin_positions=(), unplaced_pins=(), is_new=False):
         super().__init__(parent)
         self.setWindowTitle("编辑跨接块")
         self.setMinimumWidth(440)
         pin_refs = pin_refs or {}
-        self._cross_choices = choices
+        self._templates = {}
+        self._locked_template = None
+        self._pins_at_top = pins_at_top
+        self._pin_x = pin_x
+        self._pin_positions = pin_positions
+        self._unplaced_pins = set(unplaced_pins)
+        self._block_color_refresh = []
+        self._reuse = None
+        self._name_mode = None
+        self._new_draft = None
         self._colors = {"bg_color": str(bg_color or ""), "border_color": str(border_color or ""),
                         "text_color": str(text_color or "")}
         self._pin_color = str(pin_color or "")
@@ -4254,6 +4461,28 @@ class CrossBlockDialog(QDialog):
         form = QFormLayout(self)
         self.ed_name = QLineEdit(name)
         self.ed_name.setPlaceholderText("如：X1（不同图纸同名跨接块互相连通）")
+        form.addRow("跨接块名称:", self.ed_name)
+        if is_new or templates:
+            self._name_mode = QTabBar()
+            self._name_mode.setExpanding(False)
+            self._name_mode.setDrawBase(False)
+            self._name_mode.addTab(i18n.tr("新建名称"))
+            self._name_mode.addTab(i18n.tr("选择已有"))
+            self._name_mode.setTabEnabled(1, bool(templates))
+            form.addRow(self._name_mode)
+            reuse = QComboBox()
+            self._reuse = reuse
+            for element in templates:
+                existing_name = element.get("name") or "跨接块"
+                if existing_name not in self._templates:
+                    self._templates[existing_name] = element
+                    reuse.addItem(existing_name, element)
+            form.addRow(reuse)
+            reuse.hide()
+        self._template_hint = QLabel(i18n.tr("同名跨接块沿用已有参数。"))
+        self._template_hint.setProperty("muted", True)
+        self._template_hint.setVisible(False)
+        form.addRow(self._template_hint)
         self.ck_name = QCheckBox("在图中显示块名称")
         self.ck_name.setChecked(bool(show_name))
         self.sp_points = QSpinBox()
@@ -4282,6 +4511,7 @@ class CrossBlockDialog(QDialog):
         self.sp_pin_size.setSingleStep(0.5)
         self.sp_pin_size.setSuffix(" px")
         self.sp_pin_size.setValue(float(pin_radius or 3.5))
+        self._initial_pin_layout = self._pin_layout_values()
         self.btn_pin_color = QPushButton()
         self.btn_pin_color.setToolTip("跨接点未连接时的颜色（留默认则跟随“设置”）")
         self.btn_pin_color.clicked.connect(lambda: self._pick_pin_color(False))
@@ -4293,10 +4523,9 @@ class CrossBlockDialog(QDialog):
                                               CrossBlockItem.DEFAULT_BG, "默认（全透明白色）")
         self.btn_bg.setToolTip(i18n.tr("修改跨接块的背景颜色（默认全透明白色）"))
         self.btn_border_color = self._block_color_button(
-            "border_color", "跨接块边框颜色", CrossBlockItem.DEFAULT_INK, "默认（黑色）")
+            "border_color", "跨接块边框颜色", theme.cross_icon_accent(), "默认（橘色）")
         self.btn_text_color = self._block_color_button(
             "text_color", "跨接块文字颜色", CrossBlockItem.DEFAULT_INK, "默认（黑色）")
-        form.addRow("跨接块名称:", self.ed_name)
         form.addRow("", self.ck_name)
         form.addRow("跨接点位数:", self.sp_points)
         form.addRow("点位间距:", self.sp_spacing)
@@ -4320,10 +4549,10 @@ class CrossBlockDialog(QDialog):
         self.btn_labels.clicked.connect(self._edit_label_positions)
         self._sync_label_btn()
         form.addRow("文字位置:", self.btn_labels)
-        # 每点跨接名称（随点位数动态增减；可从已有跨接点中选择或直接输入）
+        # 点位备注随点位数动态增减。
         self._dark = (bool(dark) if dark is not None
                       else bool(getattr(parent, "_dark", False)))
-        self.lbl_pins = QLabel("每点跨接名称")
+        self.lbl_pins = QLabel(i18n.tr("点位备注"))
         self.lbl_pins.setObjectName("pinSection")
         self.lbl_pins.setStyleSheet(
             "QLabel#pinSection{background:transparent;color:%s;font-weight:600;"
@@ -4358,8 +4587,7 @@ class CrossBlockDialog(QDialog):
         self.pin_panel.setStyleSheet(self._pin_area_qss())
         panel_layout.addWidget(self.pin_scroll)
         form.addRow(self.pin_panel)
-        pin_hint = QLabel("同名跨接块按 P1↔P1、P2↔P2 对应连通；"
-                          "某点填写名称后改按名称跨页连通（与跨接点相同）。")
+        pin_hint = QLabel(i18n.tr("同名跨接块按点位编号连通。点位备注可在图纸上右键显示。"))
         pin_hint.setObjectName("pinHint")
         pin_hint.setWordWrap(True)
         pin_hint.setStyleSheet("background:transparent;color:%s;"
@@ -4371,6 +4599,81 @@ class CrossBlockDialog(QDialog):
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
+        if self._name_mode is not None:
+            self._name_mode.currentChanged.connect(self._change_name_mode)
+            self._reuse.currentIndexChanged.connect(self._select_block_template)
+
+    def _change_name_mode(self, index):
+        reuse = index == 1
+        self._reuse.setVisible(reuse)
+        self._template_hint.setVisible(reuse)
+        if reuse:
+            self._new_draft = {
+                "name": self.ed_name.text(), "points": self.sp_points.value(),
+                "w": self._w0, "h": self._h0, "spacing": self.sp_spacing.value(),
+                "pin_refs": self._collect_pin_refs(), "label_offsets": self._label_offsets,
+                "show_name": self.ck_name.isChecked(), "spec_text": self.ed_spec.text(),
+                "show_spec": self.ck_spec.isChecked(), "pin_radius": self.sp_pin_size.value(),
+                "pin_color": self._pin_color, "pin_color_connected": self._pin_connected,
+                "text_format": self._text_format(), "hide_point_labels": self._collect_hidden(),
+                **self._colors,
+            }
+            self._select_block_template(self._reuse.currentIndex())
+        else:
+            self._locked_template = None
+            self._apply_block_template(self._new_draft)
+            self._set_template_locked(False)
+            self.ed_name.setFocus()
+
+    def _select_block_template(self, index):
+        if self._name_mode.currentIndex() != 1 or index < 0:
+            return
+        self._locked_template = self._reuse.itemData(index)
+        self._apply_block_template(self._locked_template)
+        self.ed_name.setText(self._reuse.itemText(index))
+        self._set_template_locked(True)
+
+    def _set_template_locked(self, locked):
+        editable = not locked
+        for widget in (self.ed_name, self.ck_name, self.ck_spec, self.sp_points, self.sp_spacing,
+                       self.sp_pin_size, self.btn_pin_color, self.btn_pin_conn, self.btn_bg,
+                       self.btn_border_color, self.btn_text_color, self.btn_labels,
+                       self.name_format, self.labels_format):
+            widget.setEnabled(editable)
+        for _key, edit, _checkbox in self._pin_edits:
+            edit.setEnabled(editable)
+        self.ed_spec.setEnabled(editable and self.ck_spec.isChecked())
+
+    def _apply_block_template(self, element):
+        self.ed_name.setText(element.get("name") or "")
+        self._w0 = float(element.get("w") or 100.0)
+        self._h0 = float(element.get("h") or 60.0)
+        with QSignalBlocker(self.sp_points):
+            self.sp_points.setValue(int(element.get("points") or 2))
+        self.sp_spacing.setValue(float(element.get("spacing") or 40.0))
+        self.sp_pin_size.setValue(float(element.get("pin_radius") or 3.5))
+        self.ck_name.setChecked(element.get("show_name", True) is not False)
+        spec = element.get("spec_text") or ""
+        self.ck_spec.setChecked(element.get("show_spec", bool(spec)))
+        self.ed_spec.setText(spec)
+        for key in self._colors:
+            self._colors[key] = element.get(key) or ""
+        for refresh in self._block_color_refresh:
+            refresh()
+        self._pin_color = element.get("pin_color") or ""
+        self._pin_connected = element.get("pin_color_connected") or ""
+        self._sync_pin_color_buttons()
+        formatting = element.get("text_format") or {}
+        self.name_format.set_values(formatting.get("name", {"bold": True}))
+        self.labels_format.set_values(formatting.get("labels"))
+        self.name_format.changed.emit()
+        self.labels_format.changed.emit()
+        self._label_offsets = dict(element.get("label_offsets") or {})
+        self._sync_label_btn()
+        self._rebuild_pin_rows(element.get("pin_refs") or {})
+        hidden = set(element.get("hide_point_labels") or ())
+        for key, _, checkbox in self._pin_edits:
+            checkbox.setChecked(key not in hidden)
 
     def _block_color_button(self, key, title, default, default_label):
         button = QPushButton()
@@ -4390,10 +4693,11 @@ class CrossBlockDialog(QDialog):
             value = pick_color_grid(self, self._colors[key] or default,
                                     i18n.tr(title), default_color=default)
             if value:
-                self._colors[key] = value
+                self._colors[key] = "" if key == "border_color" and value.lower() == default else value
                 refresh()
 
         button.clicked.connect(pick)
+        self._block_color_refresh.append(refresh)
         refresh()
         return button
 
@@ -4430,19 +4734,23 @@ class CrossBlockDialog(QDialog):
 
     def _edit_label_positions(self):
         """打开文字位置图形化编辑器（拖动 P1..Pn 标注）。"""
+        width, pin_x, _, _ = self._pin_geometry(self._collect_hidden())
         dlg = CrossBlockLabelDialog(
             self.ed_name.text().strip() or "跨接块", self.sp_points.value(),
-            self._w0, self._h0, self.sp_spacing.value(),
+            width, self._h0, self.sp_spacing.value(),
             self._collect_pin_refs(), self._label_offsets, self,
             spec_text=(self.ed_spec.text().strip() if self.ck_spec.isChecked() else ""),
             hidden_labels=self._collect_hidden(),
-            colors={**self._colors, "text_format": self._text_format()})
+            pins_at_top=self._pin_row_at_top(),
+            pin_x=pin_x,
+            colors={**self._colors, "text_format": self._text_format(),
+                    "pin_radius": self.sp_pin_size.value()})
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._label_offsets = dlg.result_offsets()
             self._sync_label_btn()
 
     def _rebuild_pin_rows(self, pin_refs=None):
-        """按当前点位数重建每点名称输入行（可编辑下拉 + 是否在图中显示）。"""
+        """按当前点位数重建备注输入及显示选项。"""
         pin_refs = pin_refs if isinstance(pin_refs, dict) else self._collect_pin_refs()
         hidden = self._hidden if not self._pin_edits else set(self._collect_hidden())
         # 清空旧行
@@ -4451,6 +4759,7 @@ class CrossBlockDialog(QDialog):
             it = self.pin_layout.takeAt(0)
             w = it.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
         for i in range(self.sp_points.value()):
             key = f"P{i + 1}"
@@ -4464,12 +4773,14 @@ class CrossBlockDialog(QDialog):
             lbl.setFixedWidth(30)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             rl.addWidget(lbl)
-            ed = _cross_name_combo(pin_refs.get(key), self._cross_choices,
-                                  "pinInput", i18n.tr("留空按序号对应"))
+            ed = QLineEdit(str(pin_refs.get(key) or ""))
+            ed.setObjectName("pinInput")
+            ed.setPlaceholderText(i18n.tr("填写点位备注"))
             ed.setMinimumHeight(26)
             rl.addWidget(ed, 1)
             ck = QCheckBox("显示")
             ck.setObjectName("pinShow")
+            ck.setToolTip(i18n.tr("隐藏点位及文字，保留已有连接。"))
             ck.setChecked(key not in hidden)
             rl.addWidget(ck)
             self.pin_layout.addWidget(row, i, 0)
@@ -4526,13 +4837,13 @@ class CrossBlockDialog(QDialog):
             color: {c['accent']}; background: {c['key_bg']};
             border-radius: 4px; font-weight: 600;
         }}
-        QComboBox#pinInput {{
+        QLineEdit#pinInput {{
             background: {c['base']}; color: {c['text']};
             border: 1px solid {c['border']}; border-radius: 6px;
             padding: 3px 8px;
         }}
-        QComboBox#pinInput:hover {{ border-color: {c['muted']}; }}
-        QComboBox#pinInput:focus {{ border-color: {c['accent']}; }}
+        QLineEdit#pinInput:hover {{ border-color: {c['muted']}; }}
+        QLineEdit#pinInput:focus {{ border-color: {c['accent']}; }}
         QCheckBox#pinShow {{ color: {c['muted']}; spacing: 5px; }}
         QScrollBar:vertical {{
             background: transparent; width: 8px; margin: 2px 1px 2px 0;
@@ -4552,7 +4863,7 @@ class CrossBlockDialog(QDialog):
     def _collect_pin_refs(self):
         refs = {}
         for key, ed, _ck in getattr(self, "_pin_edits", []):
-            text = ed.currentText().strip()
+            text = ed.text().strip()
             if text:
                 refs[key] = text
         return refs
@@ -4561,28 +4872,115 @@ class CrossBlockDialog(QDialog):
         return [key for key, _ed, ck in getattr(self, "_pin_edits", [])
                 if not ck.isChecked()]
 
+    def original_hidden_pins(self):
+        if self._locked_template is not None:
+            return set(self._locked_template.get("hide_point_labels") or ())
+        return self._hidden
+
     def _text_format(self):
         return {"name": self.name_format.values(), "labels": self.labels_format.values()}
 
+    def _pin_row_at_top(self):
+        if self._locked_template is not None:
+            return bool(self._locked_template.get("pins_at_top"))
+        return self._pins_at_top
+
+    def _pin_layout_values(self):
+        return self.sp_points.value(), self.sp_spacing.value(), self.sp_pin_size.value()
+
+    def _pin_geometry(self, hidden):
+        """计算块宽、点位坐标、中心偏移和仍未排布的隐藏点。"""
+        layout = self._pin_layout_values()
+        count, spacing, radius = layout
+        hidden = set(hidden)
+        if self._locked_template is not None:
+            block = CrossBlockItem(dict(self._locked_template))
+            old_positions = [p.x() for p in block.point_local_positions()]
+            width, pin_x = block.w, block._saved_pin_x()
+            unplaced = set(block.element.get("unplaced_pins") or ())
+        else:
+            old_positions = self._pin_positions
+            width = self._w0
+            pin_x = self._pin_x if layout == self._initial_pin_layout else None
+            unplaced = self._unplaced_pins
+        old_count = len(old_positions)
+        keys = [f"P{i}" for i in range(1, count + 1)]
+        if old_count:
+            unplaced = unplaced.intersection(keys).union(keys[old_count:])
+        # 兼容旧版已同步、但仍留在块右边界外的隐藏点。
+        newly_shown = self.original_hidden_pins() - hidden
+        unplaced.update(key for key, x in zip(keys, old_positions)
+                        if key in newly_shown and x + radius > width / 2)
+        place = unplaced - hidden
+        pending = sorted(unplaced & hidden)
+        if old_count and (count != old_count or place):
+            positions = (list(old_positions[:count]) + [0.0] * max(0, count - old_count))
+            visible = [x for key, x in zip(keys, positions) if key not in hidden and key not in place]
+            added = CrossBlockItem.right_pin_positions(visible, len(place), width, spacing, radius)
+            for i, x in zip((i for i, key in enumerate(keys) if key in place), added):
+                positions[i] = x
+            visible.extend(added)
+            left, right = -width / 2, width / 2
+            if visible:
+                left = min(left, min(visible) - radius)
+                if max(visible) + radius > right:
+                    right = max(visible) + max(CrossBlockItem.MARGIN, radius + GRID / 2)
+            shift = (left + right) / 2
+            return right - left, [x - shift for x in positions], shift, pending
+        min_width = CrossBlockItem.required_width(count, spacing, radius, hidden, pin_x)
+        return max(width, min_width), pin_x, 0.0, pending
+
     def result_values(self):
         """返回跨接块全部可编辑属性元组。"""
+        hidden = self._collect_hidden()
+        width, pin_x, center_shift, pending = self._pin_geometry(hidden)
+        template = self._locked_template
+        if template is not None:
+            text_opts = {key: template.get(key) for key in (
+                "spec_text", "border_color", "text_color", "text_format", "pin_radius",
+                "pin_color", "pin_color_connected")}
+            text_opts["show_name"] = template.get("show_name", True)
+            text_opts["pins_at_top"] = self._pin_row_at_top()
+            text_opts["pin_x"] = pin_x
+            text_opts["center_shift"] = center_shift
+            text_opts["unplaced_pins"] = pending
+            text_opts["hide_point_labels"] = hidden or None
+            return (template.get("name") or "跨接块", int(template.get("points") or 2),
+                    width, float(template.get("h") or 60.0),
+                    float(template.get("spacing") or 40.0), dict(template.get("pin_refs") or {}),
+                    template.get("bg_color") or "", template.get("label_offsets"), text_opts)
         name = self.ed_name.text().strip() or "跨接块"
-        # 宽度不小于容纳全部点位所需的最小宽度（尺寸本身由拖动方块边框调整）
-        min_w = CrossBlockItem.MARGIN * 2 + (self.sp_points.value() - 1) * self.sp_spacing.value()
-        w = max(self._w0, min_w)
+        count = self.sp_points.value()
+        spacing = self.sp_spacing.value()
+        radius = self.sp_pin_size.value()
         spec = self.ed_spec.text().strip() if self.ck_spec.isChecked() else ""
-        return (name, self.sp_points.value(), w, self._h0,
-                self.sp_spacing.value(), self._collect_pin_refs(), self._colors["bg_color"],
+        return (name, count, width, self._h0,
+                spacing, self._collect_pin_refs(), self._colors["bg_color"],
                 dict(self._label_offsets) or None,
                 {"show_name": bool(self.ck_name.isChecked()),
+                 "pins_at_top": self._pin_row_at_top(),
+                 "pin_x": pin_x,
+                 "center_shift": center_shift,
+                 "unplaced_pins": pending,
                  "spec_text": spec,
                  "border_color": self._colors["border_color"] or None,
                  "text_color": self._colors["text_color"] or None,
                  "text_format": self._text_format(),
-                 "pin_radius": float(self.sp_pin_size.value()),
+                 "pin_radius": radius,
                  "pin_color": self._pin_color or None,
                  "pin_color_connected": self._pin_connected or None,
-                 "hide_point_labels": self._collect_hidden() or None})
+                 "hide_point_labels": hidden or None})
+
+    def accept(self):
+        if self._name_mode is not None and self._name_mode.currentIndex() == 0:
+            name = self.ed_name.text().strip()
+            if not name or name in self._templates:
+                message = ("请输入跨接块名称。" if not name else
+                           "此名称已存在。请填写新名称，或切换到「选择已有」。")
+                QMessageBox.warning(self, self.windowTitle(), i18n.tr(message))
+                self.ed_name.setFocus()
+                return
+        super().accept()
 
 
 class TextNoteDialog(QDialog):
@@ -4651,30 +5049,101 @@ class TextNoteDialog(QDialog):
                 float(self.sp_rotation.value()))
 
 
+class WireNavEditDialog(QDialog):
+    def __init__(self, designation, width, conflicts, parent=None, *, color=""):
+        super().__init__(parent)
+        self.setWindowTitle(i18n.tr("修改线号、线径和颜色"))
+        self.original_designation = designation
+        self._conflicts = conflicts
+        self.ed_designation = QLineEdit(designation)
+        self.cb_width = QComboBox()
+        self.cb_width.setEditable(True)
+        self.cb_width.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cb_width.addItems([""] + [f"{value:g}" for value in ANNOT_WIDTHS])
+        self.original_width_text = "" if width is None else str(width).strip()
+        self.cb_width.setCurrentText(self.original_width_text)
+        self.width = None
+        self.original_color = str(color or "").strip()
+        self.cb_color = QComboBox()
+        self.cb_color.setEditable(True)
+        self.cb_color.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cb_color.addItems([""] + load_wire_color_texts())
+        self.cb_color.setCurrentText(self.original_color)
+        form = QFormLayout(self)
+        form.addRow(i18n.tr("线号 / 线名"), self.ed_designation)
+        form.addRow(i18n.tr("线径 (mm²)"), self.cb_width)
+        form.addRow(i18n.tr("线材颜色"), self.cb_color)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.ed_designation.selectAll()
+
+    def accept(self):
+        designation = self.ed_designation.text().strip()
+        if not designation:
+            QMessageBox.warning(self, self.windowTitle(), i18n.tr("线号不能为空。"))
+            return
+        pages = self._conflicts(designation) if designation != self.original_designation else []
+        if pages:
+            QMessageBox.warning(self, i18n.tr("线号重复"),
+                                i18n.trf("线号 {des} 已被占用（页面：{pages}），请更换线号。",
+                                         des=designation, pages=", ".join(pages)))
+            return
+        text = self.cb_width.currentText().strip()
+        self.width_changed = text != self.original_width_text
+        if self.width_changed and text:
+            try:
+                self.width = float(text)
+            except ValueError:
+                self.width = math.nan
+            if not math.isfinite(self.width) or self.width <= 0:
+                QMessageBox.warning(self, self.windowTitle(), i18n.tr("请输入大于 0 的线径。"))
+                return
+        else:
+            self.width = None
+        self.designation = designation
+        self.color = self.cb_color.currentText().strip()
+        self.color_changed = self.color != self.original_color
+        super().accept()
+
+
 class WireNavTree(QTreeWidget):
-    """左上“线束导航”：按线号前缀分组列出全部已标注线号，双击定位到导线。"""
+    """按线号前缀列出已标注线束，双击编辑，右键查找。"""
 
     wire_delete_requested = Signal(list)
-    wire_activated = Signal(str)     # 双击子节点：线号
+    wire_edit_requested = Signal(str)
+    wire_find_requested = Signal(str)
+    PREFIX_ROLE = Qt.ItemDataRole.UserRole + 1
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, find_only=False):
         super().__init__(parent)
+        self._find_only = find_only
+        self._filter_text = ""
+        self._before_search = None
+        self._index = None
         self.setHeaderHidden(True)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection if find_only
+                              else QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setExpandsOnDoubleClick(False)
-        self.itemDoubleClicked.connect(self._on_dbl)
+        activation = self.itemActivated if find_only else self.itemDoubleClicked
+        activation.connect(self._on_dbl)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
         self.rebuild({})
 
     def _menu(self, pos):
         menu = QMenu(self)
-        add_expand_collapse_actions(menu, self)
         item = self.itemAt(pos)
-        if item is not None and item.data(0, Qt.ItemDataRole.UserRole):
+        designation = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if designation:
+            menu.addAction(i18n.tr("查找"), lambda: self.wire_find_requested.emit(designation))
+        if designation and not self._find_only:
             entries = self.selectedItems() if item.isSelected() else [item]
             names = self._entry_designations(entries)
             menu.addAction(i18n.tr("删除线号…"), lambda: self.wire_delete_requested.emit(names))
+        add_expand_collapse_actions(menu, self)
         menu.exec(self.viewport().mapToGlobal(pos))
 
     @staticmethod
@@ -4683,14 +5152,15 @@ class WireNavTree(QTreeWidget):
                                  if (name := item.data(0, Qt.ItemDataRole.UserRole))))
 
     def event(self, event):
-        if (event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Delete
+        if (event.type() == QEvent.Type.ShortcutOverride and not self._find_only
+                and event.key() == Qt.Key.Key_Delete
                 and self._entry_designations(self.selectedItems())):
             event.accept()
             return True
         return super().event(event)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Delete:
+        if not self._find_only and event.key() == Qt.Key.Key_Delete:
             names = self._entry_designations(self.selectedItems())
             if names:
                 self.wire_delete_requested.emit(names)
@@ -4717,13 +5187,62 @@ class WireNavTree(QTreeWidget):
         prefix = (m.group(1) if m else "").strip()
         return prefix or s
 
+    def _node_key(self, item):
+        designation = item.data(0, Qt.ItemDataRole.UserRole)
+        if designation is not None:
+            return ("wire", designation)
+        prefix = item.data(0, self.PREFIX_ROLE)
+        return ("prefix", prefix) if prefix is not None else None
+
+    def _expanded_keys(self):
+        return {self._node_key(item) for item in iter_tree_items(self) if item.isExpanded()}
+
+    def _restore_expanded(self, keys):
+        for item in iter_tree_items(self):
+            if item.childCount():
+                item.setExpanded(self._node_key(item) in keys)
+
+    def set_filter(self, text):
+        query = text.casefold().strip()
+        if query == self._filter_text:
+            return
+        if query and not self._filter_text:
+            self._before_search = self._expanded_keys()
+        self._filter_text = query
+        self._filter_items(reveal=True)
+        if not query and self._before_search is not None:
+            self._restore_expanded(self._before_search)
+            self._before_search = None
+
+    def _filter_items(self, *, reveal=False):
+        def walk(item):
+            designation = item.data(0, Qt.ItemDataRole.UserRole) or ""
+            children = [walk(item.child(i)) for i in range(item.childCount())]
+            visible = not self._filter_text or self._filter_text in designation.casefold() or any(children)
+            item.setHidden(not visible)
+            if not visible and item.isSelected():
+                item.setSelected(False)
+            if reveal and self._filter_text and any(children):
+                item.setExpanded(True)
+            return visible
+
+        for i in range(self.topLevelItemCount()):
+            walk(self.topLevelItem(i))
+
     def rebuild(self, index):
         """index 形如 {线号: {"count": 根数, "pages": [页面名, ...], "parent": 父线号}}。
 
         线号所在页面内联在名称后，每级子线号挂在直接父线号下。
         """
-        self.clear()
         index = index or {}
+        if index == self._index:
+            return
+        self._index = index
+        expanded = self._expanded_keys()
+        selection = {self._node_key(item) for item in self.selectedItems()}
+        current = self._node_key(self.currentItem()) if self.currentItem() is not None else None
+        scroll = self.verticalScrollBar().value()
+        self.clear()
         if not index:
             hint = QTreeWidgetItem([i18n.tr("暂无已标注的线号")])
             hint.setForeground(0, QBrush(QColor(theme.palette(theme.current())["sub"])))
@@ -4759,7 +5278,8 @@ class WireNavTree(QTreeWidget):
         def make_node(des):
             node = QTreeWidgetItem([_label(des)])
             node.setData(0, Qt.ItemDataRole.UserRole, des)
-            node.setToolTip(0, i18n.tr("双击定位该线号所在导线"))
+            node.setToolTip(0, i18n.tr("双击查找导线" if self._find_only
+                                      else "双击修改线号、线径和颜色，右键查找导线"))
             for child in sorted(children.get(des, []), key=self._sort_key):
                 node.addChild(make_node(child))
             return node
@@ -4770,25 +5290,34 @@ class WireNavTree(QTreeWidget):
         for prefix in sorted(groups):
             rows = sorted(groups[prefix], key=self._sort_key)
             folder = QTreeWidgetItem([i18n.trf("{prefix}（{n}）", prefix=prefix, n=len(rows))])
+            folder.setData(0, self.PREFIX_ROLE, prefix)
             f = folder.font(0)
             f.setBold(True)
             folder.setFont(0, f)
             for des in rows:
                 folder.addChild(make_node(des))
             self.addTopLevelItem(folder)
-            # 必须先插入树再展开：插入前 setExpanded 在部分场景不生效，
-            # 会导致重建后线号折叠、双击查找时“导航列表被收起”的观感。
-            folder.setExpanded(True)
-            for i in range(folder.childCount()):
-                folder.child(i).setExpanded(True)
+        if self._filter_text:
+            self._filter_items()
+        current_item = next((item for item in iter_tree_items(self)
+                             if not item.isHidden() and self._node_key(item) == current), None)
+        self.setCurrentItem(current_item)
+        for item in iter_tree_items(self):
+            item.setSelected(not item.isHidden() and self._node_key(item) in selection)
+        self._restore_expanded(expanded)
+        self.doItemsLayout()
+        self.verticalScrollBar().setValue(scroll)
 
     def _on_dbl(self, item, col):
-        """双击线号 / 子线号节点 → 通知主窗口定位；前缀组节点不响应。"""
+        """双击线号或子线号节点进行查找或编辑。"""
         if item is None:
             return
         des = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(des, str) and des:
-            self.wire_activated.emit(des)
+            signal = self.wire_find_requested if self._find_only else self.wire_edit_requested
+            signal.emit(des)
+        elif self._find_only and item.childCount():
+            item.setExpanded(not item.isExpanded())
 
 
 class _PageTreeDelegate(QStyledItemDelegate):
@@ -4812,7 +5341,6 @@ class PageTree(BranchTree):
 
     page_selected = Signal(int)
     page_frame_edit_requested = Signal(int)  # 双击页面名称 → 编辑该页图框内容
-    cabinet_requested = Signal()     # 右键柜子文件夹 → 打开柜子管理
     cross_ref_jump = Signal(int, str, str)   # 双击跨接点 → (page_id, name, wire_uid)
     cross_block_jump = Signal(int, str)      # 双击跨接块 → (page_id, name)
     cover_selected = Signal()                # 选中顶部“封面”节点
@@ -4853,10 +5381,23 @@ class PageTree(BranchTree):
         self._last_cross_sel = None
         self._last_block_sel = None
         self._cross_order = self._load_cross_order()
-        self.reload()
+        self.reload(preserve_cross_expansion=False)
 
-    def reload(self, select_page=None):
+    def reload(self, select_page=None, *, preserve_cross_expansion=True):
         self._loading = True
+        cross_expansion = {}
+        if preserve_cross_expansion:
+            for i in range(self.topLevelItemCount()):
+                root = self.topLevelItem(i)
+                data = root.data(0, Qt.ItemDataRole.UserRole) or {}
+                kind = data.get("type")
+                if kind in ("crossroot", "blockroot"):
+                    groups = {}
+                    for j in range(root.childCount()):
+                        group = root.child(j)
+                        name = (group.data(0, Qt.ItemDataRole.UserRole) or {}).get("name")
+                        groups[name] = group.isExpanded()
+                    cross_expansion[kind] = root.isExpanded(), groups
         self.clear()
         self._cover_item = None
         target = select_page if select_page is not None else self.current_page_id
@@ -4888,14 +5429,20 @@ class PageTree(BranchTree):
             for p in orphans:
                 root.addChild(self._page_item(p, target))
         self._rebuild_cross_refs()
+        self._rebuild_cross_blocks()
         self._apply_find_pages()
         self.expandAll()
-        # “展开全部”会连跨接点/跨接块汇总一起展开；这两个节点默认收起
+        # 保留跨接导航的展开状态；首次打开工程时默认收起。
         for i in range(self.topLevelItemCount()):
             it = self.topLevelItem(i)
             d = it.data(0, Qt.ItemDataRole.UserRole) or {}
             if d.get("type") in ("crossroot", "blockroot"):
-                it.setExpanded(False)
+                expanded, groups = cross_expansion.get(d["type"], (False, {}))
+                it.setExpanded(expanded)
+                for j in range(it.childCount()):
+                    group = it.child(j)
+                    name = (group.data(0, Qt.ItemDataRole.UserRole) or {}).get("name")
+                    group.setExpanded(groups.get(name, False))
         self._loading = False
         want = self._find_page_item(target)
         if want is not None:
@@ -4916,7 +5463,8 @@ class PageTree(BranchTree):
         item = QTreeWidgetItem([text])
         category_icons.set_item_icon(item, folder=True)
         item.setData(0, Qt.ItemDataRole.UserRole,
-                     {"type": "folder", "id": folder["id"], "kind": folder.get("kind")})
+                     {"type": "folder", "id": folder["id"], "kind": folder.get("kind"),
+                      "cabinet_id": folder.get("cabinet_id")})
         if folder.get("kind") in ("cabinet", "parts_doc"):
             f = item.font(0)
             f.setBold(True)
@@ -4970,6 +5518,7 @@ class PageTree(BranchTree):
         item = self.currentItem()
         if item is None:
             return
+        self._last_cross_sel = self._last_block_sel = None
         d = item.data(0, Qt.ItemDataRole.UserRole)
         if d and d["type"] == "cover":
             self.cover_selected.emit()
@@ -4978,10 +5527,19 @@ class PageTree(BranchTree):
             self.current_page_id = d["id"]
             self.page_selected.emit(d["id"])
 
+    def select_page(self, page_id):
+        """切页时让导航回到图纸节点，避免汇总刷新时恢复跨接选中项。"""
+        self._last_cross_sel = self._last_block_sel = None
+        self.current_page_id = page_id
+        if item := self._find_page_item(page_id):
+            with QSignalBlocker(self):
+                self.setCurrentItem(item)
+
     def select_cover(self):
         """选中顶部“封面”节点（不触发切页信号）。"""
         if self._cover_item is None:
             return
+        self._last_cross_sel = self._last_block_sel = None
         self._loading = True
         self.setCurrentItem(self._cover_item)
         self._loading = False
@@ -5152,7 +5710,7 @@ class PageTree(BranchTree):
             # 组内子项按页面 id + 导线 uid 固定排序：切换图纸不会换位
             es = sorted(groups[name],
                         key=lambda e: (e.get("page_id") or 0, str(e.get("wire_uid") or "")))
-            g = QTreeWidgetItem([i18n.trf("⟲{name}（{n}处）", name=name, n=len(es))])
+            g = QTreeWidgetItem([i18n.trf("{name}（{n}处）", name=name, n=len(es))])
             g.setData(0, Qt.ItemDataRole.UserRole, {"type": "crossgroup", "name": name})
             # 同一页面出现多次时才加 #序号 后缀
             page_counts = {}
@@ -5216,11 +5774,11 @@ class PageTree(BranchTree):
         for name in order:
             es = groups[name]
             n_pts = max(e.get("points", 2) for e in es)
-            g = QTreeWidgetItem([i18n.trf("▣{name}（{n}块 · {p}点）",
+            g = QTreeWidgetItem([i18n.trf("{name}（{n}块 · {p}点）",
                                           name=name, n=len(es), p=n_pts)])
             g.setData(0, Qt.ItemDataRole.UserRole, {"type": "blockgroup", "name": name})
             for e in es:
-                summary = e.get("summary") or f"P1..P{e.get('points', 2)}"
+                summary = e["summary"] or e["page_name"]
                 ch = QTreeWidgetItem([summary])
                 ch.setToolTip(0, e["page_name"])
                 ch.setData(0, Qt.ItemDataRole.UserRole,
@@ -5239,6 +5797,7 @@ class PageTree(BranchTree):
 
     def _select_block_item(self, key):
         """按 (page_id, name) 在树中选中对应跨接块节点。"""
+        was_loading = self._loading
         self._loading = True
         for i in range(self.topLevelItemCount()):
             root = self.topLevelItem(i)
@@ -5255,15 +5814,17 @@ class PageTree(BranchTree):
                         self.setCurrentItem(ch)
                         self.scrollToItem(ch)
                         break
-        self._loading = False
+        self._loading = was_loading
 
     def select_cross_block(self, page_id, name):
         """外部（跳转后）选中跨接块节点并记住，重建时保持。"""
+        self._last_cross_sel = None
         self._last_block_sel = (page_id, name)
         self._select_block_item(self._last_block_sel)
 
     def _select_cross_ref_item(self, key):
         """按 (page_id, name, wire_uid) 在树中选中对应跨接点节点。"""
+        was_loading = self._loading
         self._loading = True
         for i in range(self.topLevelItemCount()):
             root = self.topLevelItem(i)
@@ -5279,10 +5840,11 @@ class PageTree(BranchTree):
                         self.setCurrentItem(ch)
                         self.scrollToItem(ch)
                         break
-        self._loading = False
+        self._loading = was_loading
 
     def select_cross_ref(self, page_id, name, wire_uid):
         """外部（跳转后）选中跨接点节点并记住，重建时保持。"""
+        self._last_block_sel = None
         self._last_cross_sel = (page_id, name, wire_uid)
         self._select_cross_ref_item(self._last_cross_sel)
 
@@ -5346,18 +5908,14 @@ class PageTree(BranchTree):
             menu.addSeparator()
             menu.addAction("重命名页面…", rename_page)
             menu.addAction("删除页面", del_page)
-        elif data and data["type"] == "folder":
-            if data.get("kind") == "cabinet":
-                menu.addSeparator()
-                menu.addAction(i18n.tr("柜子属性…"), self.cabinet_requested.emit)
-            elif data.get("kind") == "page" and data.get("id") is not None:
-                def rename_folder():
-                    name, ok = QInputDialog.getText(self, "重命名文件夹", "名称:", text=item.text(0))
-                    if ok and name.strip():
-                        self.db.rename_folder(data["id"], name.strip())
-                        self.reload()
-                menu.addSeparator()
-                menu.addAction("重命名文件夹…", rename_folder)
+        elif data and data["type"] == "folder" and data.get("kind") == "page" and data.get("id") is not None:
+            def rename_folder():
+                name, ok = QInputDialog.getText(self, "重命名文件夹", "名称:", text=item.text(0))
+                if ok and name.strip():
+                    self.db.rename_folder(data["id"], name.strip())
+                    self.reload()
+            menu.addSeparator()
+            menu.addAction("重命名文件夹…", rename_folder)
         add_expand_collapse_actions(menu, self)
         menu.exec(self.viewport().mapToGlobal(pos))
 
@@ -5384,12 +5942,21 @@ class FindWindow(QDialog):
         self.page_tree.show_extras = False   # 只保留页面导航（不显示跨接点/跨接块汇总）
         self.page_tree.reload()
         self.preview_scene = SchematicScene(db=db)
+        self.preview_scene.set_read_only(True)
         self.preview_scene.set_mode("find")
         self.view = SchematicView(self.preview_scene)
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setProperty("schematicGrip", True)
         split.addWidget(self.page_tree)
-        split.addWidget(self.view)
+        drawing = QWidget(split)
+        drawing_layout = QVBoxLayout(drawing)
+        drawing_layout.setContentsMargins(0, 0, 0, 0)
+        drawing_layout.setSpacing(0)
+        self.wire_color_legend = WireColorLegend(columns=4, even_columns=True,
+                                                 dark=theme.CANVAS[theme.current()]["dark"], parent=drawing)
+        drawing_layout.addWidget(self.wire_color_legend)
+        drawing_layout.addWidget(self.view, 1)
+        split.addWidget(drawing)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setSizes([230, 760])
@@ -5784,7 +6351,72 @@ class FrameContentDialog(QDialog):
         return self.editor.content()
 
 
-class MainWindow(QMainWindow):
+def edit_arrow_properties(parent, item):
+    el = item.element
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(i18n.tr("箭头属性"))
+    form = QFormLayout(dlg)
+
+    color = str(el.get("line_color") or "#212121")
+    btn_color = QPushButton()
+    btn_color.setFixedHeight(24)
+
+    def paint_color():
+        btn_color.setStyleSheet(
+            "background-color: %s; border: 1px solid #888; border-radius: 3px;"
+            % _display_color(color))
+        btn_color.setText(color)
+
+    def choose_color():
+        nonlocal color
+        c = pick_color_grid(dlg, color, i18n.tr("箭头颜色"))
+        if c:
+            color = c
+            paint_color()
+
+    paint_color()
+    btn_color.clicked.connect(choose_color)
+
+    spin_size = QSpinBox()
+    spin_size.setRange(3, 80)
+    spin_size.setSuffix(" px")
+    spin_size.setValue(int(round(float(el.get("head_size") or 10))))
+
+    combo_type = _LineTypeCombo()
+    for key, label in WIRE_LINE_TYPES:
+        combo_type.addItem(label, key)
+    idx = combo_type.findData(str(el.get("line_type") or "solid"))
+    if idx >= 0:
+        combo_type.setCurrentIndex(idx)
+    spacing = _LineSpacingInput()
+    spacing.setValue(line_spacing(el.get("line_spacing")))
+    spacing.setEnabled(combo_type.currentData() != "solid")
+    combo_type.set_spacing(spacing.value())
+    combo_type.currentIndexChanged.connect(
+        lambda: spacing.setEnabled(combo_type.currentData() != "solid"))
+    spacing.valueChanged.connect(combo_type.set_spacing)
+
+    form.addRow(i18n.tr("颜色"), btn_color)
+    form.addRow(i18n.tr("大小（箭头）"), spin_size)
+    form.addRow(i18n.tr("线型"), combo_type)
+    form.addRow(i18n.tr("线型间距"), spacing)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                               | QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    form.addRow(buttons)
+    if dlg.exec() != QDialog.DialogCode.Accepted:
+        return False
+    el["line_color"] = color
+    el["head_size"] = float(spin_size.value())
+    el["line_type"] = combo_type.currentData() or "solid"
+    el["line_spacing"] = spacing.value()
+    item.prepareGeometryChange()
+    item.update()
+    return True
+
+
+class MainWindow(QMainWindow, ImageAssetLibrary):
     PARTS_PANEL_DEFAULT_WIDTH = 200
 
     def __init__(self):
@@ -5797,6 +6429,8 @@ class MainWindow(QMainWindow):
         self.part_cache = {}
         # 端子排放置队列（进入放置模式时构建，退出/切页后清空）
         self._terminal_place_state = None
+        self._placing_terminal_point = False
+        self._terminal_refresh_pending = False
         # 元件列表中被单击选中（紫色边框）的点位方块
         self._pin_arm_chip = None
         # 画布双击插头/点位 → 元件列表紫色定位（节点或点位方块）及原始颜色
@@ -5812,7 +6446,7 @@ class MainWindow(QMainWindow):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(120)
-        self._refresh_timer.timeout.connect(self.refresh_device_list)
+        self._refresh_timer.timeout.connect(self._flush_scene_refresh)
 
         self.scene = SchematicScene(self, db=self.db)
         self.view = SchematicView(self.scene)
@@ -5829,10 +6463,13 @@ class MainWindow(QMainWindow):
         self.device_list.left_margin = self._parts_icon_margin
         self.device_list.setIndentation(self._parts_indent)
         self.device_list.setHeaderLabels([i18n.tr("名称"), i18n.tr("零部件名称"),
-                                         i18n.tr("型号"), i18n.tr("插头型号"),
-                                         i18n.tr("备注")])
-        self.device_list.header().setStretchLastSection(False)
-        self.device_list.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+                                         i18n.tr("零部件型号"), i18n.tr("插头型号"),
+                                         i18n.tr("元件备注")])
+        parts_header = self.device_list.header()
+        parts_header.setStretchLastSection(False)
+        parts_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        # 只调整显示顺序，让原来保存的列宽继续对应同一列数据。
+        parts_header.moveSection(parts_header.visualIndex(4), 2)
         self.device_list.setRootIsDecorated(True)
         self.device_list.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
         self.device_list.setItemDelegate(_PartsHighlightDelegate(self.device_list))
@@ -5857,6 +6494,7 @@ class MainWindow(QMainWindow):
         self._schematic_clipboard_source = None
         self._schematic_paste_count = 0
         self._cut_schematic_parts = []
+        self._cut_schematic_wires = []
         # 主题配色（六套）与快捷键均可通过“设置”修改并持久化
         self._theme_key = theme.load_key()
         self._dark = theme.is_dark(self._theme_key)
@@ -5889,78 +6527,23 @@ class MainWindow(QMainWindow):
 
         self.device_list.startDrag = _start_drag
 
-        # 图片素材库：导入的图片随工程保存，可拖入图纸放置
-        self.asset_list = QListWidget()
-        self.asset_list.setIconSize(QSize(40, 40))
-        self.asset_list.setSpacing(2)
-        self.asset_list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
-        self.asset_list.setDragEnabled(True)
-        self.asset_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.asset_list.customContextMenuRequested.connect(self._asset_menu)
-        self.asset_list.itemDoubleClicked.connect(self._on_asset_double_clicked)
-
-        def _start_asset_drag(_supported):
-            item = self.asset_list.currentItem()
-            if item is None:
-                return
-            aid = item.data(Qt.ItemDataRole.UserRole)
-            if aid is None:
-                return
-            mime = QMimeData()
-            mime.setData(SchematicView._IMAGE_MIME, str(aid).encode())
-            drag = QDrag(self.asset_list)
-            drag.setMimeData(mime)
-            ic = item.icon()
-            if not ic.isNull():
-                drag.setPixmap(ic.pixmap(40, 40))
-            drag.exec(Qt.DropAction.CopyAction)
-
-        self.asset_list.startDrag = _start_asset_drag
-        asset_bar = QHBoxLayout()
-        asset_bar.setContentsMargins(4, 4, 4, 2)
-        b_asset_add = QToolButton()
-        b_asset_add.setText("导入图形…")
-        b_asset_add.setToolTip("从本地选择图片，加入图片素材库（随工程保存）")
-        b_asset_add.clicked.connect(lambda: self._import_image_asset())
-        b_asset_gallery = QToolButton()
-        b_asset_gallery.setText("从图库导入…")
-        b_asset_gallery.setIcon(theme.gallery_icon())
-        b_asset_gallery.setToolTip("从本地图库选择图片，加入图片素材库（与本地导入同一条链路）")
-        b_asset_gallery.clicked.connect(self._import_image_asset_from_gallery)
-        b_asset_capture = QToolButton()
-        b_asset_capture.setText("截图")
-        b_asset_capture.setToolTip("框选屏幕区域，加入图片素材库并保存到图库的“截取的图片”文件夹")
-        b_asset_capture.clicked.connect(self._capture_image_asset)
-        b_asset_del = QToolButton()
-        b_asset_del.setText("删除")
-        b_asset_del.setToolTip("删除图片素材库中选中的图片")
-        b_asset_del.clicked.connect(self._delete_selected_asset)
-        self._asset_icon_buttons = [(b_asset_add, "image"), (b_asset_gallery, "gallery"),
-                                    (b_asset_capture, "capture"), (b_asset_del, "delete")]
-        for button, kind in self._asset_icon_buttons:
-            button.setIcon(self._tool_icon(kind))
-            button.setIconSize(QSize(20, 20))
-            button.setFixedSize(28, 28)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            button.setAccessibleName(button.text())
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            asset_bar.addWidget(button)
-        asset_bar.addStretch(1)
-        asset_page = QWidget()
-        av = QVBoxLayout(asset_page)
-        av.setContentsMargins(0, 0, 0, 0)
-        av.addLayout(asset_bar)
-        av.addWidget(self.asset_list, 1)
-        asset_hint = QLabel("拖动素材到图纸即可放置，右下角手柄可调大小")
-        asset_hint.setWordWrap(True)
-        asset_hint.setContentsMargins(6, 2, 6, 4)
-        asset_hint.setStyleSheet("color:palette(mid);")
-        av.addWidget(asset_hint)
-        self.asset_page = asset_page      # 导入图片后需要切到该页签
+        self._build_image_asset_library()
 
         self.wire_nav = WireNavTree()
-        self.wire_nav.wire_activated.connect(self._find_wire_by_designation)
+        self.wire_nav.wire_edit_requested.connect(self._edit_wire_designation)
+        self.wire_nav.wire_find_requested.connect(self._find_wire_by_designation)
         self.wire_nav.wire_delete_requested.connect(self._delete_wire_designation)
+        self.wire_nav_search = QLineEdit()
+        self.wire_nav_search.setPlaceholderText(i18n.tr("搜索线号"))
+        self.wire_nav_search.setClearButtonEnabled(True)
+        self.wire_nav_search.textChanged.connect(self.wire_nav.set_filter)
+        self.wire_nav_page = QWidget()
+        wire_layout = QVBoxLayout(self.wire_nav_page)
+        wire_layout.setContentsMargins(0, 4, 0, 0)
+        wire_tools, self._wire_browse_buttons = self._tree_browse_row(
+            self.wire_nav_search, self.wire_nav, "一键展开", "一键折叠")
+        wire_layout.addLayout(wire_tools)
+        wire_layout.addWidget(self.wire_nav, 1)
 
         # 元件交叉引用：选中元件后列出它在其它图纸页的出现处，双击直接跳转
         self.xref_tree = QTreeWidget()
@@ -5977,9 +6560,9 @@ class MainWindow(QMainWindow):
 
         self.left_tabs = QTabWidget()
         self.left_tabs.addTab(self.page_tree, "图纸导航")
-        self.left_tabs.addTab(self.wire_nav, "线束导航")
+        self.left_tabs.addTab(self.wire_nav_page, "线束导航")
         self.left_tabs.addTab(self.xref_tree, "交叉引用")
-        self.left_tabs.addTab(asset_page, "图片素材库")
+        self.left_tabs.addTab(self.asset_page, "图片素材库")
         # 标签按文字宽度排布，不随左栏拉伸均分（否则每个页签都很宽、不好点）
         self.left_tabs.tabBar().setExpanding(False)
         self.left_tabs.tabBar().setUsesScrollButtons(True)
@@ -5999,7 +6582,7 @@ class MainWindow(QMainWindow):
         left_bottom.setFrameShape(QFrame.Shape.StyledPanel)
         lb = QVBoxLayout(left_bottom)
         # 标题上下留白对称，保持原有列表样式。
-        lb.setContentsMargins(4, 0, 4, 4)
+        lb.setContentsMargins(0, 0, 0, 4)
         head_w = QWidget()
         head_w.setFixedHeight(21)
         head = QHBoxLayout(head_w)
@@ -6014,28 +6597,13 @@ class MainWindow(QMainWindow):
         self.parts_search = QLineEdit()
         self.parts_search.setPlaceholderText("搜索元件、型号或备注")
         self.parts_search.setClearButtonEnabled(True)
-        lb.addWidget(self.parts_search)
-        part_tools = QHBoxLayout()
-        part_tools.setSpacing(4)
-        self.parts_scope = QComboBox()
-        self.parts_scope.setAccessibleName("元件放置状态筛选")
-        for label, scope in (("全部元件", "all"), ("当前页", "page"), ("未放置", "unplaced")):
-            self.parts_scope.addItem(label, scope)
-        part_tools.addWidget(self.parts_scope, 1)
-        self._parts_browse_buttons = {}
-        for kind, tip, slot in (
-                ("tree_expand", "展开全部元件", self.device_list.expandAll),
-                ("tree_collapse", "折叠元件列表", self.device_list.collapseAll)):
-            button = QToolButton()
-            button.setAutoRaise(True)
-            button.setIconSize(QSize(20, 20))
-            button.setIcon(self._tool_icon(kind))
-            button.setToolTip(tip)
-            button.setAccessibleName(tip)
-            button.clicked.connect(slot)
-            part_tools.addWidget(button)
-            self._parts_browse_buttons[kind] = button
+        part_tools, self._parts_browse_buttons = self._tree_browse_row(
+            self.parts_search, self.device_list, "展开全部元件", "折叠元件列表")
         lb.addLayout(part_tools)
+        self.parts_placement_filter = QComboBox(left_bottom)
+        self.parts_placement_filter.addItem(i18n.tr("全部元件"), False)
+        self.parts_placement_filter.addItem(i18n.tr("未放置"), True)
+        lb.addWidget(self.parts_placement_filter)
         self.parts_no_matches = QLabel("没有匹配的元件")
         self.parts_no_matches.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.parts_no_matches.hide()
@@ -6046,7 +6614,7 @@ class MainWindow(QMainWindow):
         self._parts_filter_timer.setInterval(120)
         self._parts_filter_timer.timeout.connect(self._apply_parts_filter)
         self.parts_search.textChanged.connect(lambda *_: self._parts_filter_timer.start())
-        self.parts_scope.currentIndexChanged.connect(self._apply_parts_filter)
+        self.parts_placement_filter.currentIndexChanged.connect(self._apply_parts_filter)
         lb.addWidget(self.device_list)
         left_bottom.setMinimumWidth(self.PARTS_PANEL_DEFAULT_WIDTH)
         self.left_split.addWidget(left_top)
@@ -6074,7 +6642,6 @@ class MainWindow(QMainWindow):
         # 布局尺寸实时保存：拖动分隔条 / 调整列宽后写入 QSettings，下次启动恢复
         self._device_cols = None
         self._device_header = None
-        self._grid_rows = []
         self._layout_saved = False
         self._restore_ui_layout()
         self.main_split.splitterMoved.connect(self._save_ui_layout)
@@ -6130,7 +6697,7 @@ class MainWindow(QMainWindow):
         self.toolbar_separator.setAllowedAreas(Qt.ToolBarArea.TopToolBarArea)
         self.toolbar_separator.setMovable(False)
         self.toolbar_separator.setFloatable(False)
-        self.toolbar_separator.setFixedHeight(2)
+        self.toolbar_separator.setFixedHeight(1)
         self.toolbar_separator.toggleViewAction().setVisible(False)
         self._restore_toolbar_state()
         # 工具栏浮动/停靠时立即记录位置；同一行内拖动在关闭软件时统一保存
@@ -6158,6 +6725,25 @@ class MainWindow(QMainWindow):
         warmup_gallery()
         # 启动进入起始页：新建工程文件，或双击打开历史工程文件
         self._after_db_change()
+
+    def _tree_browse_row(self, search, tree, expand_tip, collapse_tip):
+        row = QHBoxLayout()
+        row.setContentsMargins(4, 0, 4, 0)
+        row.setSpacing(4)
+        row.addWidget(search, 1)
+        buttons = {}
+        for kind, tip, slot in (("tree_expand", expand_tip, tree.expandAll),
+                                ("tree_collapse", collapse_tip, tree.collapseAll)):
+            button = QToolButton()
+            button.setAutoRaise(True)
+            button.setIconSize(QSize(20, 20))
+            button.setIcon(self._tool_icon(kind))
+            button.setToolTip(i18n.tr(tip))
+            button.setAccessibleName(i18n.tr(tip))
+            button.clicked.connect(slot)
+            row.addWidget(button)
+            buttons[kind] = button
+        return row, buttons
 
     # ---------- 初始页面 ----------
     def _build_welcome(self):
@@ -6611,6 +7197,7 @@ class MainWindow(QMainWindow):
     def _build_menus(self):
         self._menu_actions = []
         mb = self.menuBar()
+        mb.setObjectName("schematicMenuBar")
         m_file = mb.addMenu("文件")
         self._add(m_file, "新建工程…", self.action_new, QKeySequence.StandardKey.New)
         self._add(m_file, "打开工程…", self.action_open, QKeySequence.StandardKey.Open)
@@ -6653,7 +7240,7 @@ class MainWindow(QMainWindow):
         m_edit.addSeparator()
         self._add(m_edit, "复制线束、图形和文字", self._copy_schematic_selection,
                   QKeySequence("Ctrl+C"))
-        cut = self._add(m_edit, "剪切零部件", self._cut_schematic_selection, QKeySequence("Ctrl+X"))
+        cut = self._add(m_edit, "剪切图元", self._cut_schematic_selection, QKeySequence("Ctrl+X"))
         cut.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.view.addAction(cut)
         self._add(m_edit, "粘贴", self._paste_schematic_selection,
@@ -6761,8 +7348,15 @@ class MainWindow(QMainWindow):
 
         # 画线 / 跨接 / 查找：三个按钮同高、图标同尺寸、四角圆角一致。
         # 再次点击同一个按钮即退出该模式（浅红色表示选中）。
-        self.btn_line = self._make_mode_btn(32)
-        self.btn_line.clicked.connect(lambda: self._enter_mode("line"))
+        self._line_mode = "line"
+        self.btn_line = _MenuModeButton()
+        self.btn_line.clicked.connect(lambda: self._enter_mode(self._line_mode))
+        line_menu = QMenu(self)
+        line_menu.addAction(self._mode_icon("line", theme.wire_tool_color()), i18n.tr("正交画线"),
+                            lambda: self._select_line_mode("line"))
+        line_menu.addAction(self._mode_icon("line_diagonal", "#2e9d4c"), i18n.tr("画斜线"),
+                            lambda: self._select_line_mode("line_diagonal"))
+        self.btn_line.menu = line_menu
         tb.addWidget(self.btn_line)
         self.btn_repeat_connect = self._make_mode_btn(32)
         self.btn_repeat_connect.clicked.connect(self._enter_repeat_connect)
@@ -6832,7 +7426,8 @@ class MainWindow(QMainWindow):
         self.btn_terminal.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_terminal.setIconSize(QSize(20, 20))
         self.btn_terminal.setFixedSize(32, 28)
-        self.btn_terminal.setToolTip("端子排：点击进入端子排放置")
+        self.btn_terminal.setToolTip(i18n.tr("端子排放置"))
+        self.btn_terminal.setAccessibleName(i18n.tr("端子排放置"))
         self.btn_terminal.clicked.connect(lambda: self._enter_terminal_tool("place"))
         tb.addWidget(self.btn_terminal)
 
@@ -6842,7 +7437,8 @@ class MainWindow(QMainWindow):
         self.btn_cabinet_term.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_cabinet_term.setIconSize(QSize(20, 20))
         self.btn_cabinet_term.setFixedSize(32, 28)
-        self.btn_cabinet_term.setToolTip("电控柜端子放置：点击进入电控柜插件点位顺序放置")
+        self.btn_cabinet_term.setToolTip(i18n.tr("电柜插头放置"))
+        self.btn_cabinet_term.setAccessibleName(i18n.tr("电柜插头放置"))
         self.btn_cabinet_term.clicked.connect(
             lambda: self._enter_terminal_tool("place", kind="cabinet"))
         tb.addWidget(self.btn_cabinet_term)
@@ -7360,7 +7956,7 @@ class MainWindow(QMainWindow):
             self.scene.set_mode("branch_annot")
             self.view.setFocus()
             self.statusBar().showMessage(
-                i18n.tr("线号分支标注：点击已标线号的导线，为该段设置分支号 / 线径 / 颜色；Esc 退出"),
+                i18n.tr("线号分支标注：点击已标线号的导线，为该段设置分支号 / 线径 / 颜色"),
                 10000)
             return
         self._annot_mode = "auto" if mode == "auto" else "manual"
@@ -7374,7 +7970,7 @@ class MainWindow(QMainWindow):
             self.scene.set_mode("annotate")
             self.view.setFocus()
             self.statusBar().showMessage(
-                "手动线号标注：点击导线，为整束导线设置线号 / 线径 / 颜色；Esc 退出", 10000)
+                "手动线号标注：点击导线，为整束导线设置线号 / 线径 / 颜色", 10000)
             return
         # 自动标注：不进入画布模式，先选择范围
         if self.scene.mode in ("annotate", "branch_annot"):
@@ -7418,10 +8014,10 @@ class MainWindow(QMainWindow):
         if mode == "wire_break":
             self.statusBar().showMessage(
                 "中断点：点击导线或连接点，在该处打断（点连接点会打断其全部相连导线）；"
-                "也可先点连接点再点本按钮；Esc 退出", 12000)
+                "也可先点连接点再点本按钮", 12000)
         else:
             self.statusBar().showMessage(
-                "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）；Esc 退出", 10000)
+                "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）", 10000)
 
     def _break_junction(self, junction):
         """打断一个连接点：一次断开该点上的所有导线，一次撤销。"""
@@ -7690,6 +8286,54 @@ class MainWindow(QMainWindow):
                     out.setdefault(des, uid)
         return out
 
+    def _restore_device_branch_feeds(self, pages):
+        """修复旧版跨过普通元件端子、把父线来线一起改为子线号的记录。"""
+        from .canvas import wire_contact_group
+
+        parts = {part["id"] for part in self.db.list_project_parts()
+                 if part.get("category") and part["category"] not in BRANCH_PASS_THROUGH_CATEGORIES
+                 and part.get("kind") != "cabinet"}
+        fields = ("wire_designation", "branch_parent", "annot_width", "annot_color", "annot_prefix",
+                  "bundle_color", "bundle_color_hex", "cross_annot_inherited")
+        changed = set()
+        for page in pages:
+            devices = {str(element["uid"]) for element in page.get("elements") or []
+                       if element.get("uid") and element.get("part_id") in parts}
+            if not devices:
+                continue
+
+            def pin_key(ref):
+                if isinstance(ref, dict) and str(ref.get("el")) in devices and ref.get("pin") is not None:
+                    return str(ref["el"]), str(ref["pin"])
+                return None
+
+            paths = self._branch_paths(page.get("wires") or [])
+            marked = {(key, wire["wire_designation"], wire["branch_parent"])
+                      for wire, _ in paths if wire.get("annot_marks") and wire.get("wire_designation")
+                      and wire.get("branch_parent") and not wire.get("aux_base")
+                      for end in ("a", "b") if (key := pin_key(wire.get(end))) is not None}
+            repairs = []
+            for wire, path in paths:
+                parent = wire.get("branch_parent")
+                if (not parent or len(path) < 2 or wire.get("annot_marks") or wire.get("aux_base")
+                        or wire.get("locked") or wire.get("cross_ref") or wire.get("cross_annot_inherited")):
+                    continue
+                for end, opposite in (("a", path[-1]), ("b", path[0])):
+                    if (pin_key(wire.get(end)), wire.get("wire_designation"), parent) not in marked:
+                        continue
+                    group = wire_contact_group(wire, opposite, paths)
+                    source = next((other for other, _ in group if other.get("wire_designation") == parent), None)
+                    if source is not None:
+                        repairs.append((wire, {key: source[key] for key in fields if key in source}))
+                        break
+            for wire, values in repairs:
+                for field in fields:
+                    wire.pop(field, None)
+                wire.pop("branch_child_end", None)
+                wire.update(values)
+                changed.add(page["id"])
+        return changed
+
     def _repair_empty_wire_labels(self):
         """旧工程线标修复：空壳补线号；已有线标补颜色/线径。
 
@@ -7700,7 +8344,10 @@ class MainWindow(QMainWindow):
         返回 (补全线号处数, 清理空壳处数, 补全颜色/线径处数)。
         """
         fixed = cleaned = styled = 0
-        for page in self.db.list_pages():
+        pages = self.db.list_pages()
+        changed_pages = self._restore_device_branch_feeds(pages)
+        changed_pages.update(self._reconcile_wire_widths(pages))
+        for page in pages:
             wires = page.get("wires") or []
             changed = False
             for group in wire_bundles(wires):
@@ -7709,13 +8356,16 @@ class MainWindow(QMainWindow):
                            if str(w.get("wire_designation") or "").strip()}
                 bundle_color = ""
                 bundle_width = None
+                widths = {}
                 for w in group:
                     c = str(w.get("annot_color") or "").strip()
                     if c and not bundle_color:
                         bundle_color = c
                     wv = w.get("annot_width")
-                    if bundle_width in (None, "") and wv not in (None, ""):
-                        bundle_width = wv
+                    if wv not in (None, ""):
+                        widths.setdefault(str(w.get("wire_designation") or "").strip(), wv)
+                        if bundle_width is None:
+                            bundle_width = wv
                 for w in group:
                     des = str(w.get("wire_designation") or "").strip()
                     marks = w.get("annot_marks")
@@ -7748,14 +8398,18 @@ class MainWindow(QMainWindow):
                         w["annot_color"] = bundle_color or "白色"
                         filled = True
                     if w.get("annot_width") in (None, ""):
-                        w["annot_width"] = (bundle_width if bundle_width not in (None, "")
-                                            else annotation_default_width())
+                        width = widths.get(des) if des else bundle_width
+                        w["annot_width"] = width if width is not None else ANNOT_DEFAULT_WIDTH
                         filled = True
                     if filled:
                         styled += 1
                         changed = True
             if changed:
-                self.db.set_page_wires(page["id"], wires)
+                changed_pages.add(page["id"])
+        changed_pages.update(self._reconcile_wire_widths(pages))
+        if changed_pages:
+            self.db.set_pages_wires({page["id"]: page["wires"] for page in pages
+                                     if page["id"] in changed_pages})
         return fixed, cleaned, styled
 
     def _wire_glue_pick(self, wire_item):
@@ -7839,7 +8493,7 @@ class MainWindow(QMainWindow):
             self.view.setFocus()
 
     def _terminal_parts(self, category="terminal"):
-        """工程内可用的端子排 / 电控柜零部件：[{"id","name","count"}]。"""
+        """列出工程内可供放置的端子排及其所属柜子。"""
         out = []
         for p in self.db.list_project_parts():
             try:
@@ -7865,7 +8519,8 @@ class MainWindow(QMainWindow):
                 count = len(indices) or int(p.get("quantity") or len(conns))
             except (TypeError, ValueError):
                 count = len(conns)
-            out.append({"id": p["id"], "name": p.get("name") or "", "count": count})
+            out.append({"id": p["id"], "name": p.get("name") or "", "count": count,
+                        "cabinet_id": p.get("cabinet_id"), "remark": p.get("remark") or ""})
         return out
 
     def _selected_tree_part_id(self):
@@ -7884,12 +8539,13 @@ class MainWindow(QMainWindow):
         """默认选中的端子排：优先当前树节点，否则第一项。"""
         sel = self._selected_tree_part_id()
         ids = [p["id"] for p in parts]
-        return sel if sel in ids else (ids[0] if ids else None)
+        return next((key for key in ids if (key[0] if isinstance(key, tuple) else key) == sel),
+                    ids[0] if ids else None)
 
     PLACE_TOOL_INFO = {
-        "terminal": {"title": "端子排放置", "label": "端子排", "unit": "个端子",
+        "terminal": {"title": "端子排放置",
                      "empty": "请先在元件列表中新建端子排。"},
-        "cabinet": {"title": "电控柜端子放置", "label": "插头", "unit": "个点位",
+        "cabinet": {"title": "电柜插头放置",
                     "empty": "请先在元件列表中新建带插头的电控柜。"},
         "pin": {"title": "点位放置", "label": "点位", "unit": "个点位", "empty": ""},
     }
@@ -7911,14 +8567,11 @@ class MainWindow(QMainWindow):
                 pins = conn.get("pins") or []
                 if not pins:
                     continue
-                plug_title = str(conn.get("plug_no") or conn.get("id"))
+                plug_title = str(conn.get("plug_no") or conn.get("model") or conn.get("id"))
                 out.append({
                     "id": (p["id"], conn.get("id")),
-                    "name": i18n.trf("{cab} · 插头 {plug}",
-                                     cab=p.get('name') or i18n.tr("柜子"),
-                                     plug=plug_title),
-                    "count": len(pins),
-                    "connector_id": conn.get("id"),
+                    "name": plug_title,
+                    "cabinet_id": p.get("cabinet_id"),
                 })
         return out
 
@@ -7940,15 +8593,21 @@ class MainWindow(QMainWindow):
         parts = self._cabinet_plug_parts() if kind == "cabinet" \
             else self._terminal_parts(kind)
         if not parts:
-            QMessageBox.information(self, info["title"], info["empty"])
+            QMessageBox.information(self, i18n.tr(info["title"]), i18n.tr(info["empty"]))
             return
-        hint = None
-        if kind == "cabinet":
-            hint = ("按插头 / 引脚顺序依次放置未使用的点位；\n"
-                    "每次点击图纸放置一个点位，Esc 退出放置模式。")
-        dlg = TerminalPlaceDialog(parts, self._terminal_default_part(parts), self,
-                                  title=info["title"], label=info["label"],
-                                  unit=info["unit"], hint=hint)
+        cabinets = self.db.list_cabinets()
+        cabinet_ids = [cabinet["id"] for cabinet in cabinets]
+        nav_item = self.page_tree.currentItem()
+        nav_data = (nav_item.data(0, Qt.ItemDataRole.UserRole) or {}) if nav_item else {}
+        cabinet_id = None
+        if self.center_stack.currentWidget() is self.view and nav_data.get("type") == "page":
+            cabinet_id = self._page_cabinet_id(self.db.get_page(nav_data["id"]))
+        if cabinet_id not in cabinet_ids:
+            cabinet_id = cabinet_ids[0] if cabinet_ids else None
+        default_id = self._terminal_default_part(
+            [part for part in parts if part.get("cabinet_id") == cabinet_id])
+        dlg = TerminalPlaceDialog(parts, cabinets, default_id, self,
+                                  kind=kind, title=info["title"], default_cabinet_id=cabinet_id)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         part_id = dlg.part_id()
@@ -7995,7 +8654,7 @@ class MainWindow(QMainWindow):
         self.scene.set_terminal_hint(
             i18n.trf("下一个：{hint}", hint=self._terminal_next_hint()))
         self.statusBar().showMessage(i18n.trf(
-            "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置，Esc 退出",
+            "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置",
             title=i18n.tr(info['title']), name=part.get('name') or '',
             remaining=len(candidates)), 0)
         self.view.setFocus()
@@ -8053,7 +8712,7 @@ class MainWindow(QMainWindow):
         self.scene.set_mode("terminal_place")
         self.scene.set_terminal_hint(i18n.trf("下一个：{hint}", hint=label))
         self.statusBar().showMessage(
-            i18n.trf("已选点位 “{label}”：点击图纸放置；Esc 取消", label=label), 0)
+            i18n.trf("已选点位 “{label}”：点击图纸放置", label=label), 0)
         self.view.setFocus()
 
     def _terminal_next_hint(self):
@@ -8082,11 +8741,8 @@ class MainWindow(QMainWindow):
         part_id = state["part_id"]
         queue = state["queue"]
 
-        def _placed_now():
-            return {(cid, pin) for (pid0, cid, pin) in self._placed_keys_all()
-                    if pid0 == part_id}
-
-        placed = _placed_now()
+        placed = {(cid, pin) for (pid0, cid, pin) in self._placed_keys_all()
+                  if pid0 == part_id}
         while (state["index"] < len(queue)
                and (queue[state["index"]]["connector_id"],
                     queue[state["index"]]["pin_id"]) in placed):
@@ -8100,23 +8756,26 @@ class MainWindow(QMainWindow):
         part = dict(state["part"])
         part["connector_id"] = entry["connector_id"]
         # 去重被拒绝（返回 None）也继续下一个候选，避免卡住
-        self.scene.place_device(part, state["device"], pos,
-                                pins_subset=[entry["pin_id"]])
+        self._placing_terminal_point = True
+        try:
+            self.scene.place_device(part, state["device"], pos,
+                                    pins_subset=[entry["pin_id"]])
+        finally:
+            self._placing_terminal_point = False
         state["index"] += 1
-        placed = _placed_now()
-        remaining = sum(1 for q in queue[state["index"]:]
-                        if (q["connector_id"], q["pin_id"]) not in placed)
-        if remaining <= 0:
+        remaining = [q for q in queue[state["index"]:]
+                     if (q["connector_id"], q["pin_id"]) not in placed]
+        if not remaining:
             if kind != "pin":
                 QMessageBox.information(self, info["title"], "该零部件的全部点位已放置完成。")
             self._leave_terminal_place()
             return
         self.scene.set_terminal_hint(
-            i18n.trf("下一个：{hint}", hint=self._terminal_next_hint()))
+            i18n.trf("下一个：{hint}", hint=str(remaining[0]["label"])))
         self.statusBar().showMessage(i18n.trf(
-            "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置，Esc 退出",
+            "{title}：已选 “{name}”，剩余 {remaining} 个点位；点击图纸放置",
             title=i18n.tr(info['title']), name=state['part'].get('name') or '',
-            remaining=remaining), 0)
+            remaining=len(remaining)), 0)
 
     def _paint_mode_btn(self, btn, active):
         theme.style_toolbar_button(btn, active=active,
@@ -8156,7 +8815,9 @@ class MainWindow(QMainWindow):
         annot_col = "#2059a6" if annot_on else theme.icon_accent("#2059a6", "#88baff")
         terminal_col = theme.tool_icon_color(terminal_active)
         cabinet_col = theme.tool_icon_color(cabinet_term_active)
-        self.btn_line.setIcon(self._mode_icon("line", line_col))
+        if self._line_mode == "line_diagonal":
+            line_col = theme.icon_accent("#2e9d4c", "#69d486")
+        self.btn_line.setIcon(self._mode_icon(self._line_mode, line_col))
         self.btn_cross.setChecked(cross_active)
         self._sync_cross_icon()
         self.btn_annot.setIcon(
@@ -8200,7 +8861,7 @@ class MainWindow(QMainWindow):
             "QFrame#schematicExportGroup{border:1px solid #b8c0cc;"
             "border-radius:3px;background:transparent;}")
         row = QHBoxLayout(group)
-        row.setContentsMargins(3, 1, 3, 1)
+        row.setContentsMargins(3, 0, 3, 0)
         row.setSpacing(2)
         for label, tip, export in (
                 ("PDF", "导出原理图 PDF", self.action_export_pdf),
@@ -8379,68 +9040,9 @@ class MainWindow(QMainWindow):
 
     def _edit_arrow(self, item):
         """箭头属性对话框：颜色、箭头大小、线型；确认后写入图元并保存。"""
-        el = item.element
-        dlg = QDialog(self)
-        dlg.setWindowTitle(i18n.tr("箭头属性"))
-        form = QFormLayout(dlg)
-
-        color = str(el.get("line_color") or "#212121")
-        btn_color = QPushButton()
-        btn_color.setFixedHeight(24)
-
-        def paint_color():
-            btn_color.setStyleSheet(
-                "background-color: %s; border: 1px solid #888; border-radius: 3px;"
-                % _display_color(color))
-            btn_color.setText(color)
-
-        def choose_color():
-            nonlocal color
-            c = pick_color_grid(dlg, color, i18n.tr("箭头颜色"))
-            if c:
-                color = c
-                paint_color()
-
-        paint_color()
-        btn_color.clicked.connect(choose_color)
-
-        spin_size = QSpinBox()
-        spin_size.setRange(3, 80)
-        spin_size.setSuffix(" px")
-        spin_size.setValue(int(round(float(el.get("head_size") or 10))))
-
-        combo_type = _LineTypeCombo()
-        for key, label in WIRE_LINE_TYPES:
-            combo_type.addItem(label, key)
-        idx = combo_type.findData(str(el.get("line_type") or "solid"))
-        if idx >= 0:
-            combo_type.setCurrentIndex(idx)
-        spacing = _LineSpacingInput()
-        spacing.setValue(line_spacing(el.get("line_spacing")))
-        spacing.setEnabled(combo_type.currentData() != "solid")
-        combo_type.set_spacing(spacing.value())
-        combo_type.currentIndexChanged.connect(
-            lambda: spacing.setEnabled(combo_type.currentData() != "solid"))
-        spacing.valueChanged.connect(combo_type.set_spacing)
-
-        form.addRow(i18n.tr("颜色"), btn_color)
-        form.addRow(i18n.tr("大小（箭头）"), spin_size)
-        form.addRow(i18n.tr("线型"), combo_type)
-        form.addRow(i18n.tr("线型间距"), spacing)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
         before = self.scene.page_state()
-        el["line_color"] = color
-        el["head_size"] = float(spin_size.value())
-        el["line_type"] = combo_type.currentData() or "solid"
-        el["line_spacing"] = spacing.value()
-        item.prepareGeometryChange()
-        item.update()
+        if not edit_arrow_properties(self, item):
+            return
         self.scene.mark_dirty()
         self.scene.push_page_undo(before, i18n.tr("修改箭头属性"))
         self._save_current_page()
@@ -8604,7 +9206,6 @@ class MainWindow(QMainWindow):
     def _connect(self):
         self.page_tree.page_selected.connect(self._switch_page)
         self.page_tree.page_frame_edit_requested.connect(self._edit_page_frame_content_for)
-        self.page_tree.cabinet_requested.connect(self.action_cabinets)
         self.page_tree.cross_ref_jump.connect(self._jump_to_cross_ref)
         self.page_tree.cross_block_jump.connect(self._jump_to_cross_block)
         # 图纸导航顶部「封面」：选中即显示项目封面，双击/右键编辑项目信息
@@ -8613,7 +9214,7 @@ class MainWindow(QMainWindow):
         self.scene.mode_changed.connect(self._on_scene_mode_changed)
         self.scene.wire_found.connect(self._on_wire_found)
         # 元件结构变化（放置/删除/撤销）→ 立即刷新元件列表，点位图标实时变红/变绿
-        self.scene.elements_changed.connect(self.refresh_device_list)
+        self.scene.elements_changed.connect(self._on_scene_elements_changed)
         # 元件/导线变化（含删除线束）→ 线束导航同步重建，避免删除后导航仍残留旧线束
         self.scene.elements_changed.connect(self._mark_wire_nav_dirty)
         # 双击柜内/柜外分界线 → 打开编辑对话框调整位置
@@ -8621,10 +9222,12 @@ class MainWindow(QMainWindow):
             lambda d: self._edit_divider(d.get("id")) if d.get("id") else None)
         # 双击图框（含右下角图纸名称）→ 只改当前页的图框内容
         self.scene.frame_edit_requested.connect(self._edit_page_frame_content)
-        self.scene.page_changed.connect(lambda: self._refresh_timer.start())
+        self.scene.page_changed.connect(
+            lambda: self._refresh_timer.start(250 if self._placing_terminal_point else 120))
         # 导线增删改 / 跨接点变化都会 mark_dirty：线束导航索引实时重建
         self.scene.page_changed.connect(self._mark_wire_nav_dirty)
         self.scene.cross_block_edit.connect(self._edit_cross_block)
+        self.scene.cross_table_settings_requested.connect(lambda: self.action_settings("跨接块点位备注表"))
         self.scene.cross_point_edit.connect(self._edit_cross_point)
         self.scene.text_note_edit.connect(self._edit_text_note)
         self.device_list.itemDoubleClicked.connect(self._on_device_double_click)
@@ -8668,8 +9271,8 @@ class MainWindow(QMainWindow):
         self.scene.xref_note_edit.connect(self._edit_xref_note)
         self.scene.xref_note_activate.connect(self._goto_xref_target)
         self.scene.xref_note_menu.connect(self._xref_note_context_menu)
+        self.scene.device_remark_changed.connect(self._save_current_page)
         self.scene.cross_ref_provider = self._cross_ref_label_for_item
-        self.scene.elements_changed.connect(self._on_elements_changed_xref)
         # 选中导线 / 图形时线型下拉跟随其线型，取消选中恢复默认线型
         self.scene.selectionChanged.connect(self._sync_line_type_from_selection)
         self.scene.shape_edit.connect(self._on_shape_edit)
@@ -8742,7 +9345,14 @@ class MainWindow(QMainWindow):
     def _collect_cross_ref(self):
         parts = {p["id"]: p for p in self.db.list_project_parts()}
         pages = self._all_pages_with_current()
-        occs = collect_occurrences(pages, parts, context_fn=self.db.get_part_context)
+        contexts = {}
+
+        def part_context(part_id):
+            if part_id not in contexts:
+                contexts[part_id] = self.db.get_part_context(part_id)
+            return contexts[part_id]
+
+        occs = collect_occurrences(pages, parts, context_fn=part_context)
         index = build_cross_ref_index(occs)
         # 单体元件不做交叉引用：不能作为目标，也不显示其它出现处
         by_uid = {o.get("uid"): o for o in occs if cross_ref_token(o)}
@@ -8759,6 +9369,23 @@ class MainWindow(QMainWindow):
     def _on_elements_changed_xref(self):
         self._refresh_cross_ref_index()
         self._refresh_cross_ref_panel()
+
+    def _on_scene_elements_changed(self):
+        if self._placing_terminal_point:
+            self._terminal_refresh_pending = True
+            self._refresh_timer.start(250)
+            return
+        self._refresh_timer.stop()
+        self._flush_scene_refresh(elements_changed=True)
+
+    def _flush_scene_refresh(self, *, elements_changed=False):
+        terminal_refresh = self._terminal_refresh_pending
+        self._terminal_refresh_pending = False
+        self.refresh_device_list()
+        if elements_changed or terminal_refresh:
+            self._on_elements_changed_xref()
+        if terminal_refresh:
+            self._mark_wire_nav_dirty()
 
     def _cross_ref_label_for_item(self, item):
         occ = getattr(self, "_cross_by_uid", {}).get(item.element.get("uid"))
@@ -8836,8 +9463,7 @@ class MainWindow(QMainWindow):
         """跨接按钮：仅按当前子模式（跨接点/跨接块）刷新单一图标，不涉及备注模式。"""
         kind = self._cross_icon_kind()
         active = self.btn_cross.isChecked()
-        col = theme.tool_icon_color(active) if kind == "crossblock" else (
-            "#a45300" if active else theme.icon_accent("#b86408", "#ffc171"))
+        col = "#a45300" if active else theme.cross_icon_accent()
         self.btn_cross.setIcon(self._mode_icon(kind, col))
         self.btn_cross.setToolTip(
             i18n.tr("跨接：点击切换跨接模式；点右侧小三角选择跨接点 / 跨接块"))
@@ -9276,8 +9902,18 @@ class MainWindow(QMainWindow):
         if op == "page_snapshot":
             # 整页快照：撤销 = 恢复 before，重做 = 恢复 after
             # （覆盖删除/移动/旋转/镜像/属性编辑等全部画图指令）
-            data = rec["after"] if reverse else rec["before"]
+            direction = "after" if reverse else "before"
+            data = rec[direction]
             pid = data.get("page_id")
+            related_pages = rec.get("related_pages")
+            if related_pages is not None:
+                if (self.current_page_id != pid
+                        and all(page["page_id"] != self.current_page_id for page in related_pages)):
+                    self._save_current_page()
+                for page in related_pages:
+                    snapshot = page[direction]
+                    self.db.set_page_elements(page["page_id"], snapshot["elements"])
+                    self.db.set_page_wires(page["page_id"], snapshot["wires"])
             if pid is None or pid == self.current_page_id:
                 self.scene.load_elements(deepcopy(data.get("elements", [])), self._resolve_part,
                                          deepcopy(data.get("wires", [])))
@@ -9289,7 +9925,7 @@ class MainWindow(QMainWindow):
             else:
                 self.db.set_page_elements(pid, data.get("elements", []))
                 self.db.set_page_wires(pid, data.get("wires", []))
-                self._switch_page(pid)
+                self._switch_page(pid, save_current=related_pages is None)
                 self.scene.select_uids(data.get("selected"))
             return
         if op == "part_update":
@@ -9302,9 +9938,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, i18n.tr("无法撤销"), str(exc))
                     return
                 self.part_cache.pop(part_id, None)
-                self.refresh_device_list()
-                if self.current_page_id is not None:
-                    self._switch_page(self.current_page_id)
+                self._refresh_part_views()
             return
         if op == "wire_annotate":
             pages = rec.get("pages")
@@ -9314,6 +9948,8 @@ class MainWindow(QMainWindow):
                     pid = p.get("page_id")
                     if pid == self.current_page_id:
                         self.scene.restore_wires(data)
+                        if p.get("selected") is not None:
+                            self.scene.select_uids(p["selected"])
                         self.refresh_device_list()
                     else:
                         self.db.set_page_wires(pid, data)
@@ -9409,7 +10045,17 @@ class MainWindow(QMainWindow):
 
     # ---------- 工程生命周期 ----------
     def _after_db_change(self):
+        self._refresh_timer.stop()
+        self._terminal_refresh_pending = False
+        self._parts_filter_timer.stop()
+        with QSignalBlocker(self.parts_search):
+            self.parts_search.clear()
+        self._parts_browse_expanded = None
+        self.device_list.clear()
+        self.wire_nav_search.clear()
+        self.wire_nav.rebuild({})
         self._cut_schematic_parts = []
+        self._cut_schematic_wires = []
         self.scene.drawing_languages = drawing_languages.for_project(self.db)
         # 打开/新建工程时关闭查找窗口（它绑定的是旧数据库）
         if self._find_win is not None:
@@ -9490,6 +10136,9 @@ class MainWindow(QMainWindow):
 
     # ---------- 页面切换与保存 ----------
     def _switch_page(self, page_id, *, save_current=True):
+        self._refresh_timer.stop()
+        self._terminal_refresh_pending = False
+        self.page_tree.select_page(page_id)
         if self._archive_view is not None:
             # 从读档视图切页：退出只读，且读档内容绝不写回实时图纸
             self._exit_archive_view(reload_page=False)
@@ -9516,7 +10165,6 @@ class MainWindow(QMainWindow):
         self._reload_dividers()
         self.refresh_device_list()
         self._refresh_cross_ref_tree()
-        self.page_tree.current_page_id = page_id
         if self._find_win is not None:
             self._find_win.sync_page(page_id)
         self._refresh_cross_ref_index()
@@ -9541,8 +10189,8 @@ class MainWindow(QMainWindow):
 
     # ---------- 线束导航 ----------
     def _on_left_tab_changed(self, index):
-        """切到“线束导航”页签时按最新线号重建。"""
-        if self.left_tabs.widget(index) is getattr(self, "wire_nav", None):
+        """只有线号数据有变化时才重建导航。"""
+        if self._wire_nav_dirty and self.left_tabs.widget(index) is self.wire_nav_page:
             self._refresh_wire_nav()
 
     def _wire_number_index(self):
@@ -9612,11 +10260,89 @@ class MainWindow(QMainWindow):
                       "prefix": info.get("prefix") or ""}
                 for des, info in index.items()}
 
+    def _edit_wire_designation(self, designation):
+        if self._archive_view is not None:
+            return
+        matches = [wire for page in self._all_pages_with_current() for wire in page.get("wires") or []
+                   if isinstance(wire, dict) and not wire.get("aux_base")
+                   and str(wire.get("wire_designation") or "").strip() == designation]
+        if not matches:
+            QMessageBox.information(self, i18n.tr("线束导航"),
+                                    i18n.trf("未找到线号 {des}", des=designation))
+            return
+        source = max(matches, key=lambda wire: (bool(wire.get("annot_marks")),
+                                                wire.get("annot_width") is not None))
+        color = source.get("annot_color") or source.get("bundle_color") or ""
+        dlg = WireNavEditDialog(designation, source.get("annot_width"), self._designation_conflicts,
+                                self, color=color)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._update_wire_designation(designation, dlg.designation,
+                                      width_changed=dlg.width_changed, width=dlg.width,
+                                      color_changed=dlg.color_changed, color=dlg.color)
+
+    def _update_wire_designation(self, designation, new_designation, *, width_changed, width,
+                                 color_changed, color, local_wire=None, local_style=None):
+        renamed = new_designation != designation
+        if not renamed and not (width_changed or color_changed or local_style):
+            return
+        changes = []
+        current_updates = {}
+        for page in self._all_pages_with_current():
+            before = page.get("wires") or []
+            after = []
+            for original in before:
+                wire = original
+                if isinstance(wire, dict) and not wire.get("aux_base"):
+                    if str(wire.get("wire_designation") or "").strip() == designation:
+                        wire = dict(wire)
+                        if renamed:
+                            wire["wire_designation"] = new_designation
+                            if not new_designation.startswith(str(wire.get("annot_prefix") or "")):
+                                wire.pop("annot_prefix", None)
+                        if width_changed:
+                            if width is None:
+                                wire.pop("annot_width", None)
+                            else:
+                                wire["annot_width"] = width
+                        if color_changed:
+                            for field, value in (("annot_color", color), ("bundle_color", color),
+                                                 ("bundle_color_hex", wire_color_hex(color))):
+                                if value:
+                                    wire[field] = value
+                                else:
+                                    wire.pop(field, None)
+                    if renamed and wire.get("branch_parent") == designation:
+                        wire = {**wire, "branch_parent": new_designation}
+                    if local_style and original is local_wire:
+                        wire = {**wire, **local_style}
+                after.append(wire)
+                if wire != original and page["id"] == self.current_page_id:
+                    current_updates[wire.get("uid")] = wire
+            if before != after:
+                changes.append({"page_id": page["id"], "before": deepcopy(before),
+                                "after": deepcopy(after)})
+        if not changes:
+            return
+        self.db.set_pages_wires({page["page_id"]: page["after"] for page in changes})
+        if current_updates:
+            for item in self.scene.items():
+                if isinstance(item, WireItem) and item.wire.get("uid") in current_updates:
+                    updated = current_updates[item.wire["uid"]]
+                    item.wire.clear()
+                    item.wire.update(updated)
+                    item.refresh()
+            self.scene.mark_dirty()
+        else:
+            self._mark_wire_nav_dirty()
+        if color_changed and color:
+            add_wire_color_text(color)
+        self._push_undo({"op": "wire_annotate", "label": "修改线号、线径和颜色", "pages": changes})
+
     def _delete_wire_designation(self, designation):
         if self._archive_view is not None:
             return
         from copy import deepcopy
-        from .canvas import clear_wire_designation
 
         pages = self._all_pages_with_current()
         names = {designation} if isinstance(designation, str) else set(designation)
@@ -9671,11 +10397,14 @@ class MainWindow(QMainWindow):
                     self.db.set_page_wires(change["page_id"], change["after"])
             self._save_current_page()
             rows = []
-            for page in self._all_pages_with_current():
+            pages = self._all_pages_with_current()
+            blocks = cross_blocks_by_uid(pages)
+            for page in pages:
                 highlighted = self._find_highlight.get(page["id"], set())
                 if highlighted:
                     rows.extend({"page_id": page["id"], "wire_uid": wire["uid"],
-                                 "wire": wire, "points": path}
+                                 "wire": wire, "points": path,
+                                 "cross_names": self._cross_wire_names(wire, blocks)}
                                 for wire, path in self._branch_paths(page.get("wires") or [])
                                 if wire.get("uid") in highlighted)
             self._find_branch_highlight = self._branch_find_continuations(rows)
@@ -9692,9 +10421,11 @@ class MainWindow(QMainWindow):
     def _mark_wire_nav_dirty(self):
         """线号可能变化：标记待重建；页签正在显示则立即刷新。"""
         self._wire_nav_dirty = True
+        if self._placing_terminal_point:
+            return
         if (getattr(self, "wire_nav", None) is not None
                 and getattr(self, "left_tabs", None) is not None
-                and self.left_tabs.currentWidget() is self.wire_nav):
+                and self.left_tabs.currentWidget() is self.wire_nav_page):
             self._refresh_wire_nav()
 
     def _wire_prefixes(self):
@@ -9928,7 +10659,7 @@ class MainWindow(QMainWindow):
         self._exit_archive_view(reload_page=False)
         self._switch_page(page_id)
         self.statusBar().showMessage(
-            "已用正式版图纸覆盖当前图纸；如需恢复，请点击撤销（Ctrl+Z）。", 10000)
+            "已用正式版图纸覆盖当前图纸；如需恢复，请点击撤销。", 10000)
 
     # ---------- 分界线（柜内 / 柜外） ----------
     def _reload_dividers(self):
@@ -9941,7 +10672,7 @@ class MainWindow(QMainWindow):
         """连线时自动分配内部网络编号（"电位"不暴露给用户，仅用于并线分组）。"""
         return self.db.create_net("", self.current_page_id)
 
-    def _cross_name_groups(self, *, exclude_block=None):
+    def _cross_name_groups(self):
         names = set()
         blocks = []
         for page in self.db.list_pages():
@@ -9951,7 +10682,7 @@ class MainWindow(QMainWindow):
                 wires, elements = page.get("wires") or [], page.get("elements") or []
             names.update(wire["cross_ref"] for wire in wires if wire.get("cross_ref"))
             for element in elements:
-                if element.get("type") != "cross_block" or element.get("uid") == exclude_block:
+                if element.get("type") != "cross_block":
                     continue
                 block_name = element.get("name") or "跨接块"
                 refs = element.get("pin_refs")
@@ -9959,16 +10690,6 @@ class MainWindow(QMainWindow):
                 keys = [f"P{i + 1}" for i in range(int(element.get("points") or 2))]
                 blocks.append((block_name, page["name"], [(key, refs.get(key)) for key in keys]))
         return sorted(names, key=lambda name: (name.casefold(), name)), blocks
-
-    def _cross_name_choices(self, *, exclude_block=None):
-        points, blocks = self._cross_name_groups(exclude_block=exclude_block)
-        names = set(points)
-        for name, _, pins in blocks:
-            for key, custom in pins:
-                names.add(f"{name}.{custom or key}")
-                if custom:
-                    names.add(custom)
-        return sorted(names, key=lambda name: (name.casefold(), name))
 
     def _on_cross_ref_clicked(self, wire_item, pos):
         """跨接模式下点击导线任意点：选择/输入连接名，在点击处生成跨接点标记。"""
@@ -10028,7 +10749,8 @@ class MainWindow(QMainWindow):
         """Copy the annotation at each cross-page contact without merging its branches."""
         from .canvas import wire_contact_group, wire_rays_at
 
-        groups = {}
+        groups, block_groups = {}, {}
+        blocks = cross_blocks_by_uid(pages)
         ancestry = {}
         paths_by_page = {}
         changed = set()
@@ -10114,14 +10836,18 @@ class MainWindow(QMainWindow):
                 name = wire.get("cross_ref")
                 if name:
                     groups.setdefault(name, []).append((page["id"], wire))
+                if not wire.get("aux_base"):
+                    for block_pin in cross_block_wire_names(wire, blocks):
+                        block_groups.setdefault(block_pin, []).append((pid, wire))
         fields = ("wire_designation", "branch_parent", "annot_width", "annot_color", "annot_prefix")
-        for name, group in groups.items():
+
+        def sync_group(name, group, *, block=False):
             if len({pid for pid, _ in group}) < 2:
-                continue
+                return False
             sources = [wire for _, wire in group if wire.get("wire_designation")
                        and wire.get("cross_annot_inherited") != name]
             if not sources:
-                continue
+                return False
             names = {wire["wire_designation"] for wire in sources}
             leaves = set(names)
             for designation in names:
@@ -10132,12 +10858,17 @@ class MainWindow(QMainWindow):
                     seen.add(parent)
                     parent = ancestry.get(parent)
             if len(leaves) != 1:
-                continue
+                return False
             designation = next(iter(leaves))
             source = max((wire for wire in sources if wire["wire_designation"] == designation),
                          key=lambda wire: (bool(wire.get("annot_marks")),
                                            wire.get("annot_width") is not None))
+            if block and not source.get("branch_parent"):
+                return False
+            updated = False
+
             def inherit(pid, wire):
+                nonlocal updated
                 before = tuple(wire.get(field) for field in fields)
                 for field in fields:
                     if field in source:
@@ -10145,6 +10876,7 @@ class MainWindow(QMainWindow):
                     else:
                         wire.pop(field, None)
                 if before != tuple(wire.get(field) for field in fields):
+                    updated = True
                     wire["cross_annot_inherited"] = name
                     changed.add(pid)
                     if source.get("branch_parent") and (wire.get("a") or wire.get("b")):
@@ -10157,8 +10889,21 @@ class MainWindow(QMainWindow):
             while ancestor and ancestor not in compatible:
                 compatible.add(ancestor)
                 ancestor = ancestry.get(ancestor)
+            ancestors = compatible - {"", None, designation}
+            if (ancestry.get(source.get("branch_parent"))
+                    and any(wire.get("branch_parent") and wire.get("wire_designation") in ancestors
+                            for wire in sources)):
+                # 已有的上一级支路线号锚定了这个跨页接点，子子线号不能反向覆盖它。
+                return False
+
+            def compatible_wire(wire):
+                return (wire.get("wire_designation") in compatible
+                        or (block and wire.get("cross_annot_inherited") == name))
+
             for pid, wire in group:
                 if wire is source or wire.get("locked"):
+                    continue
+                if block and (pid in source_pages or not compatible_wire(wire)):
                     continue
                 inherit(pid, wire)
                 if pid in source_pages or not source.get("branch_parent"):
@@ -10177,26 +10922,87 @@ class MainWindow(QMainWindow):
                         point = QPointF(x, y)
                         if not wire_rays_at(path, point):
                             continue
-                        for other, _ in wire_contact_group(current, point, paths):
+                        group_at_point = wire_contact_group(current, point, paths)
+                        parent_rays = {ray for record, rays in group_at_point
+                                       if block and record.get("wire_designation") in ancestors
+                                       for ray in rays}
+                        trunk_axes = {axis for axis, sign in parent_rays if (axis, -sign) in parent_rays}
+                        for other, directions in group_at_point:
                             if id(other) in seen or other.get("locked"):
                                 continue
-                            if other.get("wire_designation") not in compatible:
+                            if not compatible_wire(other):
+                                continue
+                            if (other.get("wire_designation") in ancestors
+                                    and any(axis in trunk_axes for axis, _ in directions)):
                                 continue
                             seen.add(id(other))
                             inherit(pid, other)
                             pending.append(other)
+            return updated
+
+        for name, group in groups.items():
+            sync_group(name, group)
+        # A receiving wire can continue through a second cross-block pin.
+        # Repeat only while a block group has passed on a new annotation.
+        for _ in block_groups:
+            updated = False
+            for name, group in block_groups.items():
+                updated |= sync_group(name, group, block=True)
+            if not updated:
+                break
         return changed
 
-    def _sync_cross_annotations(self):
+    @staticmethod
+    def _reconcile_wire_widths(pages, preferred=None):
+        """同一线号使用同一线径；优先本次明确编辑的值，其次已有的原始线标。"""
+        preferred = preferred or {}
+        groups = {}
+        for page in pages:
+            for wire in page.get("wires") or []:
+                if not isinstance(wire, dict) or wire.get("aux_base"):
+                    continue
+                designation = str(wire.get("wire_designation") or "").strip()
+                if designation:
+                    groups.setdefault(designation, []).append((page["id"], wire))
+
+        changed = set()
+        for designation, rows in groups.items():
+            if designation in preferred:
+                width = preferred[designation]
+            else:
+                candidates = []
+                for _, wire in rows:
+                    try:
+                        value = float(wire.get("annot_width"))
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(value) and value > 0:
+                        priority = (not wire.get("cross_annot_inherited"), bool(wire.get("annot_marks")))
+                        candidates.append((priority, value))
+                if not candidates:
+                    continue
+                width = max(candidates, key=lambda candidate: candidate[0])[1]
+            for page_id, wire in rows:
+                if width is None:
+                    if "annot_width" in wire:
+                        wire.pop("annot_width")
+                        changed.add(page_id)
+                elif wire.get("annot_width") != width:
+                    wire["annot_width"] = width
+                    changed.add(page_id)
+        return changed
+
+    def _sync_cross_annotations(self, *, preferred_widths=None, sync_labels=True):
         from copy import deepcopy
 
         pages = self._all_pages_with_current()
         before = {page["id"]: deepcopy(page.get("wires") or []) for page in pages}
-        changed = self._inherit_cross_annotations(pages)
-        for page in pages:
-            if page["id"] not in changed:
-                continue
-            self.db.set_page_wires(page["id"], page["wires"])
+        changed = self._reconcile_wire_widths(pages, preferred_widths)
+        if sync_labels:
+            changed.update(self._inherit_cross_annotations(pages))
+            changed.update(self._reconcile_wire_widths(pages, preferred_widths))
+        self.db.set_pages_wires({page["id"]: page["wires"] for page in pages
+                                 if page["id"] in changed})
         if self.current_page_id in changed:
             for item in self.scene.items():
                 if isinstance(item, WireItem):
@@ -10205,62 +11011,47 @@ class MainWindow(QMainWindow):
         return [{"page_id": page["id"], "before": before[page["id"]],
                  "after": deepcopy(page["wires"])} for page in pages if page["id"] in changed]
 
+    @staticmethod
+    def _cross_wire_names(wire, blocks):
+        """普通跨接点和跨接块点位使用同一组跨接名称。"""
+        cross_ref = wire.get("cross_ref")
+        names = [str(cross_ref)] if cross_ref else []
+        names.extend(cross_block_wire_names(wire, blocks))
+        return names
+
     def _resolve_cross_nets(self):
-        """同名跨接点导线 + 跨接块点位 → 合并到同一 net_id。
-
-        跨接块点位统一以“跨接块名称.点名”为规范名（点名 = 自定义名称或 P序号），
-        导线跨接名与之相同即连通；点位自定义名称同时保留旧的按名称连通行为。
-        """
-        from .canvas import WireItem
+        """按跨接名称传递合并网络，跨接块使用块名称与点位编号。"""
         pages = self.db.list_pages()
-        changed = []           # [(page_id, wire_uid, final_net)]
-        groups = {}            # 跨接名称 -> [(page_id, wire_uid, net_id)]
-        # ---- 跨接点：同名 cross_ref 的导线统一 net_id ----
+        blocks = cross_blocks_by_uid(pages)
+        groups, wire_names, nets = {}, {}, {}
+        changed = []
         for page in pages:
-            for w in page.get("wires", []):
-                cr = w.get("cross_ref")
-                if not cr:
-                    continue
-                groups.setdefault(str(cr), []).append(
-                    (page["id"], w["uid"], w.get("net_id")))
-        # ---- 跨接块：点位规范名（块名.点名）分组 ----
-        blocks = {}   # uid -> (page_id, name, pin_refs)
-        for page in pages:
-            for el in page.get("elements", []):
-                if isinstance(el, dict) and el.get("type") == "cross_block" and el.get("uid"):
-                    refs = el.get("pin_refs")
-                    blocks[el["uid"]] = (page["id"], el.get("name") or "跨接块",
-                                         refs if isinstance(refs, dict) else {})
-        for page in pages:
-            for w in page.get("wires", []):
-                for ref in (w.get("a"), w.get("b")):
-                    if not isinstance(ref, dict):
-                        continue
-                    info = blocks.get(ref.get("el"))
-                    if info is None:
-                        continue
-                    pin = ref.get("pin")
-                    custom = (info[2] or {}).get(pin)
-                    label = custom or pin
-                    canonical = f"{info[1]}.{label}"
-                    entry = (page["id"], w["uid"], w.get("net_id"))
-                    groups.setdefault(canonical, []).append(entry)
-                    if custom:
-                        # 兼容旧行为：自定义名称本身也作为跨接名全局连通
-                        groups.setdefault(str(custom), []).append(entry)
-
-        def _merge(entries):
-            if len(entries) < 2:
-                return
-            final_net = next((nid for _, _, nid in entries if nid is not None), None)
+            for wire in page.get("wires", []):
+                names = self._cross_wire_names(wire, blocks)
+                if names:
+                    key = (page["id"], wire["uid"])
+                    wire_names[key] = names
+                    nets[key] = wire.get("net_id")
+                    for name in names:
+                        groups.setdefault(name, []).append(key)
+        while groups:
+            pending = {key: None for key in groups.pop(next(iter(groups)))}
+            wires = {}
+            while pending:
+                key = next(iter(pending))
+                pending.pop(key)
+                wires[key] = None
+                for name in wire_names[key]:
+                    pending.update((other, None) for other in groups.pop(name, ()) if other not in wires)
+            if len(wires) < 2:
+                continue
+            final_net = next((nets[key] for key in wires if nets[key] is not None), None)
             if final_net is None:
-                final_net = self.db.create_net("", entries[0][0])
-            for pid, uid, _ in entries:
-                self.db.set_wire_net(pid, uid, final_net)
-                changed.append((pid, uid, final_net))
-
-        for entries in groups.values():
-            _merge(entries)
+                final_net = self.db.create_net("", next(iter(wires))[0])
+            for pid, uid in wires:
+                if nets[pid, uid] != final_net:
+                    self.db.set_wire_net(pid, uid, final_net)
+                    changed.append((pid, uid, final_net))
         # 同步更新当前页内存中的 wire 并刷新显示（避免 _save_current_page 覆盖）
         cur_page_wires = {it.wire.get("uid"): it
                           for it in self.scene.items() if isinstance(it, WireItem)}
@@ -10285,13 +11076,13 @@ class MainWindow(QMainWindow):
                                     "page_name": page["name"], "wire_uid": w.get("uid")})
             for el in page.get("elements", []):
                 if isinstance(el, dict) and el.get("type") == "cross_block" and el.get("uid"):
-                    refs = el.get("pin_refs") if isinstance(el.get("pin_refs"), dict) else {}
                     n = int(el.get("points", 2) or 2)
-                    summary = " · ".join(
-                        (refs.get(f"P{i + 1}") or f"P{i + 1}") for i in range(n))
+                    hidden = set(el.get("hide_point_labels") or ())
+                    visible = [key for i in range(1, n + 1) if (key := f"P{i}") not in hidden]
+                    summary = " · ".join(visible)
                     blocks.append({"name": el.get("name") or "跨接块",
                                    "page_id": page["id"], "page_name": page["name"],
-                                   "uid": el["uid"], "points": n, "summary": summary})
+                                   "uid": el["uid"], "points": len(visible), "summary": summary})
         self.page_tree.set_cross_refs(entries)
         self.page_tree.set_cross_blocks(blocks)
 
@@ -10313,14 +11104,146 @@ class MainWindow(QMainWindow):
             target.setSelected(True)
             self.view.centerOn(target)
 
-    def _edit_cross_block(self, block_item):
-        """双击/新建跨接块：设置名称、点位数、尺寸、点距与每点跨接名称。"""
+    def _sync_cross_block(self, source, old_name, old_pins, current_wires, sync_count, remark_changes):
+        count = int(source.element["points"])
+        new_name = source.block_name
+        renamed = old_name != new_name
+        old_prefix = old_name + "."
+
+        def rename_wire_refs(wire):
+            changed = False
+            for field in ("cross_ref", "cross_annot_inherited"):
+                reference = wire.get(field)
+                if isinstance(reference, str) and reference.startswith(old_prefix):
+                    pin = reference[len(old_prefix):]
+                    if re.fullmatch(r"P[1-9][0-9]*", pin):
+                        wire[field] = f"{new_name}.{pin}"
+                        changed = True
+            return changed
+
+        def resize_peer(block):
+            positions = [p.x() for p in block.point_local_positions()]
+            old_count = len(positions)
+            block.prepareGeometryChange()
+            el = block.element
+            el["w"] = block.w
+            el["pin_x"] = positions[:count] + [0.0] * max(0, count - old_count)
+            el["points"] = count
+            hidden = block.hidden_pins()
+            added = {f"P{i}" for i in range(old_count + 1, count + 1)}
+            removed = {f"P{i}" for i in range(count + 1, old_count + 1)}
+            el["hide_point_labels"] = sorted((hidden | added) - removed) or None
+            pending = (set(el.get("unplaced_pins") or ()) | added) - removed
+            if pending:
+                el["unplaced_pins"] = sorted(pending)
+            else:
+                el.pop("unplaced_pins", None)
+            for field in ("pin_refs", "label_offsets"):
+                if isinstance(el.get(field), dict):
+                    el[field] = {key: value for key, value in el[field].items() if key not in removed} or None
+            return removed
+
+        def update_peer(block):
+            el = block.element
+            peer_count = int(el["points"])
+            removed = None
+            if sync_count and peer_count != count:
+                removed = resize_peer(block)
+                peer_count = count
+            remarks = block.pin_refs()
+            updated = dict(remarks)
+            for i in range(1, peer_count + 1):
+                pin = f"P{i}"
+                if pin in remark_changes:
+                    if remark_changes[pin]:
+                        updated[pin] = remark_changes[pin]
+                    else:
+                        updated.pop(pin, None)
+            if updated != remarks or renamed:
+                block.prepareGeometryChange()
+                if updated != remarks:
+                    el["pin_refs"] = updated or None
+                if renamed:
+                    el["name"] = new_name
+                if removed is None:
+                    removed = set()
+            return removed
+
+        removed_here = {source.element["uid"]: set(old_pins).difference(
+            f"P{i}" for i in range(1, count + 1))} if sync_count else {}
+        for item in self.scene.items():
+            if (isinstance(item, CrossBlockItem) and item is not source
+                    and item.block_name == old_name):
+                removed = update_peer(item)
+                if removed is not None:
+                    removed_here[item.element["uid"]] = removed
+                    item.update()
+        updated = wire_pin_removal_updates(current_wires, (), (), removed_pins=removed_here)
+        removed_wires = {uid for uid, data in updated.items() if data is None}
+        for uid, data in updated.items():
+            wire = self.scene.find_wire_item(uid)
+            if data is None:
+                self.scene.removeItem(wire)
+            else:
+                wire.wire.update(data)
+                wire.refresh()
+        if removed_wires:
+            self.scene.prune_aux_wires(removed_wires)
+        if renamed:
+            for wire in self.scene.items():
+                if isinstance(wire, WireItem) and rename_wire_refs(wire.wire):
+                    wire.refresh()
+        if sync_count:
+            self.scene._pin_conn_cache = None
+            self.scene.invalidate_wire_crossings()
+
+        for page in self.db.list_pages():
+            if page["id"] == self.current_page_id:
+                continue
+            removed = {}
+            for index, el in enumerate(page["elements"]):
+                if el.get("type") == "cross_block" and (el.get("name") or i18n.tr("跨接块")) == old_name:
+                    peer = CrossBlockItem(dict(el))
+                    removed_pins = update_peer(peer)
+                    if removed_pins is not None:
+                        if sync_count and int(el.get("points", 2) or 2) != count:
+                            page["elements"][index] = peer.element
+                        else:
+                            if renamed:
+                                el["name"] = new_name
+                            el["pin_refs"] = peer.element.get("pin_refs")
+                        removed[el["uid"]] = removed_pins
+            if removed:
+                self.db.set_page_elements(page["id"], page["elements"])
+            updated = wire_pin_removal_updates(page["wires"], (), (), removed_pins=removed)
+            wires = [updated.get(wire["uid"], wire) for wire in page["wires"]]
+            wires = [wire for wire in wires if wire is not None]
+            refs_changed = False
+            if renamed:
+                for wire in wires:
+                    refs_changed = rename_wire_refs(wire) or refs_changed
+            if updated or refs_changed:
+                self.db.set_page_wires(page["id"], wires)
+
+    def _edit_cross_block(self, block_item, is_new=False):
+        """双击/新建跨接块：设置名称、点位数、尺寸、点距与点位备注。"""
         if not isinstance(block_item, CrossBlockItem):
             return
         el = block_item.element
-        dlg = CrossBlockDialog(block_item.block_name,
+        name = old_name = block_item.block_name
+        templates = []
+        if is_new:
+            templates = [element for page in self._all_pages_with_current()
+                         for element in page.get("elements") or []
+                         if element.get("type") == "cross_block" and element.get("uid") != el.get("uid")]
+            existing_names = {element.get("name") or "跨接块" for element in templates}
+            index = 1
+            while name in existing_names:
+                name = f"跨接块{index}"
+                index += 1
+        dlg = CrossBlockDialog(name,
                                int(el.get("points", 2) or 2),
-                               float(el.get("w", 100.0)), float(el.get("h", 60.0)),
+                               block_item.w, block_item.h,
                                float(el.get("spacing", 40.0)),
                                block_item.pin_refs(),
                                el.get("bg_color") or "",
@@ -10330,17 +11253,43 @@ class MainWindow(QMainWindow):
                                pin_radius=block_item.pin_radius,
                                pin_color=el.get("pin_color") or "",
                                pin_connected=el.get("pin_color_connected") or "",
-                               hidden_labels=list(block_item.hidden_labels()),
+                               hidden_labels=list(block_item.hidden_pins()),
                                border_color=el.get("border_color") or "",
                                text_color=el.get("text_color") or "",
                                formatting=el.get("text_format"),
-                               choices=self._cross_name_choices(exclude_block=el.get("uid")))
+                               templates=templates,
+                               pins_at_top=bool(el.get("pins_at_top")),
+                               pin_x=block_item._saved_pin_x(),
+                               pin_positions=(() if is_new else
+                                              [p.x() for p in block_item.point_local_positions()]),
+                               unplaced_pins=el.get("unplaced_pins") or (),
+                               is_new=is_new)
+        initial_values = None if is_new else dlg.result_values()
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            if is_new:
+                self.scene.removeItem(block_item)
+                self.scene.mark_dirty()
             return
-        (name, points, w, h, spacing, pin_refs, bg, label_offsets,
-         text_opts) = dlg.result_values()
+        values = dlg.result_values()
+        if values == initial_values:
+            return
+        (name, points, w, h, spacing, pin_refs, bg, label_offsets, text_opts) = values
+        before = self.scene.page_state() if not is_new else None
+        other_pages = {page["id"]: page for page in self.db.list_pages()
+                       if page["id"] != self.current_page_id} if before is not None else {}
+        old_pins = {key: pos for key, pos, _ in block_item.pin_points()}
+        sync_count = not is_new and points != len(old_pins)
+        old_remarks = initial_values[5] if initial_values is not None else {}
+        remark_changes = {pin: pin_refs.get(pin) for pin in old_remarks.keys() | pin_refs.keys()
+                          if old_remarks.get(pin) != pin_refs.get(pin)} if not is_new else {}
+        block_item.prepareGeometryChange()
         el["name"] = name
         el["points"] = points
+        el["pins_at_top"] = text_opts["pins_at_top"]
+        if text_opts["pin_x"] is not None:
+            el["pin_x"] = text_opts["pin_x"]
+        else:
+            el.pop("pin_x", None)
         el["w"] = w
         el["h"] = h
         el["spacing"] = spacing
@@ -10357,17 +11306,45 @@ class MainWindow(QMainWindow):
         el["pin_color"] = text_opts.get("pin_color") or None
         el["pin_color_connected"] = text_opts.get("pin_color_connected") or None
         el["hide_point_labels"] = text_opts.get("hide_point_labels") or None
-        block_item.prepareGeometryChange()
+        if text_opts["unplaced_pins"]:
+            el["unplaced_pins"] = text_opts["unplaced_pins"]
+        else:
+            el.pop("unplaced_pins", None)
+        if shift := text_opts.get("center_shift"):
+            # 重定中心时补偿块的位置，原有引脚和所属导线仍留在原处。
+            moving_selection = getattr(self.scene, "_moving_selection", False)
+            self.scene._moving_selection = True
+            try:
+                block_item.setPos(block_item.pos() + block_item._map_local(QPointF(shift, 0)))
+            finally:
+                self.scene._moving_selection = moving_selection
+        block_item.restore_pin_clearance(dlg.original_hidden_pins())
+        if not is_new and (name != old_name or sync_count or remark_changes):
+            self._sync_cross_block(block_item, old_name, old_pins, before["wires"], sync_count, remark_changes)
+        new_pins = {key: pos for key, pos, _ in block_item.pin_points()}
+        if new_pins != old_pins:
+            if any(old_pins[key] != new_pins[key] for key in old_pins.keys() & new_pins.keys()):
+                self.scene._device_moved(el["uid"])
+            self.scene.invalidate_wire_crossings()
         block_item.update()
         self.scene.mark_dirty()
         self._save_current_page()      # 先落盘：跨接合并/导航索引需看到本次改动
         self._resolve_cross_nets()
-        named = i18n.tr("，").join(f"{k}={v}" for k, v in (pin_refs or {}).items())
-        if named:
-            tip = i18n.trf("（自定义连通：{named}）", named=named)
-        else:
-            tip = i18n.trf("（不同图纸同名跨接块的 P1..P{points} 自动连通）",
-                           points=points)
+        if before is not None:
+            after = self.scene.page_state()
+            related = []
+            for page in self.db.list_pages():
+                previous = other_pages.get(page["id"])
+                if previous is None:
+                    continue
+                old_data = {key: previous[key] for key in ("elements", "wires")}
+                new_data = {key: page[key] for key in old_data}
+                if old_data != new_data:
+                    related.append({"page_id": page["id"], "before": old_data, "after": new_data})
+            if related or any(before[key] != after[key] for key in ("elements", "wires")):
+                self._push_undo({"op": "page_snapshot", "label": "编辑跨接块",
+                                 "before": before, "after": after, "related_pages": related})
+        tip = i18n.trf("（不同图纸同名跨接块的 P1..P{points} 自动连通）", points=points)
         self.statusBar().showMessage(
             i18n.trf("跨接块 “{name}” 已保存 {tip}", name=name, tip=tip), 6000)
 
@@ -10442,15 +11419,9 @@ class MainWindow(QMainWindow):
         from .canvas import wires_joined
         pages = self._all_pages_with_current()
         rows = []
-        blocks = {}
+        blocks = cross_blocks_by_uid(pages)
         for page in pages:
             pid, pname = page.get("id"), page.get("name")
-            for el in page.get("elements", []):
-                if (isinstance(el, dict) and el.get("type") == "cross_block"
-                        and el.get("uid")):
-                    refs = el.get("pin_refs")
-                    blocks[str(el["uid"])] = (el.get("name") or "跨接块",
-                                              refs if isinstance(refs, dict) else {})
             for w in (page.get("wires") or []):
                 if not isinstance(w, dict):
                     continue
@@ -10485,28 +11456,12 @@ class MainWindow(QMainWindow):
                     union(idxs[0], j)
 
         # ---- 1) 跨接名称 / 跨接块规范名 ----
-        cr_groups = {}
-        canon_groups = {}
+        cross_groups = {}
         for i, row in enumerate(rows):
-            w = row["wire"]
-            cr = w.get("cross_ref")
-            if cr:
-                cr_groups.setdefault(str(cr), set()).add(i)
-            for k in ("a", "b"):
-                ref = w.get(k)
-                if not isinstance(ref, dict) or not ref.get("el"):
-                    continue
-                info = blocks.get(str(ref.get("el")))
-                if info is None:
-                    continue
-                pin = ref.get("pin")
-                custom = info[1].get(pin)
-                label = custom or pin
-                canon_groups.setdefault(f"{info[0]}.{label}", set()).add(i)
-                if custom:
-                    canon_groups.setdefault(str(custom), set()).add(i)
-        union_groups(cr_groups)
-        union_groups(canon_groups)
+            row["cross_names"] = self._cross_wire_names(row["wire"], blocks)
+            for name in row["cross_names"]:
+                cross_groups.setdefault(name, set()).add(i)
+        union_groups(cross_groups)
 
         # ---- 2) 同一器件引脚 / aux_base 宿主 ----
         pin_groups = {}
@@ -10585,9 +11540,12 @@ class MainWindow(QMainWindow):
         from .canvas import wire_contact_group
 
         paths_by_page = {}
+        cross_names = {}
         for row in entries:
             paths_by_page.setdefault(row["page_id"], []).append(
                 (row.get("wire") or {}, row.get("points") or []))
+            cross_ref = row.get("wire", {}).get("cross_ref")
+            cross_names[id(row)] = set(row.get("cross_names", [cross_ref] if cross_ref else ()))
         pending = [row for row in entries if row.get("wire", {}).get("branch_parent")]
         parents = {row["wire"].get("wire_designation"): row["wire"]["branch_parent"]
                    for row in pending if row["wire"].get("wire_designation")}
@@ -10606,7 +11564,6 @@ class MainWindow(QMainWindow):
         while pending:
             row = pending.pop()
             points = row.get("points") or []
-            cross_ref = row["wire"].get("cross_ref")
             local = set()
             if len(points) >= 2:
                 for point in (points[0], points[-1]):
@@ -10623,8 +11580,7 @@ class MainWindow(QMainWindow):
                 if designation is not None and other_wire.get("wire_designation") not in (
                         None, "", designation):
                     continue
-                same_cross_ref = cross_ref and cross_ref == other_wire.get("cross_ref")
-                if id(other_wire) in local or same_cross_ref:
+                if id(other_wire) in local or cross_names[id(row)] & cross_names[id(other)]:
                     visited[key] = visited[row["page_id"], row["wire_uid"]]
                     pending.append(other)
         result = {}
@@ -10659,25 +11615,27 @@ class MainWindow(QMainWindow):
     def _find_unannotated_wires(self):
         if self.current_page_id is None or self._archive_view is not None:
             return
-        self._clear_find_highlight()
-        self.scene.clearSelection()
-        self._find_unannotated = True
+        unannotated = {}
         for group in self._wire_component(None, include_number_family=False):
             if any(str(row["wire"].get("wire_designation") or "").strip() for row in group
                    if not row["wire"].get("aux_base")):
                 continue
             for row in group:
                 if row["wire_uid"] and not row["wire"].get("aux_base"):
-                    self._find_highlight.setdefault(row["page_id"], set()).add(row["wire_uid"])
-        page_ids = set(self._find_highlight)
+                    unannotated.setdefault(row["page_id"], set()).add(row["wire_uid"])
+        if not unannotated:
+            QMessageBox.information(self, i18n.tr("查找未标注线束"), i18n.tr("没有未标注的线束"))
+            return
+        self._clear_find_highlight()
+        self.scene.clearSelection()
+        self._find_unannotated = True
+        self._find_highlight = unannotated
+        page_ids = set(unannotated)
         self.page_tree.set_find_pages(page_ids)
         self.scene.set_mode("find")
         if page_ids and self.current_page_id not in page_ids:
             self._switch_page(min(page_ids))
         self._apply_page_find_highlight(self.current_page_id)
-        if not page_ids:
-            self.statusBar().showMessage(i18n.tr("没有未标注的线束"), 5000)
-            return
         self._open_find_window()
         self._apply_page_find_highlight(self.current_page_id)
         self._apply_find_lock("window")
@@ -10687,7 +11645,7 @@ class MainWindow(QMainWindow):
                         target_page_id=None):
         """统一的“同一根线”定位：seeds=[(uid, page_id), ...]。
 
-        线束导航双击线号、查找线号对话框、查找模式点击导线都走这里，
+        线束导航右键查找、查找线号对话框、查找模式点击导线都走这里，
         统一使用 `_wire_component` 的电气/几何连通判定（含跨页跨接、跨接块），
         保证“已标线号后又接上的新线”被算进同一根。
         """
@@ -10788,7 +11746,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _find_wire_by_designation(self, des):
-        """线束导航双击线号：复用与查找模式完全一致的连通判定定位整束导线。"""
+        """线束导航右键查找：按查找模式的连通判定定位整束导线。"""
         des = str(des or "").strip()
         if not des:
             return
@@ -10816,7 +11774,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "线束导航",
                                     i18n.trf("未找到线号 {des}", des=des))
             return
-        # 双击默认定位到最上面一页（hits 按 db.list_pages() 顺序），
+        # 默认定位到最上面一页（hits 按 db.list_pages() 顺序），
         # 其余页的线在查找窗口里手动点击定位。
         target_pid = hits[0][1]
         center = None
@@ -10844,14 +11802,13 @@ class MainWindow(QMainWindow):
             self.scene._pin_conn_cache = None
         except Exception:
             pass
-        scrollbars = (self.device_list.horizontalScrollBar(), self.device_list.verticalScrollBar())
-        offsets = [bar.value() for bar in scrollbars]
+        scrollbar = self.device_list.verticalScrollBar()
+        offset = scrollbar.value()
         try:
             self._fill_device_list()
             self._apply_parts_filter()
             self.device_list.doItemsLayout()
-            for bar, offset in zip(scrollbars, offsets):
-                bar.setValue(offset)
+            scrollbar.setValue(offset)
         finally:
             self.device_list.setUpdatesEnabled(True)
             # 原理图改动（引脚/线号/型号/增删插头）立即同步到已打开的线束图
@@ -10870,7 +11827,6 @@ class MainWindow(QMainWindow):
         expanded_state = (self._parts_browse_expanded if self._parts_browse_expanded is not None
                           else self._capture_tree_expanded())
         self.device_list.clear()
-        self._grid_rows = []
         self._pin_arm_chip = None   # 点位方块随列表重建，旧控件指针作废
         # 旧高亮节点/方块已随列表销毁，只保留定位键，重建后按新节点重新着色
         self._tree_highlight = []
@@ -10909,20 +11865,27 @@ class MainWindow(QMainWindow):
             self.device_list.setUpdatesEnabled(True)
             return
         for cab in cabinets:
-            citem = QTreeWidgetItem([cab["name"], cab["name"], cab.get("code") or "",
-                                     "", i18n.tr("柜子")])
+            body = next((p for p in parts
+                         if p.get("kind") == "cabinet" and p.get("cabinet_id") == cab["id"]
+                         and p.get("link_cabinet_id") == cab["id"]), None)
+            model = (body or {}).get("part_number") or ""
+            citem = QTreeWidgetItem([cab["name"], cab["name"], model,
+                                     "", " ".join((cab.get("remark") or "").splitlines())])
             citem.setData(0, Qt.ItemDataRole.UserRole, {"type": "cabinet", "id": cab["id"]})
             category_icons.set_item_icon(citem, folder="cabinet")
             f = citem.font(0)
             f.setBold(True)
             citem.setFont(0, f)
             self.device_list.addTopLevelItem(citem)
-            # 柜本体设备的插头（重载/多针插头）：作为柜子节点的子节点，可直接拖入图纸
-            body = next((p for p in parts
-                         if p.get("kind") == "cabinet" and p.get("cabinet_id") == cab["id"]
-                         and p.get("link_cabinet_id") == cab["id"]), None)
+            # 柜本体插头集中在柜子顶部，插头和点位仍可直接拖入图纸。
             if body and body.get("device_id"):
-                self._add_connector_children(citem, body, placed)
+                connector_group = self._new_group_item(
+                    i18n.tr("柜子插头"), {"type": "cabinet_connectors", "cabinet_id": cab["id"]},
+                    folder="cabinet_connectors")
+                citem.addChild(connector_group)
+                self._add_connector_children(connector_group, body, placed)
+                if not connector_group.childCount():
+                    citem.removeChild(connector_group)
             for key, title in (("cabinet", "柜内零部件"), ("field", "柜外零部件")):
                 # 柜本体零部件不进入柜内/柜外列表，通过柜子右键“放置柜本体”使用
                 group = [p for p in parts
@@ -10935,12 +11898,10 @@ class MainWindow(QMainWindow):
                     folder="inside" if key == "cabinet" else "outside")
                 citem.addChild(gitem)
                 self._fill_part_folders(gitem, group, cab["id"], key, placed)
-            citem.setExpanded(True)
         self._restore_tree_expanded(expanded_state)
         # 列宽：沿用用户拖动后的保存值（无论列表是否有内容都会应用）
         self._apply_device_cols()
         # 点位网格行撑满列表宽度并贴左侧
-        self.device_list.set_grid_rows(self._grid_rows)
         self._fit_parts_default_width()
         self._reapply_tree_highlight()
         self.device_list.setUpdatesEnabled(True)
@@ -10972,7 +11933,8 @@ class MainWindow(QMainWindow):
         if unclassified and folders:
             item = self._new_group_item(
                 i18n.tr("未分类"),
-                {"type": "mount", "cabinet_id": cabinet_id, "mounting": mounting})
+                {"type": "mount", "cabinet_id": cabinet_id, "mounting": mounting,
+                 "unclassified": True})
             root.addChild(item)
             root = item
         for part in unclassified:
@@ -10987,7 +11949,7 @@ class MainWindow(QMainWindow):
             cab = self.db.get_cabinet(none_id) or {}
             none_title = i18n.tr("无柜子项目")
             citem = QTreeWidgetItem([cab.get("name") or none_title,
-                                     cab.get("name") or "", "", "", none_title])
+                                     cab.get("name") or "", "", "", ""])
             citem.setData(0, Qt.ItemDataRole.UserRole,
                           {"type": "cabinet", "id": none_id})
             category_icons.set_item_icon(citem, folder=True)
@@ -10995,7 +11957,6 @@ class MainWindow(QMainWindow):
             f.setBold(True)
             citem.setFont(0, f)
             self.device_list.addTopLevelItem(citem)
-            citem.setExpanded(True)
             parent_item = citem
         # 无柜子项目记录缺失（异常数据）时回退为顶层平铺，保证列表可用
         root = parent_item if parent_item is not None \
@@ -11014,7 +11975,6 @@ class MainWindow(QMainWindow):
                 self.device_list.addTopLevelItem(tip)
         self._restore_tree_expanded(expanded_state)
         self._apply_device_cols()
-        self.device_list.set_grid_rows(self._grid_rows)
         self._fit_parts_default_width()
         self._reapply_tree_highlight()
         self.device_list.setUpdatesEnabled(True)
@@ -11460,6 +12420,11 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _keep_device_column_widths(self):
+        """改名时固定正在显示的列宽，后续刷新不再按新名称重算。"""
+        self._device_cols = [self.device_list.columnWidth(column)
+                             for column in range(self.device_list.columnCount())]
+
     def _apply_device_cols(self):
         """应用保存的列宽，程序调整布局时暂停宽度记录。"""
         n = self.device_list.columnCount()
@@ -11472,6 +12437,7 @@ class MainWindow(QMainWindow):
             if not cols and isinstance(st, QByteArray) and not st.isEmpty():
                 if header.restoreState(st):
                     cols = [self.device_list.columnWidth(c) for c in range(n)]
+                    header.moveSection(header.visualIndex(4), 2)
                 header.setStretchLastSection(False)
                 header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             if cols:
@@ -11480,6 +12446,9 @@ class MainWindow(QMainWindow):
                         self.device_list.setColumnWidth(column, width)
             else:
                 for column in range(n):
+                    if column == n - 1:  # 备注列按固定初始宽度显示，长备注由视图省略。
+                        self.device_list.setColumnWidth(column, header.defaultSectionSize())
+                        continue
                     self.device_list.resizeColumnToContents(column)
                     self.device_list.setColumnWidth(column, min(200, self.device_list.columnWidth(column)))
 
@@ -11491,8 +12460,11 @@ class MainWindow(QMainWindow):
         t = data.get("type")
         if t == "cabinet":
             return f"cab:{data.get('id')}"
+        if t == "cabinet_connectors":
+            return f"cabinet_connectors:{data.get('cabinet_id')}"
         if t == "mount":
-            return f"mount:{data.get('cabinet_id')}:{data.get('mounting')}"
+            key = f"mount:{data.get('cabinet_id')}:{data.get('mounting')}"
+            return f"{key}:unclassified" if data.get("unclassified") else key
         if t == "folder":
             return f"folder:{data.get('id')}"
         if t == "part":
@@ -11507,7 +12479,7 @@ class MainWindow(QMainWindow):
 
         def walk(item):
             key = self._tree_node_key(item.data(0, Qt.ItemDataRole.UserRole))
-            if key is not None:
+            if key is not None and item.childCount():
                 state[key] = item.isExpanded()
             for i in range(item.childCount()):
                 walk(item.child(i))
@@ -11517,35 +12489,29 @@ class MainWindow(QMainWindow):
         return state
 
     def _apply_parts_filter(self, *_):
-        """搜索和状态筛选只隐藏节点，保留已有点位控件与拖放数据。"""
+        """搜索只隐藏节点，保留已有点位控件与拖放数据。"""
         self._parts_filter_timer.stop()
         keywords = self.parts_search.text().casefold().split()
-        scope = self.parts_scope.currentData()
-        filtering = bool(keywords or scope != "all")
+        unplaced_only = bool(self.parts_placement_filter.currentData())
+        filtering = bool(keywords) or unplaced_only
         if filtering and self._parts_browse_expanded is None:
             self._parts_browse_expanded = self._capture_tree_expanded()
-        placements = getattr(self, "_part_placements_cache", {})
         shown = False
 
         def walk(item, parent_text=""):
             nonlocal shown
             data = item.data(0, Qt.ItemDataRole.UserRole) or {}
             kind = data.get("type")
-            if kind == "part":
-                occurrences = placements.get(data.get("id"), ())
-                eligible = (scope == "all"
-                            or (scope == "unplaced" and not occurrences)
-                            or (scope == "page" and self.current_page_id is not None
-                                and any(row.get("page_id") == self.current_page_id
-                                        for row in occurrences)))
-                if eligible and keywords:
+            if kind in ("part", "connector"):
+                eligible = not unplaced_only or not data.get("fully_placed")
+                if keywords:
                     haystack = " ".join((parent_text, *(item.text(i)
                                         for i in range(self.device_list.columnCount())))).casefold()
-                    eligible = all(word in haystack for word in keywords)
+                    eligible = eligible and all(word in haystack for word in keywords)
                 shown = shown or eligible
                 item.setHidden(not eligible)
                 return eligible
-            if kind not in ("cabinet", "mount", "folder"):
+            if kind not in ("cabinet", "cabinet_connectors", "mount", "folder"):
                 item.setHidden(filtering)
                 return not filtering
             path = parent_text + " " + item.text(0)
@@ -11570,17 +12536,13 @@ class MainWindow(QMainWindow):
         self.device_list.schedule_grid_fit()
 
     def _restore_tree_expanded(self, state):
-        """重建后恢复展开状态；新增节点按默认规则（分组节点默认收起）。"""
-        default_open = ("cabinet", "mount", "folder")
+        """重建后恢复展开状态；没有记录的节点默认收起。"""
 
         def walk(item):
             data = item.data(0, Qt.ItemDataRole.UserRole)
             key = self._tree_node_key(data)
             if item.childCount():
-                if key is not None and key in state:
-                    item.setExpanded(state[key])
-                else:
-                    item.setExpanded((data or {}).get("type") in default_open)
+                item.setExpanded(state.get(key, False))
             for i in range(item.childCount()):
                 walk(item.child(i))
 
@@ -11594,9 +12556,8 @@ class MainWindow(QMainWindow):
     def _add_part_node(self, parent_item, p, cabinet_id, placed):
         """在（分组/文件夹）节点下添加一个零部件节点，并生成其插头/引脚子节点。"""
         is_link = p.get("kind") == "cabinet"
-        model = (p.get("link_cabinet_name") or "") if is_link \
-            else (p.get("part_number") or "")
-        remark = p.get("remark") or (i18n.tr("引用的柜子") if is_link else "")
+        remark = p.get("remark") or ""
+        list_remark = " ".join(line.strip() for line in remark.splitlines() if line.strip())
         # 第二列 = 设备库中的设备名称（不是项目零部件名称）
         dev_id = self._part_device_id(p)
         full_dev = {}
@@ -11607,22 +12568,24 @@ class MainWindow(QMainWindow):
             except Exception:
                 full_dev = {}
         device_name = str(full_dev.get("name") or "")
+        model = str(full_dev.get("part_number", p.get("part_number")) or "")
         # 第三列仅显示零部件型号；第四列（插头型号）留给下面的插头节点
-        item = QTreeWidgetItem([p["name"], device_name, model, "", remark])
+        item = QTreeWidgetItem([p["name"], device_name, model, "", list_remark])
         category = full_dev.get("category") or ("cabinet" if is_link else "other")
         item.setData(0, Qt.ItemDataRole.UserRole,
                      {"type": "part", "id": p["id"], "cabinet_id": cabinet_id,
-                      "category": category})
+                      "category": category,
+                      "fully_placed": self._part_placement_status(
+                          p, self._part_placements_cache, full_dev, placed=placed) == "full"})
         tooltip = [p["name"], *(value for value in (device_name, model, remark) if value)]
         if str(p.get("name") or "").strip().lower() in getattr(self, "_dup_part_names", set()):
-            item.setText(4, ((remark + "  ") if remark else "") + i18n.tr("⚠ 重名"))
             tooltip.append(i18n.tr("该元件标识在工程内重复，请重命名后保存。"))
         item.setToolTip(0, "\n".join(tooltip))
+        item.setToolTip(4, remark)
         # 零部件本身不可拖动（只允许拖动其插头 / 端子点位）
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
-        # 已放置判定与查找对话框共用同一来源：全部图纸页里的真实元素
-        status = self._part_placement_status(p, self._part_placements_cache, full=full_dev)
-        part_placed = status == "full" or (status == "partial" and uses_pin_level_symbols(full_dev))
+        # 任意图纸页上有这个元件的实例（整件、插头或点位），元件行即变绿。
+        part_placed = bool(self._part_placements_cache.get(p["id"]))
         color = QColor(theme.palette(theme.current())["success"]) if part_placed else self._unplaced_part_color()
         for c in range(self.device_list.columnCount()):
             item.setForeground(c, color)
@@ -11686,38 +12649,40 @@ class MainWindow(QMainWindow):
                 grid = PinPointGrid(points, self._activate_pin_payload,
                                     clicked=self._arm_pin_chip,
                                     located=self._locate_payload,
-                                    drag_mime=SchematicView._PART_MIME)
+                                    drag_mime=SchematicView._PART_MIME,
+                                    menu_actions=self._add_pin_remark_actions)
                 gitem = QTreeWidgetItem([""])
                 gitem.setFirstColumnSpanned(True)
                 gitem.setFlags(Qt.ItemFlag.NoItemFlags)
                 parent_item.addChild(gitem)
-                self.device_list.setItemWidget(gitem, 0, grid)
-                self._grid_rows.append(gitem)
+                self.device_list.add_grid_row(gitem, grid)
                 self._register_pin_chips(grid, gitem)
             return
 
         for conn in conns:
             pins = list(conn.get("pins", []))
-            # 名称 = “插头” + 插头序号；第二列只显示零部件型号（此处留空），
-            # 第三列显示该插头的零件端 / 线束端型号
-            plug_no = str(conn.get("plug_no") or conn["id"])
-            mdl = str(conn.get("model") or "")
-            mdl_wire = str(conn.get("model_wire") or "")
-            # 插头名称只用序号，不再加“插头”二字（型号仅用于 tooltip / 型号列）
-            plug_title = plug_no
-            plug_models = " / ".join(x for x in (mdl, mdl_wire) if x)
+            plug_title = str(conn.get("plug_no") or "")
+            if not plug_title.strip():
+                plug_title = str(part.get("name") or conn["id"])
+            models = [" ".join(line.strip() for line in str(conn.get(key) or "").splitlines()
+                               if line.strip()) for key in ("model", "model_wire")]
+            plug_models = " / ".join(model for model in models if model)
+            remark = (remark_text(part, full, connector_remark_key(conn["id"]))
+                      if supports_connector_remarks(full) else "")
+            list_remark = " ".join(line.strip() for line in remark.splitlines() if line.strip())
             if not pin_level:
-                ci = QTreeWidgetItem([plug_title, "", "", plug_models,
-                                      i18n.tr("拖到图纸单独放置")])
+                ci = QTreeWidgetItem([plug_title, "", "", plug_models, list_remark])
+                ci.setToolTip(4, remark)
                 ci.setToolTip(0, i18n.trf(
                     "插头 {plug}（{n} 个点位）{models}\n"
                     "拖到图纸中仅放置该插头的符号与点位",
-                    plug=plug_no, n=len(pins),
+                    plug=plug_title, n=len(pins),
                     models=('　' + plug_models) if plug_models else ''))
                 ci.setData(0, Qt.ItemDataRole.UserRole,
                            {"type": "connector", "part_id": part["id"],
                             "connector_id": conn["id"],
-                            "placed": (part["id"], conn["id"], None) in placed})
+                            "placed": (part["id"], conn["id"], None) in placed,
+                            "fully_placed": (part["id"], conn["id"], None) in placed})
                 self._conn_items[(part["id"], conn["id"])] = ci
                 color = GREEN if (part["id"], conn["id"], None) in placed else unplaced_color
                 for c in range(self.device_list.columnCount()):
@@ -11735,19 +12700,21 @@ class MainWindow(QMainWindow):
                     "placed": pkey in placed,
                     "tooltip": i18n.trf(
                         "插头 {plug} · 引脚 {pin} {name}\n拖到图纸中单独放置该点位",
-                        plug=plug_no, pin=num, name=p.get('name') or ''),
+                        plug=plug_title, pin=num, name=p.get('name') or ''),
                 })
-            if not points:
+            if not points and not remark:
                 continue
-            gi = QTreeWidgetItem([plug_title, "", "", plug_models])
+            gi = QTreeWidgetItem([plug_title, "", "", plug_models, list_remark])
+            gi.setToolTip(4, remark)
             gi.setData(0, Qt.ItemDataRole.UserRole,
                        {"type": "connector", "part_id": part["id"],
                         "connector_id": conn["id"], "group_only": True,
-                        "placed": any(pt["placed"] for pt in points)})
+                        "placed": any(pt["placed"] for pt in points),
+                        "fully_placed": all(pt["placed"] for pt in points)})
             gi.setToolTip(0, i18n.trf(
                 "插头 {plug}（{n} 个点位）\n"
                 "点击三角展开/收起点位；图形化编辑器里可统一修改本插头引脚图形",
-                plug=plug_no, n=len(points)))
+                plug=plug_title, n=len(points)))
             self._conn_items[(part["id"], conn["id"])] = gi
             # 插头行：该插头下任一实例已放置即绿（部分放置时这里绿）
             color = GREEN if any(pt["placed"] for pt in points) else unplaced_color
@@ -11758,18 +12725,20 @@ class MainWindow(QMainWindow):
                 f.setBold(True)
                 gi.setFont(0, f)
             parent_item.addChild(gi)
+            if not points:
+                continue
 
             grid = PinPointGrid(points, self._activate_pin_payload,
                                 clicked=self._arm_pin_chip,
                                 located=self._locate_payload,
-                                drag_mime=SchematicView._PART_MIME)
+                                drag_mime=SchematicView._PART_MIME,
+                                menu_actions=self._add_pin_remark_actions)
             gitem = QTreeWidgetItem([""])
             gitem.setFirstColumnSpanned(True)
             gitem.setFlags(Qt.ItemFlag.NoItemFlags)
             # 挂在插头节点下：插头行自带三角箭头，可展开/收起本插头的点位
             gi.addChild(gitem)
-            self.device_list.setItemWidget(gitem, 0, grid)
-            self._grid_rows.append(gitem)
+            self.device_list.add_grid_row(gitem, grid)
             self._register_pin_chips(grid, gitem)
 
     def _register_pin_chips(self, grid, gitem):
@@ -11804,6 +12773,37 @@ class MainWindow(QMainWindow):
         if part_id is None:
             return
         self._locate_part(part_id, cid, pid)
+
+    def _add_pin_remark_actions(self, menu, payload, placed):
+        part_id, connector_id, pin_id = self._parse_part_payload(payload)
+        self._add_remark_actions(menu, part_id, connector_id, pin_id, placed)
+
+    def _add_remark_actions(self, menu, part_id, connector_id, pin_id, placed):
+        if self._archive_view is not None or part_id is None:
+            return
+        part, device = self._resolve_part(part_id)
+        if not part or not device:
+            return
+        targets = [(PART_REMARK, "显示元件备注", "删除元件备注")]
+        if connector_id is not None and supports_connector_remarks(device):
+            targets.append((connector_remark_key(connector_id), "显示插头备注", "删除插头备注"))
+        if pin_id is not None:
+            targets.append((point_remark_key(connector_id, pin_id), "显示点位备注", "删除点位备注"))
+        for key, show_label, delete_label in targets:
+            show = menu.addAction(i18n.tr(show_label), lambda k=key:
+                                  self._change_list_remark(part_id, connector_id, pin_id, k, True))
+            show.setEnabled(bool(remark_text(part, device, key)))
+            if placed:
+                menu.addAction(i18n.tr(delete_label), lambda k=key:
+                               self._change_list_remark(part_id, connector_id, pin_id, k, False))
+
+    def _change_list_remark(self, part_id, connector_id, pin_id, key, show):
+        if (part_id, connector_id, pin_id) in self._placed_keys_all():
+            item = self._locate_part(part_id, connector_id, pin_id)
+            if item is not None:
+                self.scene.set_device_remark(item, key, show)
+        elif show:
+            self._place_part(part_id, connector_id, pin_id, show_remark=key)
 
     def _new_group_item(self, title, data, *, folder=True):
         item = QTreeWidgetItem([title, "", "", "", ""])
@@ -11841,17 +12841,8 @@ class MainWindow(QMainWindow):
                 self._place_part(part_id, connector_id=cid, pin_id=pinid)
             return
         if data.get("type") == "part":
-            part_id = data["id"]
-            # 已放置 → 定位并高亮；未放置 → 明确提示（拖动插头/点位仍可放置）
-            occs = self._part_placements().get(part_id) or []
-            if occs:
-                self._jump_to_occurrence(occs[0].get("page_id"), occs[0].get("uid"))
-            else:
-                part = self._get_part(part_id) or {}
-                QMessageBox.information(
-                    self, i18n.tr("定位"),
-                    i18n.trf("元件 “{name}” 尚未放置到图纸。",
-                             name=part.get("name") or part_id))
+            if self._archive_view is None:
+                self._edit_part(data["id"])
 
     # ---------- 柜子（顶层组织；本身也是零部件） ----------
     def _new_cabinet(self):
@@ -11900,12 +12891,16 @@ class MainWindow(QMainWindow):
         dlg.library_changed.connect(self._on_library_changed)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.db.update_cabinet(cabinet_id, **dlg.result_fields())
+        fields = dlg.result_fields()
+        self.db.update_cabinet(cabinet_id, **fields)
+        if fields.get("name") != cab["name"]:
+            self._keep_device_column_widths()
+            with QSignalBlocker(self.page_tree):
+                self.page_tree.reload(self.current_page_id)
+                if self.center_stack.currentWidget() is self.cover_page:
+                    self.page_tree.select_cover()
         self.part_cache.clear()
-        self.page_tree.reload()
-        self.refresh_device_list()
-        if self.current_page_id is not None:
-            self._switch_page(self.current_page_id)
+        self._refresh_part_views()
 
     def _delete_cabinet(self, cabinet_id):
         cab = self.db.get_cabinet(cabinet_id)
@@ -11976,8 +12971,21 @@ class MainWindow(QMainWindow):
         if cabinet_id is None:
             QMessageBox.information(self, i18n.tr("新建元件"), "请先新建柜子或无柜子项目")
             return
+        recent_key = "project/last_part_device"
+        preset_device_id = None
+        recent = self.db.get_setting(recent_key)
+        if recent is None:
+            recent = self.db.get_setting("project/last_cabinet_part_device")
+        try:
+            recent_id = int(recent)
+        except (TypeError, ValueError):
+            recent_id = None
+        if recent_id is not None:
+            device = self.db.get_device_full(recent_id)
+            if device and device.get("category") != "terminal":
+                preset_device_id = recent_id
         # 根据柜内已有零部件推断 suggest_category（排除柜本体）
-        if suggest_category is None:
+        if preset_device_id is None and suggest_category is None:
             parts = [p for p in self.db.list_project_parts(cabinet_id=cabinet_id, mounting=mounting)
                      if not (p.get("kind") == "cabinet"
                              and p.get("link_cabinet_id") == cabinet_id)]
@@ -11985,6 +12993,7 @@ class MainWindow(QMainWindow):
             suggest_category = cats[0] if cats else None
         dlg = PartDialog(self.db, default_cabinet_id=cabinet_id,
                          default_mounting=mounting, suggest_category=suggest_category,
+                         preset_device_id=preset_device_id,
                          default_folder_id=default_folder_id, parent=self,
                          no_cabinet=no_cabinet)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -11993,6 +13002,7 @@ class MainWindow(QMainWindow):
         names = self._create_parts(fields, dlg.result_quantity())
         if not names:
             return
+        self.db.set_setting(recent_key, fields["device_id"])
         if len(names) == 1:
             self.statusBar().showMessage(
                 i18n.trf("已新建元件 “{name}”", name=names[0]), 4000)
@@ -12149,11 +13159,16 @@ class MainWindow(QMainWindow):
                 break
             pending.extend(item.child(i) for i in range(item.childCount()))
 
-    def _move_part_to_folder(self, part_id, folder_id):
-        """把零部件移动到指定零部件文件夹（folder_id=None → 移出到“未分类”）。
+    def _move_part_order(self, part_id, step):
+        if self.db.move_project_part(part_id, step):
+            self.refresh_device_list()
+            item = self._find_part_tree_item(part_id)
+            if item is not None:
+                self.device_list.setCurrentItem(item)
+                self.device_list.scrollToItem(item)
 
-        同时按文件夹归属同步 cabinet_id / mounting，保证柜内/柜外分类与文件夹一致。
-        """
+    def _move_part_to_folder(self, part_id, folder_id, *, mounting=None):
+        """移动到文件夹，或移到指定柜内/柜外分组的未分类位置。"""
         part = self.db.get_project_part(part_id)
         if part is None:
             return
@@ -12165,12 +13180,19 @@ class MainWindow(QMainWindow):
             f = rows[0]
             fields["cabinet_id"] = f.get("cabinet_id")
             fields["mounting"] = f.get("mounting") or "cabinet"
+        elif mounting in MOUNT_NAMES and self.db.get_none_cabinet_id() is None:
+            fields["mounting"] = mounting
         self.db.update_project_part(part_id, **fields)
         self.part_cache.pop(part_id, None)
         self.refresh_device_list()
-        self.statusBar().showMessage(
-            "零部件已移动到文件夹" if folder_id is not None
-            else "零部件已移出文件夹（未分类）", 4000)
+        if folder_id is not None:
+            message = i18n.tr("零部件已移动到文件夹")
+        elif "mounting" in fields:
+            message = i18n.trf("零部件已移至{mount}（未分类）",
+                               mount=i18n.tr(MOUNT_NAMES[fields["mounting"]]))
+        else:
+            message = i18n.tr("零部件已移出文件夹（未分类）")
+        self.statusBar().showMessage(message, 4000)
 
     def _rename_part_folder(self, folder_id):
         rows = [f for f in self.db.list_part_folders() if f["id"] == folder_id]
@@ -12214,13 +13236,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, i18n.tr("元件重名"), str(exc))
             return
         after = self.db.get_project_part(part_id) or dict(before, **fields)
+        if after.get("name") != before.get("name"):
+            self._keep_device_column_widths()
         self.part_cache.clear()
-        if self.current_page_id is not None:
-            self._switch_page(self.current_page_id)
-        else:
-            self.refresh_device_list()
+        self._refresh_part_views()
         self._push_part_update(part_id, before, after, "修改元件属性")
-        self._refresh_cross_ref_index()
 
     def _delete_part(self, part_id):
         part = self._get_part(part_id)
@@ -12239,11 +13259,12 @@ class MainWindow(QMainWindow):
                      name=part['name']))
         if r != QMessageBox.StandardButton.Yes:
             return
+        page_id = self.current_page_id
         try:
             self._save_current_page()
             # Older pages may lack rendered geometry for pin-connected wires.
             for page in self.db.list_pages():
-                if page["id"] == self.current_page_id:
+                if page["id"] == page_id:
                     continue
                 removed = {el.get("uid") for el in page["elements"] if el.get("part_id") == part_id}
                 affected = [wire for wire in page["wires"] if not wire.get("_geom")
@@ -12262,19 +13283,18 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "删除失败", str(exc))
             return
         self.part_cache.pop(part_id, None)
-        if self._layout_win is not None and self._layout_win.db is self.db:
-            self._layout_win.refresh_after_part_deleted(part_id)
-        # 先刷新列表（保证用户马上看到结果），再清理当前图纸上的实例
-        self.refresh_device_list()
-        # 线束图已打开时立即同步（同一事件内，不依赖定时器）
-        if getattr(self, "_harness_win", None) is not None:
+        # 重建导航节点时 Qt 可能自动选中另一页，刷新期间不触发切页。
+        with QSignalBlocker(self.page_tree):
+            if self._layout_win is not None and self._layout_win.db is self.db:
+                self._layout_win.refresh_after_part_deleted(part_id)
+            if page_id is None:
+                self.refresh_device_list()
+                return
             try:
-                self._harness_win.refresh()
-            except RuntimeError:
-                self._harness_win = None
-        if self.current_page_id is not None:
-            try:
-                self._switch_page(self.current_page_id, save_current=False)
+                self._switch_page(page_id, save_current=False)
+                item = self.page_tree._find_page_item(page_id)
+                if item is not None:
+                    self.page_tree.setCurrentItem(item)
             except Exception as exc:
                 QMessageBox.warning(self, "刷新图纸失败", str(exc))
 
@@ -12659,8 +13679,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             i18n.trf("已清理 {n} 处重复点位/插头（每组保留第一处）", n=removed), 6000)
 
-    def _part_placement_status(self, part, placements=None, full=None):
-        """元件整体放置状态：'full' / 'partial' / 'none'（元件列表绿色与查找后缀共用）。
+    def _part_placement_status(self, part, placements=None, full=None, *, placed=None):
+        """区分查找结果中的全部放置、部分放置和未放置。
 
         规则（分层，不做一刀切）：
         - 无插头/点位：整件已放置即 full；
@@ -12682,17 +13702,16 @@ class MainWindow(QMainWindow):
         if not conns:
             return "full"
         # 与 _placed_keys_all 同源展开（整件/整插头实例覆盖其下全部插头与点位）
-        got = {(cid, pin_id) for pid, cid, pin_id
-               in self._placed_keys_all({part.get("id"): occs})
-               if pid == part.get("id")}
+        if placed is None:
+            placed = self._placed_keys_all({part.get("id"): occs})
         if uses_pin_level_symbols(full):
-            required = {(c["id"], p["id"]) for c in conns
+            required = {(part["id"], c["id"], p["id"]) for c in conns
                         for p in (c.get("pins") or [])}
         else:
-            required = {(c["id"], None) for c in conns}
+            required = {(part["id"], c["id"], None) for c in conns}
         if not required:
             return "full"
-        return "full" if required <= got else "partial"
+        return "full" if required <= placed else "partial"
 
     def _part_placement_occurrences(self, part_id, connector_id=None,
                                     pin_id=None, placements=None):
@@ -12779,6 +13798,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         view.centerOn(it)
+        return it
 
     # ---------- 查找元件 / BOM ----------
     def _select_part_row(self, part_id):
@@ -12942,9 +13962,8 @@ class MainWindow(QMainWindow):
             node = anchor
             while node is not None:
                 if node.isHidden():
-                    with QSignalBlocker(self.parts_search), QSignalBlocker(self.parts_scope):
+                    with QSignalBlocker(self.parts_search):
                         self.parts_search.clear()
-                        self.parts_scope.setCurrentIndex(0)
                     self._apply_parts_filter()
                     parent = anchor.parent()
                     while parent is not None:
@@ -12958,30 +13977,6 @@ class MainWindow(QMainWindow):
                 self.device_list.scrollToItem(
                     anchor, QAbstractItemView.ScrollHint.PositionAtCenter)
         return anchor
-
-    def _find_wire_candidates(self):
-        """查找面板「线号」候选：全部图纸页导线（当前页取画布实时数据）。
-
-        整束共号后每段导线都带同一线号，这里按（线号, 页面）去重，避免同一线号
-        在查找结果里按段重复出现；空线号与辅助导线不参与查找。
-        """
-        out, seen = [], set()
-        for page in self._all_pages_with_current():
-            for w in (page.get("wires") or []):
-                if not isinstance(w, dict) or w.get("aux_base"):
-                    continue
-                des = str(w.get("wire_designation") or "").strip()
-                if not des:
-                    continue
-                key = (des, page.get("id"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append({"uid": w.get("uid"),
-                            "page_id": page.get("id"),
-                            "page_name": page.get("name") or "",
-                            "designation": des})
-        return out
 
     def _jump_to_wire(self, page_id, uid):
         """切到导线所在页并选中、居中该导线。"""
@@ -13022,8 +14017,9 @@ class MainWindow(QMainWindow):
         placements = self._part_placements()   # 与元件列表绿色标记同一来源
         statuses = {p.get("id"): self._part_placement_status(p, placements)
                     for p in parts}
-        dlg = ComponentFindDialog(parts, placements, self._find_wire_candidates(),
-                                  self, statuses=statuses)
+        wire_tree = WireNavTree(find_only=True)
+        wire_tree.rebuild(self._wire_number_index())
+        dlg = ComponentFindDialog(parts, placements, self, statuses=statuses, wire_tree=wire_tree)
         dlg.set_type(search_type)
         result = dlg.exec()
         # 关闭查找框后焦点可能为空，主动还给画布，保证 Ctrl+Z / Ctrl+Y 等窗口快捷键可用
@@ -13032,11 +14028,7 @@ class MainWindow(QMainWindow):
             return
         wire = dlg.selected_wire()
         if wire:
-            # 与查找模式同一套连通判定：命中的是整束相连导线，而不只是这一段
-            self._show_wire_find(
-                [(wire.get("uid"), wire.get("page_id"))],
-                title=wire.get("designation") or "导线",
-                target_page_id=wire.get("page_id"))
+            self._find_wire_by_designation(wire)
             return
         target = dlg.selected_target()
         if target:
@@ -13061,8 +14053,18 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 i18n.trf("已在元件列表中选中 “{name}”", name=part.get("name") or ""), 4000)
 
-    def _project_bom_rows(self):
+    def _project_bom_rows(self, *, by_cabinet=False):
         parts = self.db.list_project_parts()
+        if by_cabinet:
+            for part in parts:
+                context, device = self.db.get_part_context(part["id"])
+                if context is not None:
+                    part.update(device_id=context.get("device_id"), remark=context.get("remark"),
+                                pin_remarks=context.get("pin_remarks"))
+                if device is not None:
+                    part.update(device_name=device.get("name"), part_number=device.get("part_number"),
+                                category=device.get("category"), subcategory=device.get("subcategory"),
+                                library_remark=device.get("remark"))
         pages = self._all_pages_with_current()
         occs = collect_occurrences(pages, {p["id"]: p for p in parts},
                                    context_fn=self.db.get_part_context)
@@ -13077,7 +14079,15 @@ class MainWindow(QMainWindow):
             selected = part.get("connector_id")
             return [c for c in devices[did] if not selected or c.get("id") == selected]
 
-        return build_bom_rows(parts, occs, connectors_for=connectors_for)
+        def remark_connectors_for(part):
+            if part.get("quantity") is not None:
+                _part, device = self.db.get_part_context(part["id"])
+                return (device or {}).get("connectors") or ()
+            return connectors_for(part)
+
+        return build_bom_rows(parts, occs, connectors_for=connectors_for,
+                              remark_connectors_for=remark_connectors_for,
+                              by_cabinet=by_cabinet and self.db.get_none_cabinet_id() is None)
 
     def action_export_bom(self, *, xlsx_only=False):
         path, _ = QFileDialog.getSaveFileName(
@@ -13090,8 +14100,9 @@ class MainWindow(QMainWindow):
             path += ".xlsx"
         try:
             check_export_target(path)
-            rows = self._project_bom_rows()
-            exporter = export_bom_csv if path.lower().endswith(".csv") else export_bom_xlsx
+            csv_output = path.lower().endswith(".csv")
+            rows = self._project_bom_rows(by_cabinet=not csv_output)
+            exporter = export_bom_csv if csv_output else export_bom_xlsx
             exporter(rows, path)
         except Exception as exc:
             QMessageBox.critical(self, i18n.tr("导出 BOM"), export_error_message(exc, path))
@@ -13164,7 +14175,7 @@ class MainWindow(QMainWindow):
                     if cab["id"] != none_cabinet
                     and all(float(cab.get(key) or 0) > 0 for key in ("w", "h", "d"))]
         update(5, "正在整理零部件清单…")
-        bom = self._project_bom_rows()
+        bom = self._project_bom_rows(by_cabinet=True)
         with TemporaryDirectory(prefix=".orange-export-", dir=Path(pdf_path).parent) as folder:
             staging = Path(folder)
             schematic = staging / "schematic.pdf"
@@ -13175,6 +14186,7 @@ class MainWindow(QMainWindow):
                            index=index, total=total))
             harness_rows = []
             harness_count = 0
+            harness_connections = []
             if self.db.get_setting(STATE_KEY):
                 update(35, "正在准备线束图…")
                 harness = HarnessWindow(self.db, self, export_only=True)
@@ -13182,7 +14194,7 @@ class MainWindow(QMainWindow):
                     harness.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
                     harness.show()
                     harness_count, harness_rows = harness.export_project_harnesses(
-                        harness_pdf, on_page=lambda index, total:
+                        harness_pdf, connection_rows=harness_connections, on_page=lambda index, total:
                         update(35 + 20 * index // total, "已导出线束图（{index}/{total}）…",
                                index=index, total=total))
                 finally:
@@ -13219,12 +14231,12 @@ class MainWindow(QMainWindow):
                 (i18n.tr("布局图"), layouts),
             ))
             update(93, "正在生成 Excel 清单…")
-            write_project_workbook(combined_xlsx, bom, harness_rows)
+            write_project_workbook(combined_xlsx, bom, harness_rows, harness_connections)
             update(98, "正在保存项目资料…")
             publish_project_files((combined_pdf, combined_xlsx), (pdf_path, xlsx_path))
         update(100, "项目资料导出完成")
 
-    def _place_part(self, part_id, connector_id=None, pin_id=None):
+    def _place_part(self, part_id, connector_id=None, pin_id=None, *, show_remark=None):
         if self._archive_view is not None:
             return
         part, dev = self._resolve_part(part_id)
@@ -13256,223 +14268,53 @@ class MainWindow(QMainWindow):
             label = i18n.trf("{noun} “{model}”", noun=noun,
                              model=conn.get('model') if conn else '')
         # 进入 "place" 模式后，Esc 或在画布点击一次都能退出 / 放置
+        if show_remark is not None:
+            part = dict(part, _placement_remark=show_remark)
         self.scene.set_pending_device(part, dev, pins_subset=pins_subset)
         what = label or f"“{part['name']}”"
         self.statusBar().showMessage(i18n.trf(
-            "放置 {what}：在画布点击放置；右键 / Esc 取消", what=what), 10000)
-
-    # ---------- 图片素材库 ----------
-    IMAGE_FILTER = ("图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg);;"
-                    "所有文件 (*.*)")
-
-    def refresh_asset_list(self):
-        """刷新图片素材库列表（缩略图 + 名称）。"""
-        if not hasattr(self, "asset_list"):
-            return
-        self.asset_list.clear()
-        if self.db is None:
-            return
-        for row in self.db.list_image_assets(with_data=True):
-            img = QImage.fromData(row.get("data") or b"")
-            if img.isNull():
-                continue
-            pm = QPixmap.fromImage(img).scaled(
-                40, 40, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation)
-            it = QListWidgetItem(QIcon(pm),
-                                 row.get("name") or i18n.trf("图片{id}", id=row['id']))
-            it.setData(Qt.ItemDataRole.UserRole, row["id"])
-            it.setToolTip(i18n.trf("{name}（拖动到图纸放置）",
-                                   name=row.get('name') or ''))
-            self.asset_list.addItem(it)
-
-    def _load_image_for_asset(self, path):
-        """读取图片文件为 QImage；SVG 等矢量格式渲染为位图。失败返回空图。"""
-        try:
-            with open(path, "rb") as f:
-                raw = f.read()
-        except OSError:
-            return QImage()
-        img = QImage.fromData(raw)
-        if not img.isNull():
-            return img
-        try:
-            from PySide6.QtSvg import QSvgRenderer
-            renderer = QSvgRenderer(path)
-            if renderer.isValid():
-                img = QImage(320, 240, QImage.Format.Format_ARGB32)
-                img.fill(Qt.GlobalColor.transparent)
-                p = QPainter(img)
-                renderer.render(p)
-                p.end()
-                return img
-        except Exception:
-            pass
-        return QImage()
-
-    def _import_image_asset(self, paths=None):
-        """导入图片到素材库（统一转 PNG 保存，随工程文件一起存放）。
-
-        paths 为空时弹出本地文件选择；从图库导入时传入图库里的真实文件路径，
-        之后的读取 / 转 PNG / 入库流程与本地导入完全一致。
-        """
-        if self.db is None:
-            return
-        if self.current_page_id is None and self._archive_view is not None:
-            return
-        if paths is None:
-            paths, _sel = QFileDialog.getOpenFileNames(
-                self, "导入图形", project_import_location(self.db), self.IMAGE_FILTER)
-        if not paths:
-            return
-        def prepare_asset(path):
-            img = self._load_image_for_asset(path)
-            if img.isNull():
-                return None
-            buf = QBuffer()
-            buf.open(QBuffer.OpenModeFlag.WriteOnly)
-            if not img.save(buf, "PNG"):
-                return None
-            record_import(path, "原理图 · 导入图形")
-            return bytes(buf.data())
-
-        added = 0
-        failed = []
-        with ImportProgress(self, "导入图形") as progress:
-            for index, path in enumerate(paths, 1):
-                filename = os.path.basename(path)
-                png = progress.run(i18n.trf("正在导入图片（{index}/{total}）：{file}",
-                                           index=index, total=len(paths), file=filename),
-                                   lambda: prepare_asset(path))
-                if png is None:
-                    failed.append(filename)
-                    continue
-                name = project_filename(self.db, os.path.splitext(filename)[0] or "图片")
-                self.db.add_image_asset(name, png)
-                added += 1
-        if failed:
-            QMessageBox.warning(self, "导入图形", i18n.trf(
-                "无法读取图片：{file}", file="\n".join(failed)))
-        if added:
-            self.refresh_asset_list()
-            self.left_tabs.setCurrentWidget(self.asset_page)   # 切到图片素材库，方便立即拖入
-            self.statusBar().showMessage(
-                i18n.trf("已导入 {n} 张图片到素材库", n=added), 4000)
-
-    def _capture_image_asset(self):
-        if self.db is None or getattr(self, "_capture_pending", False):
-            return
-        if self.current_page_id is None and self._archive_view is not None:
-            return
-        self._capture_pending = True
-        self.hide()
-        # 给桌面时间完成重绘，避免把本软件窗口残影截入图片。
-        QTimer.singleShot(250, self._finish_image_capture)
-
-    def _finish_image_capture(self):
-        from .screen_capture import capture_screen_region
-        image, error = None, None
-        try:
-            image = capture_screen_region()
-        except Exception as exc:
-            error = exc
-        finally:
-            self._capture_pending = False
-            self.show()
-            self.raise_()
-            self.activateWindow()
-        if error is not None:
-            QMessageBox.warning(self, "截图失败", str(error))
-        elif image is not None and not image.isNull():
-            self._store_captured_image(image)
-
-    def _store_captured_image(self, image):
-        if self.db is None:
-            return
-        name = time.strftime("截图_%Y%m%d_%H%M%S")
-        raw = QByteArray()
-        buffer = QBuffer(raw)
-        buffer.open(QBuffer.OpenModeFlag.WriteOnly)
-        encoded = image.save(buffer, "PNG")
-        buffer.close()
-        if not encoded:
-            QMessageBox.warning(self, "截图失败", "无法保存截图图片。")
-            return
-        try:
-            gallery().add_screenshot(name + ".png", bytes(raw))
-            aid = self.db.add_image_asset(name, bytes(raw))
-        except Exception as exc:
-            QMessageBox.warning(self, "保存截图失败", str(exc))
-            return
-        self.refresh_asset_list()
-        self.left_tabs.setCurrentWidget(self.asset_page)
-        for row in range(self.asset_list.count()):
-            item = self.asset_list.item(row)
-            if item.data(Qt.ItemDataRole.UserRole) == aid:
-                self.asset_list.setCurrentItem(item)
-                self.asset_list.scrollToItem(item)
-                break
-        self.statusBar().showMessage(i18n.tr("截图已加入图片素材库，并保存到图库/图片/截取的图片"), 5000)
-
-    def _import_image_asset_from_gallery(self):
-        """从本地图库导入图片到图片素材库。"""
-        picked = pick_gallery_files(self, multi=True, types=("image",),
-                                    title="从图库导入图形")
-        if not picked:
-            return
-        paths = [p for p in picked if type_of_name(p) == "image"]
-        if not paths:
-            QMessageBox.information(
-                self, "从图库导入图形",
-                "所选条目不是图片。图片素材库只接受图片文件，DXF / STP 请使用对应的导入功能。")
-            return
-        self._import_image_asset(paths)
+            "放置 {what}：在画布点击放置；右键取消", what=what), 10000)
 
     def _delete_selected_checked(self):
         """删除所选：若选中了交叉引用说明框则删除该条引用，否则整删。"""
         notes = [it for it in self.scene.selectedItems()
                  if isinstance(it, CrossRefNoteItem)]
-        if notes:
+        remarks = [it for it in self.scene.selectedItems() if isinstance(it, DeviceRemarkItem)]
+        if remarks:
+            for it in remarks:
+                self.scene.set_device_remark(it.owner, it.key, False)
+        elif notes:
             for it in notes:
                 self._delete_xref_note(it.owner_uid, it.ref_uid)
         else:
             self.scene.remove_selected()
 
-    def _delete_selected_asset(self):
-        item = self.asset_list.currentItem() if hasattr(self, "asset_list") else None
-        if item is None or self.db is None:
-            self.statusBar().showMessage(i18n.tr("请先在图片素材库中选择一张图片"), 3000)
-            return
-        aid = item.data(Qt.ItemDataRole.UserRole)
-        r = QMessageBox.question(
-            self, "删除图片素材",
-            i18n.trf("确定删除素材 “{name}” 吗？\n\n"
-                     "图纸中已放置的该图片也会一并删除。", name=item.text()))
-        if r != QMessageBox.StandardButton.Yes:
-            return
-        self.db.delete_image_asset_cascade(aid)
+    def _asset_library_available(self):
+        return self.db is not None and (self.current_page_id is not None or self._archive_view is None)
+
+    def _asset_icon(self, kind):
+        return self._tool_icon(kind)
+
+    def _show_asset_library(self):
+        self.left_tabs.setCurrentWidget(self.asset_page)
+
+    def _asset_library_changed(self, asset_id=None, *, notify_harness=True):
+        self.refresh_asset_list()
+        if asset_id is not None:
+            if self.db.get_image_asset(asset_id) is None:
+                self._remove_deleted_image_items(asset_id)
+            else:
+                self._refresh_scene_asset_pixmaps(asset_id)
+        if notify_harness and self._harness_win is not None:
+            self._harness_win._refresh_shared_image_assets(asset_id)
+
+    def _remove_deleted_image_items(self, aid):
         # 当前页已放置的图片同步移除（其他页已由数据库级联清理）
         for it in list(self.scene.items()):
             if isinstance(it, ImageItem) and it.element.get("asset_id") == aid:
                 self.scene.removeItem(it)
         if self.current_page_id is not None:
             self._save_current_page()
-        self.refresh_asset_list()
-
-    def _on_asset_double_clicked(self, item):
-        if item is None or self.db is None:
-            return
-        self._open_asset_editor(item.data(Qt.ItemDataRole.UserRole))
-
-    def _open_asset_editor(self, asset_id):
-        """打开图片素材配置页（旋转/翻转/亮度/对比度）。"""
-        if self.db is None or asset_id is None:
-            return
-        dlg = ImageAssetDialog(self.db, asset_id, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        self.refresh_asset_list()
-        self._refresh_scene_asset_pixmaps(asset_id)
 
     def _refresh_scene_asset_pixmaps(self, asset_id):
         """素材内容更新后刷新当前页同一素材的图片，并落盘。"""
@@ -13502,36 +14344,6 @@ class MainWindow(QMainWindow):
             self.scene.removeItem(item)
             if self.current_page_id is not None:
                 self._save_current_page()
-
-    def _asset_menu(self, pos):
-        """图片素材库右键菜单：导入 / 编辑 / 重命名 / 删除。"""
-        item = self.asset_list.itemAt(pos) if hasattr(self, "asset_list") else None
-        menu = QMenu(self)
-        act_add = menu.addAction(self._tool_icon("image"), "导入图形…")
-        act_gallery = menu.addAction(theme.gallery_icon(), "从图库导入…")
-        act_capture = menu.addAction(self._tool_icon("capture"), "截图…")
-        act_edit = menu.addAction("编辑图片…") if item is not None else None
-        act_rename = menu.addAction("重命名…") if item is not None else None
-        act_del = menu.addAction(self._tool_icon("delete"), "删除") if item is not None else None
-        chosen = menu.exec(self.asset_list.viewport().mapToGlobal(pos))
-        if chosen is act_add:
-            self._import_image_asset()
-        elif chosen is act_gallery:
-            self._import_image_asset_from_gallery()
-        elif chosen is act_capture:
-            self._capture_image_asset()
-        elif act_edit is not None and chosen is act_edit:
-            self._open_asset_editor(item.data(Qt.ItemDataRole.UserRole))
-        elif act_rename is not None and chosen is act_rename and self.db is not None:
-            aid = item.data(Qt.ItemDataRole.UserRole)
-            name, ok = QInputDialog.getText(self, "重命名图片素材", "名称：",
-                                           text=item.text())
-            if ok and name.strip():
-                self.db.rename_image_asset(aid, name.strip())
-                self.refresh_asset_list()
-        elif act_del is not None and chosen is act_del:
-            self.asset_list.setCurrentItem(item)
-            self._delete_selected_asset()
 
     def _on_dropped_image(self, payload, scene_pos):
         """从图片素材库拖入图纸：在场景位置生成可缩放图片。"""
@@ -13662,7 +14474,7 @@ class MainWindow(QMainWindow):
             if none_id is not None and cab_id == none_id:
                 # 无柜子项目不区分柜内/柜外，也不允许再新建柜子
                 menu.addAction(i18n.tr("新建元件…"), lambda: self._new_part(cab_id, "cabinet"))
-                menu.addAction("新建端子排…",
+                menu.addAction(i18n.tr("新建端子排"),
                                lambda: self._new_terminal_part(cab_id, "cabinet"))
                 add_folder_action("新建文件夹…", cab_id, "cabinet")
                 menu.addSeparator()
@@ -13670,15 +14482,8 @@ class MainWindow(QMainWindow):
             else:
                 menu.addAction(i18n.tr("新建柜子…"), self._new_cabinet)
                 menu.addSeparator()
-                menu.addAction(i18n.tr("新建柜内元件…"), lambda: self._new_part(cab_id, "cabinet"))
-                menu.addAction(i18n.tr("新建柜外元件…"), lambda: self._new_part(cab_id, "field"))
-                menu.addAction("新建端子排（柜内）…",
-                               lambda: self._new_terminal_part(cab_id, "cabinet"))
-                add_folder_action("新建柜内文件夹…", cab_id, "cabinet")
-                menu.addAction(i18n.tr("新建柜外文件夹…"),
-                               lambda: self._new_part_folder(cab_id, "field"))
-                menu.addSeparator()
-                menu.addAction(i18n.tr("柜子属性…"), lambda: self._edit_cabinet(cab_id))
+                _add_cabinet_edit_actions(menu, self.db, cab_id, self._edit_cabinet,
+                                          self._edit_device_in_library)
                 menu.addSeparator()
                 menu.addAction("删除柜子", lambda: self._delete_cabinet(cab_id))
         elif kind == "folder":
@@ -13688,7 +14493,7 @@ class MainWindow(QMainWindow):
                                     mount=i18n.tr(MOUNT_NAMES.get(mounting, ''))),
                            lambda: self._new_part(cab_id, mounting,
                                                   default_folder_id=data["id"]))
-            menu.addAction("新建端子排…",
+            menu.addAction(i18n.tr("新建端子排"),
                            lambda: self._new_terminal_part(cab_id, mounting, data["id"]))
             add_folder_action("新建子文件夹…", cab_id, mounting, data["id"])
             menu.addSeparator()
@@ -13700,7 +14505,7 @@ class MainWindow(QMainWindow):
             mount = i18n.tr(MOUNT_NAMES.get(mounting, ''))
             menu.addAction(i18n.trf("新建{mount}元件…", mount=mount),
                            lambda: self._new_part(cab_id, mounting))
-            menu.addAction(i18n.trf("新建{mount}端子排…", mount=mount),
+            menu.addAction(i18n.tr("新建端子排"),
                            lambda: self._new_terminal_part(cab_id, mounting))
             if cab_id is not None:
                 add_folder_action("新建柜外文件夹…" if mounting == "field" else "新建柜内文件夹…",
@@ -13712,31 +14517,43 @@ class MainWindow(QMainWindow):
             edit_device = menu.addAction(
                 i18n.tr("修改零部件…"), lambda: self._edit_device_in_library(device_id))
             edit_device.setEnabled(bool(device_id and self.db.get_device_full(device_id)))
-            # 移动到：选择本柜子的零部件文件夹（柜内/柜外按文件夹归属自动调整）
-            move_menu = menu.addMenu("移动到")
-            folders = self.db.list_part_folders(
-                part_row.get("cabinet_id") if part_row else None)
-            cur_fid = part_row.get("part_folder_id") if part_row else None
-            if folders:
-                for f in folders:
-                    mount = i18n.tr(MOUNT_NAMES.get(f.get("mounting") or "cabinet", ""))
-                    label = f["path"] + (i18n.trf("（{mount}）", mount=mount)
-                                        if mount else "")
-                    act = move_menu.addAction(
-                        label, lambda _fid=f["id"]: self._move_part_to_folder(data["id"], _fid))
-                    act.setCheckable(True)
-                    act.setChecked(f["id"] == cur_fid)
-                if cur_fid is not None:
-                    move_menu.addSeparator()
-                    move_menu.addAction(
-                        "移出文件夹（未分类）",
-                        lambda: self._move_part_to_folder(data["id"], None))
-            else:
-                act = move_menu.addAction("（暂无零部件文件夹）")
-                act.setEnabled(False)
             if part_row is not None and part_row.get("quantity") is not None:
-                menu.addAction("修改端子数量…",
-                               lambda: self._change_terminal_count(data["id"]))
+                change_count = menu.addAction(i18n.tr("修改端子数量…"),
+                                              lambda: self._change_terminal_count(data["id"]))
+                menu.insertAction(edit_device, change_count)
+            move_menu = menu.addMenu(i18n.tr("移动到"))
+            if part_row is not None:
+                folders = self.db.list_part_folders(part_row.get("cabinet_id"))
+                cur_fid = part_row.get("part_folder_id")
+                cur_mount = part_row.get("mounting") or "cabinet"
+                groups = MOUNT_NAMES.items() if none_id is None else [(None, "")]
+                for index, (mounting, title) in enumerate(groups):
+                    if index:
+                        move_menu.addSeparator()
+                    mount = i18n.tr(title) if title else ""
+                    label = (i18n.trf("{mount}（未分类）", mount=mount)
+                             if mount else i18n.tr("未分类"))
+                    act = move_menu.addAction(
+                        label, lambda _mount=mounting: self._move_part_to_folder(
+                            data["id"], None, mounting=_mount))
+                    act.setCheckable(True)
+                    act.setChecked(cur_fid is None and (mounting is None or cur_mount == mounting))
+                    for folder in folders:
+                        if mounting is not None and (folder.get("mounting") or "cabinet") != mounting:
+                            continue
+                        label = folder["path"] + (i18n.trf("（{mount}）", mount=mount) if mount else "")
+                        act = move_menu.addAction(
+                            label, lambda _fid=folder["id"]: self._move_part_to_folder(data["id"], _fid))
+                        act.setCheckable(True)
+                        act.setChecked(folder["id"] == cur_fid)
+            else:
+                move_menu.setEnabled(False)
+            siblings = self.db.project_part_siblings(data["id"])
+            index = siblings.index(data["id"]) if data["id"] in siblings else -1
+            for label, step in (("上移", -1), ("下移", 1)):
+                action = menu.addAction(i18n.tr(label),
+                                        lambda _step=step: self._move_part_order(data["id"], _step))
+                action.setEnabled(index >= 0 and 0 <= index + step < len(siblings))
             menu.addSeparator()
             menu.addAction(i18n.tr("删除元件"), lambda: self._delete_part(data["id"]))
         elif kind == "connector":
@@ -13761,25 +14578,28 @@ class MainWindow(QMainWindow):
                     placed = (pid, cid, None) in placed_keys
                 if placed:
                     menu.addAction("转到位置", lambda: self._locate_part(pid, cid))
+                self._add_remark_actions(menu, pid, cid, None, placed)
         elif kind == "pin":
             # 引脚节点（控制器/柜子/端子排）：仅已放置（绿色）的点位可跳转
             pid = data["part_id"]
             cid = data["connector_id"]
             pinid = data["pin_id"]
-            if (pid, cid, pinid) in self._placed_keys_all():
+            placed = (pid, cid, pinid) in self._placed_keys_all()
+            if placed:
                 menu.addAction("转到位置", lambda: self._locate_part(pid, cid, pinid))
+            self._add_remark_actions(menu, pid, cid, pinid, placed)
         elif item is None:
             # 列表空白处提供两种项目创建入口。
             has_cabinet = self.db.has_regular_cabinet()
             if none_id is not None:
                 menu.addAction(i18n.tr("新建元件…"), lambda: self._new_part(none_id, "cabinet"))
-                menu.addAction("新建端子排…",
+                menu.addAction(i18n.tr("新建端子排"),
                                lambda: self._new_terminal_part(none_id, "cabinet"))
                 menu.addSeparator()
             elif has_cabinet:
                 menu.addAction(i18n.tr("新建柜内元件…"), lambda: self._new_part(None, "cabinet"))
                 menu.addAction(i18n.tr("新建柜外元件…"), lambda: self._new_part(None, "field"))
-                menu.addAction("新建端子排（柜内）…",
+                menu.addAction(i18n.tr("新建端子排"),
                                lambda: self._new_terminal_part(None, "cabinet"))
                 menu.addSeparator()
             create_cabinet = menu.addAction(i18n.tr("新建柜子…"), self._new_cabinet)
@@ -13957,15 +14777,16 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     def action_cabinets(self):
+        page_id = self.current_page_id
         dlg = CabinetManagerDialog(self.db, self)
         dlg.library_changed.connect(self._on_library_changed)
         dlg.exec()
         self._sync_divider_button()
         self.part_cache.clear()
-        self.page_tree.reload()
+        self.page_tree.reload(page_id)
         self.refresh_device_list()
-        if self.current_page_id is not None and self.db.get_page(self.current_page_id):
-            self._switch_page(self.current_page_id)
+        if page_id is not None and self.db.get_page(page_id):
+            self._switch_page(page_id)
         else:
             pid = self.page_tree.first_page_id()
             if pid:
@@ -14033,13 +14854,58 @@ class MainWindow(QMainWindow):
         """主操作页面右键只用于“移动”：不弹菜单，按住右键拖动即可平移图纸。"""
         return
 
+    def _cross_wire_property_source(self, wire_item):
+        """查找实际跨页连通的线号，避免把仅有父子编号关系的线当作属性来源。"""
+        uid = wire_item.wire.get("uid")
+        if not uid:
+            return None
+        rows = self._wire_component(uid, self.current_page_id, include_number_family=False)
+        if not any(row["page_id"] != self.current_page_id and row["cross_names"] for row in rows):
+            return None
+        numbered = {}
+        for row in rows:
+            wire = row["wire"]
+            designation = str(wire.get("wire_designation") or "").strip()
+            if designation and not wire.get("aux_base"):
+                numbered.setdefault(designation, []).append(wire)
+        branches = [name for name, wires in numbered.items()
+                    if any(wire.get("branch_parent") for wire in wires)
+                    and uid in self._branch_find_continuations(rows, name).get(self.current_page_id, {})]
+        if len(branches) == 1:
+            sources = numbered[branches[0]]
+        elif not branches and len(numbered) == 1:
+            sources = next(iter(numbered.values()))
+            if any(wire.get("branch_parent") for wire in sources):
+                return None
+        else:
+            return None
+        return max(sources, key=lambda wire: (bool(wire.get("annot_marks")),
+                                              wire.get("annot_width") is not None))
+
     def _edit_wire_props(self, wire_item):
         """子线属性只作用于当前区段，主线属性同步到同束的非分支段。"""
         old_des = str(wire_item.wire.get("wire_designation") or "").strip()
-        dlg = WirePropertiesDialog(wire_item.wire, self)
+        old_width = wire_item.wire.get("annot_width")
+        source = self._cross_wire_property_source(wire_item) if not old_des else None
+        template = wire_item.wire
+        if source is not None:
+            template = dict(template)
+            for key in ("wire_designation", "annot_width", "annot_color", "bundle_color",
+                        "bundle_color_hex"):
+                if key in source:
+                    template[key] = source[key]
+                else:
+                    template.pop(key, None)
+            old_des = str(source["wire_designation"]).strip()
+        dlg = WirePropertiesDialog(template, self)
+        original_diameter = dlg.cb_diameter.currentText().strip()
+        original_color = dlg.cb_bundle.currentText().strip()
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         new_des = dlg.designation_text()
+        if source is not None and not new_des:
+            QMessageBox.warning(self, dlg.windowTitle(), i18n.tr("线号不能为空。"))
+            return
         if new_des and new_des != old_des:
             # 线号不允许重复：排除本线束自身的导线
             uids = {w.wire.get("uid") for w in (wire_item._connected_wires() or [])
@@ -14053,6 +14919,17 @@ class MainWindow(QMainWindow):
                     i18n.trf("线号 {des} 已被占用（页面：{pages}），请更换线号。",
                              des=new_des, pages=', '.join(pages)))
                 return
+        if source is not None:
+            updated = dlg.apply_to(dict(template))
+            local_style = {key: updated[key] for key in ("color", "line_width", "line_type", "line_spacing")
+                           if updated[key] != template.get(key)}
+            self._update_wire_designation(old_des, new_des,
+                                          width_changed=dlg.cb_diameter.currentText().strip() != original_diameter,
+                                          width=updated.get("annot_width"),
+                                          color_changed=updated["bundle_color"] != original_color,
+                                          color=updated["bundle_color"], local_wire=wire_item.wire,
+                                          local_style=local_style)
+            return
         before = self.scene.page_state()
         dlg.apply_to(wire_item.wire)
         # 线材颜色同时作为标注颜色名称，线标第二行随导线参数变化
@@ -14076,6 +14953,11 @@ class MainWindow(QMainWindow):
                 else:
                     w.wire.pop(k, None)
             w.refresh()
+        if new_des and src.get("annot_width") != old_width:
+            self._commit_wire_annotation(before["wires"], label="修改导线属性",
+                                         selected=before["selected"], sync_labels=False,
+                                         preferred_widths={new_des: src.get("annot_width")})
+            return
         self.scene.invalidate_wire_crossings()
         self.scene.mark_dirty()
         self.scene.push_page_undo(before, "修改导线属性")
@@ -14153,9 +15035,12 @@ class MainWindow(QMainWindow):
             return [point.x(), point.y()] if point is not None else None
 
         before = _copy.deepcopy(self.scene.serialize_wires())
+        preferred_widths = {}
         template = dict(wire_item.wire)
         if existing:
             template["wire_designation"] = existing
+        else:
+            template["annot_width"] = ANNOT_DEFAULT_WIDTH
         if existing and scene_pos is not None:
             # 已记录线号：不再弹框，直接在该处生成线标。
             # 线号可能只存在于同束的另一段（拆分 / 跨接）：必须先把点击段补齐，
@@ -14230,6 +15115,8 @@ class MainWindow(QMainWindow):
                 des = str(template.get("wire_designation") or "")
                 color = str(template.get("annot_color") or "").strip()
                 width = template.get("annot_width")
+                if des:
+                    preferred_widths[des.strip()] = width
                 # 被点击导线写入线号/颜色/线径；留空的项不写（线标不显示该行）
                 wire_item.wire["wire_designation"] = des
                 prefix = template.get("annot_prefix")
@@ -14246,7 +15133,7 @@ class MainWindow(QMainWindow):
                 else:
                     wire_item.wire["annot_width"] = width
                 if not existing:
-                    # 首次标注：整束共用线号与颜色，各线已有线径则保留
+                    # 首次标注时，整束共用此次选定的线号、颜色和线径。
                     for w in bundle:
                         w.wire["wire_designation"] = des
                         if prefix:
@@ -14255,16 +15142,10 @@ class MainWindow(QMainWindow):
                             w.wire["annot_color"] = color
                         else:
                             w.wire.pop("annot_color", None)
-                        if w is wire_item:
-                            if width is None:
-                                w.wire.pop("annot_width", None)
-                            else:
-                                w.wire["annot_width"] = width
-                        elif w.wire.get("annot_width") is None:
-                            if width is None:
-                                w.wire.pop("annot_width", None)
-                            else:
-                                w.wire["annot_width"] = width
+                        if width is None:
+                            w.wire.pop("annot_width", None)
+                        else:
+                            w.wire["annot_width"] = width
                 if scene_pos is not None or not existing:
                     # 手动标注：线标只出现在鼠标点击处；同束其它线不再自动画中点线标
                     mark = _click_mark()
@@ -14277,7 +15158,7 @@ class MainWindow(QMainWindow):
                     w.refresh()
                 msg = i18n.tr("已标注该处线标") if existing else \
                     i18n.trf("已标注线束（{n} 根导线）", n=len(bundle))
-        self._commit_wire_annotation(before)
+        self._commit_wire_annotation(before, preferred_widths=preferred_widths)
         self._mark_wire_nav_dirty()
         self.statusBar().showMessage(msg, 3000)
 
@@ -14312,21 +15193,25 @@ class MainWindow(QMainWindow):
         scope = self._numbered_branch_scope(wire_item, scene_pos)
         if scope is None:
             QMessageBox.information(self, i18n.tr("线号分支标注"),
-                                    i18n.tr("请选择从已有线号的分支点通向设备的导线。"))
+                                    i18n.tr("请选一段通过连接点接入已有线号的导线。"))
             return
         parent, segments, child_end = scope
-        default = self._next_branch_designation(parent)
+        existing = next((item.wire for item, _, _ in segments
+                         if item.wire.get("branch_parent") == parent
+                         and item.wire.get("wire_designation")), None)
+        existing_name = existing["wire_designation"] if existing else ""
+        default = existing_name or self._next_branch_designation(parent)
         if default is None:
             QMessageBox.information(self, i18n.tr("线号分支标注"),
                                     i18n.tr("该父线号的 1 至 100 已用完。"))
             return
-        template = dict(wire_item.wire)
-        template["annot_width"] = 0.75
+        template = dict(existing or wire_item.wire)
         settings = QSettings()
-        for field in ("annot_width", "annot_color"):
-            value = settings.value(f"wire_annotation/last_branch_{field}")
-            if value is not None:
-                template[field] = value
+        if existing is None:
+            template["annot_width"] = ANNOT_DEFAULT_WIDTH
+            color = settings.value("wire_annotation/last_branch_annot_color")
+            if color is not None:
+                template["annot_color"] = color
         dlg = WirePropertiesDialog(template, self, annotate=True, branch_of=parent,
                                    branch_default=default)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -14334,21 +15219,21 @@ class MainWindow(QMainWindow):
         designation = dlg.designation_text()
         prefix = parent + "/"
         suffix = designation[len(prefix):] if designation.startswith(prefix) else ""
-        if suffix not in {str(number) for number in range(1, MAX_BRANCH_SEQUENCE + 1)}:
+        if (designation != existing_name
+                and suffix not in {str(number) for number in range(1, MAX_BRANCH_SEQUENCE + 1)}):
             QMessageBox.warning(self, i18n.tr("分支号无效"),
                                 i18n.tr("子线号须由父线号、斜杠和 1 至 100 的序号组成（例如 GND/1）。"))
             return
         used = {name.casefold() for name in self._wire_number_index()}
-        if designation.casefold() in used:
+        if designation.casefold() in used and designation.casefold() != existing_name.casefold():
             QMessageBox.warning(self, i18n.tr("分支号重复"), i18n.tr("该子线号已被占用。"))
             return
 
         before = deepcopy(self.scene.serialize_wires())
         dlg.apply_to(template)
-        for field in ("annot_width", "annot_color"):
-            settings.setValue(f"wire_annotation/last_branch_{field}", template.get(field, ""))
+        settings.setValue("wire_annotation/last_branch_annot_color", template.get("annot_color", ""))
         self._apply_branch_annotation(parent, designation, segments, child_end, template, scene_pos)
-        self._commit_wire_annotation(before)
+        self._commit_wire_annotation(before, preferred_widths={designation: template.get("annot_width", ANNOT_DEFAULT_WIDTH)})
         self._mark_wire_nav_dirty()
         self.view.setFocus()
 
@@ -14363,12 +15248,15 @@ class MainWindow(QMainWindow):
                 pieces = self.scene.split_connected_wire_at(item, start)
                 if pieces:
                     item = pieces[1]
+            same_branch = (item.wire.get("wire_designation") == designation
+                           and item.wire.get("branch_parent") == parent)
             item.wire.update(wire_designation=designation, branch_parent=parent,
                              annot_color=template.get("annot_color") or "白色",
-                             annot_width=template.get("annot_width", 0.75),
-                             annot_marks=[])
+                             annot_width=template.get("annot_width", ANNOT_DEFAULT_WIDTH))
+            if not same_branch:
+                item.wire["annot_marks"] = []
+                item.wire.pop("annot_offsets", None)
             item.wire.pop("cross_annot_inherited", None)
-            item.wire.pop("annot_offsets", None)
             item.wire.pop("branch_child_end", None)
             if child_end is not None:
                 for key in ("a", "b"):
@@ -14377,7 +15265,7 @@ class MainWindow(QMainWindow):
                         item.wire["branch_child_end"] = key
             marked_items.append(item)
             item.refresh()
-        if scene_pos is None:
+        if scene_pos is None or any(item.wire.get("annot_marks") for item in marked_items):
             return
         candidates = [(item, item.nearest_on_path(scene_pos)) for item in marked_items]
         mark = min(((item, point) for item, point in candidates if point is not None),
@@ -14388,18 +15276,20 @@ class MainWindow(QMainWindow):
             item.wire["annot_marks"] = [[point.x(), point.y()]]
             item.refresh()
 
-    def _commit_wire_annotation(self, before):
+    def _commit_wire_annotation(self, before, *, preferred_widths=None, sync_labels=True,
+                                label="线号标注", selected=None):
         from copy import deepcopy
 
         self.scene.invalidate_wire_crossings()
         self.scene.mark_dirty()
         self._save_current_page()
-        pages = [change for change in self._sync_cross_annotations()
+        pages = [change for change in self._sync_cross_annotations(
+            preferred_widths=preferred_widths, sync_labels=sync_labels)
                  if change["page_id"] != self.current_page_id]
         if self.current_page_id is not None:
             pages.append({"page_id": self.current_page_id, "before": before,
-                          "after": deepcopy(self.scene.serialize_wires())})
-            self._push_undo({"op": "wire_annotate", "pages": pages})
+                          "after": deepcopy(self.scene.serialize_wires()), "selected": selected})
+            self._push_undo({"op": "wire_annotate", "label": label, "pages": pages})
 
     def _page_cabinet_id(self, page, folders=None):
         """页面所属柜子 id：兼容 page 自带 cabinet_id，或沿文件夹层级查找。"""
@@ -14446,7 +15336,7 @@ class MainWindow(QMainWindow):
 
         prefix = str(prefix or "W").strip() or "W"
         pages = {page["id"]: page for page in self._all_pages_with_current()}
-        selected = {self.current_page_id}
+        selected = set(pages) if scope == "all" else {self.current_page_id}
         if scope == "cabinet":
             folders = {folder["id"]: folder for folder in self.db.list_folders()}
             cabinet = self._page_cabinet_id(pages[self.current_page_id], folders)
@@ -14496,7 +15386,7 @@ class MainWindow(QMainWindow):
                     wire = records[pid, uid]
                     clear_wire_designation(wire, restore_parent=False)
                     wire.update(wire_designation=designation, annot_color="白",
-                                annot_width=0.75, annot_marks=[])
+                                annot_width=ANNOT_DEFAULT_WIDTH, annot_marks=[])
                     by_page.setdefault(pid, []).append(row)
                 for pid, rows in by_page.items():
                     if pid not in scenes:
@@ -14551,9 +15441,20 @@ class MainWindow(QMainWindow):
                     i18n.trf("线号 {des} 已被占用（页面：{pages}），请更换线号。",
                              des=new_des, pages=', '.join(pages)))
                 return
+        before = self.scene.page_state()
+        preferred_widths = {}
         for w in wires:
+            old_width = w.wire.get("annot_width")
             dlg.apply_to(w.wire)
+            width = w.wire.get("annot_width")
+            if new_des and width != old_width:
+                preferred_widths[new_des] = width
             w.refresh()
+        if preferred_widths:
+            self._commit_wire_annotation(before["wires"], label="修改导线属性",
+                                         selected=before["selected"], sync_labels=False,
+                                         preferred_widths=preferred_widths)
+            return
         self.scene.invalidate_wire_crossings()
         self.scene.mark_dirty()
         self._mark_wire_nav_dirty()
@@ -14601,28 +15502,50 @@ class MainWindow(QMainWindow):
         if self.scene.read_only or self.db is None or self.current_page_id is None:
             return
         items = [item for item in reversed(self.scene.items())
-                 if isinstance(item, DeviceItem) and item.isSelected()]
-        if not items:
-            self.statusBar().showMessage(i18n.tr("请先选中要剪切的零部件"), 3000)
+                 if isinstance(item, (DeviceItem, CrossBlockItem)) and item.isSelected()]
+        wires = [wire for wire in self._selected_wires() if len(wire._points) >= 2]
+        owner_ids = {item.element["uid"] for item in items}
+        wire_ids = {wire.wire["uid"] for wire in wires}
+        wires.extend(wire for wire in self.scene.items() if isinstance(wire, WireItem)
+                     and wire.wire["uid"] not in wire_ids
+                     and (wire.wire.get("aux_base") or {}).get("uid") in wire_ids
+                     and (wire.wire.get("a") or {}).get("el") in owner_ids)
+        if not items and not wires:
+            self.statusBar().showMessage(i18n.tr("请先选中要剪切的图元"), 3000)
             return
         records = [dict(deepcopy(item.element), x=item.pos().x(), y=item.pos().y()) for item in items]
+        self._cut_schematic_wires = [{"points": [point.toTuple() for point in wire._points],
+                                      "wire": deepcopy(wire.wire)} for wire in wires]
         self.scene.set_mode("select")
-        self.scene.remove_selected(items=items, label="剪切零部件")
+        self.scene.remove_selected(items=items + wires, label="剪切图元")
         self._cut_schematic_parts = records
         self._schematic_clipboard = None
         self._save_current_page()
-        self.statusBar().showMessage(i18n.trf("已剪切 {n} 个零部件，将鼠标移到图纸上按 Ctrl+V 粘贴",
-                                               n=len(records)), 5000)
+        self.statusBar().showMessage(i18n.trf("已剪切 {n} 个图元，粘贴时以鼠标位置为准",
+                                               n=len(records) + len(wires)), 5000)
 
     def _place_cut_schematic_parts(self, position):
         records = self._cut_schematic_parts
-        if not records or self.scene.read_only or self.db is None or self.current_page_id is None:
+        wires = self._cut_schematic_wires
+        if not (records or wires) or self.scene.read_only or self.db is None or self.current_page_id is None:
             return
         placed = list(self._placement_occurrences(self._all_pages_with_current()))
-        anchor = records[0]
-        delta = self.scene._snap(position) - QPointF(anchor["x"], anchor["y"])
+        anchor = QPointF(records[0]["x"], records[0]["y"]) if records else QPointF(*wires[0]["points"][0])
+        delta = self.scene._snap(position) - anchor
+        if any(self.scene._wire_overlap_blocked([QPointF(*point) + delta for point in wire["points"]])
+               for wire in wires if len(wire["points"]) >= 2):
+            self.statusBar().showMessage(i18n.tr("此处会与已有导线重叠，请选择其他位置粘贴"), 4000)
+            return
         items = []
         for original in records:
+            data = deepcopy(original)
+            data.update(x=original["x"] + delta.x(), y=original["y"] + delta.y())
+            if data.get("type") == "cross_block":
+                if any(element.get("uid") == data["uid"] for page in self._all_pages_with_current()
+                       for element in page["elements"]):
+                    return
+                items.append(CrossBlockItem(data, scene_ref=self.scene))
+                continue
             part_id = original.get("part_id")
             part, device = self._resolve_part(part_id)
             if part is None:
@@ -14634,8 +15557,6 @@ class MainWindow(QMainWindow):
                 if occurrence.get("uid") == original["uid"] or self._placement_blocked(new, occurrence):
                     self.statusBar().showMessage(self._placement_conflict_text(new, occurrence), 5000)
                     return
-            data = deepcopy(original)
-            data.update(x=original["x"] + delta.x(), y=original["y"] + delta.y())
             for note in self.scene._element_xref_notes(data):
                 for field, shift in (("x", delta.x()), ("y", delta.y())):
                     if note.get(field) is not None:
@@ -14657,24 +15578,35 @@ class MainWindow(QMainWindow):
         self.scene.clearSelection()
         for item in items:
             self.scene.addItem(item)
-            for note in self.scene._element_xref_notes(item.element):
-                self.scene._add_xref_note_item(item, item.element, note)
+            if isinstance(item, DeviceItem):
+                for note in self.scene._element_xref_notes(item.element):
+                    self.scene._add_xref_note_item(item, item.element, note)
             item.setSelected(True)
+        from .wire_clipboard import clone_wires
+        moved_wires = clone_wires(wires, delta.x(), delta.y(), self._ensure_net,
+                                  element_ids={item.element["uid"] for item in items})
+        for data in moved_wires:
+            wire = WireItem(data, scene_ref=self.scene)
+            self.scene.addItem(wire)
+            wire.setSelected(True)
+        self.scene._refresh_aux_wires()
         self._cut_schematic_parts = []
+        self._cut_schematic_wires = []
         self.scene.set_mode("select")
         self.scene.invalidate_wire_crossings()
         self.scene.mark_dirty()
-        self.scene.push_page_undo(before, "粘贴零部件")
+        self.scene.push_page_undo(before, "粘贴图元")
         self.scene.elements_changed.emit()
         self._save_current_page()
+        self._refresh_cross_ref_tree()
         self.view.setFocus()
-        self.statusBar().showMessage(i18n.trf("已粘贴 {n} 个零部件", n=len(items)), 3000)
+        self.statusBar().showMessage(i18n.trf("已粘贴 {n} 个图元", n=len(items) + len(moved_wires)), 3000)
 
     def _copy_schematic_selection(self):
         """复制选中的导线、图形和文字备注，并同时提供纯文字剪贴板。"""
         wires = [{"points": [[p.x(), p.y()] for p in item._points],
                   "wire": deepcopy(item.wire)}
-                 for item in self._selected_wires() if len(item._points) >= 2]
+                 for item in self.scene.wire_copy_selection(self._selected_wires())]
         # 按底层到顶层保存图形，粘贴后保留原来的叠放顺序。
         shapes = [dict(deepcopy(item.element), x=item.pos().x(), y=item.pos().y())
                   for item in reversed(self.scene.items())
@@ -14687,6 +15619,7 @@ class MainWindow(QMainWindow):
         if not wires and not shapes and not texts:
             return
         self._cut_schematic_parts = []
+        self._cut_schematic_wires = []
         self._schematic_clipboard = (wires, shapes, texts)
         self._schematic_clipboard_source = (id(self.db), self.current_page_id)
         self._schematic_paste_count = 0
@@ -14701,11 +15634,11 @@ class MainWindow(QMainWindow):
         """剪切的零部件粘贴到鼠标位置，复制的图元按原有规则粘贴。"""
         if self._archive_view is not None or self.db is None or self.current_page_id is None:
             return
-        if self._cut_schematic_parts:
+        if self._cut_schematic_parts or self._cut_schematic_wires:
             viewport = self.view.viewport()
             cursor = viewport.mapFromGlobal(QCursor.pos())
             if not viewport.isVisible() or not viewport.rect().contains(cursor):
-                self.statusBar().showMessage(i18n.tr("请将鼠标移到原理图上再按 Ctrl+V 粘贴"), 4000)
+                self.statusBar().showMessage(i18n.tr("请将鼠标移到原理图上再粘贴"), 4000)
                 return
             self._place_cut_schematic_parts(self.view.mapToScene(cursor))
             return
@@ -14781,6 +15714,11 @@ class MainWindow(QMainWindow):
             self.view.setFocus()
         self.statusBar().showMessage(i18n.trf("已粘贴 {n} 个图元", n=len(made)), 3000)
 
+    def _select_line_mode(self, mode):
+        self._line_mode = mode
+        if self.scene.mode != mode:
+            self._enter_mode(mode)
+
     def _enter_mode(self, mode):
         """统一入口：切换绘图指令；再次点击同一模式按钮即退出该模式。
 
@@ -14803,16 +15741,17 @@ class MainWindow(QMainWindow):
         self.scene.set_mode(mode)
         self.view.setFocus()
         hints = {
-            "select": "选择模式：单击选中元件，拖动平移画布（右键按住）；Esc 可随时回到此模式",
-            "line": ("画线模式（F8）：单击起点 → 单击加折点；点引脚 / 线束端点 / 已有线"
-                     "自动相连；双击 / 右键 / Enter 结束，Backspace 撤销上一点，Esc 退出"),
+            "select": "选择模式：单击选中元件，按住右键拖动平移画布",
+            "line": ("画线模式：单击起点 → 单击加折点；点引脚 / 线束端点 / 已有线"
+                     "自动相连；双击或右键结束"),
+            "line_diagonal": i18n.tr("画斜线：单击起点，再单击终点，直接连接两点"),
             "arrow": "箭头模式：按住拖动画箭头（方向跟随拖拽方向）；双击已画箭头可改颜色/大小/线型",
             "find": "查找模式：点击一根导线，随后弹出查找窗口；命中的页面与导线显示为绿色",
             "text": "文字模式：点击图纸空白处添加备注；双击已有备注可修改内容（留空删除）",
             "rect": "矩形工具：按住左键拖出矩形；线色/线型取上方导线属性工具栏，填充色取填充按钮",
             "ellipse": "椭圆工具：按住左键拖出椭圆；线色/线型取上方导线属性工具栏，填充色取填充按钮",
-            "wire_break": "中断点：点击导线，在该处把线束打断（保留中断点位置）；Esc 退出",
-            "wire_glue": "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）；Esc 退出",
+            "wire_break": "中断点：点击导线，在该处把线束打断（保留中断点位置）",
+            "wire_glue": "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）",
         }
         self.statusBar().showMessage(hints.get(mode, ""), 10000)
 
@@ -14833,7 +15772,7 @@ class MainWindow(QMainWindow):
         if self.scene.mode == "find":
             self.page_tree.clear_find_results()
             self._clear_find_highlight()
-        if self.scene.mode in (*REPEAT_CONNECT_MODES, "line", "place", "crossref", "crossblock",
+        if self.scene.mode in (*REPEAT_CONNECT_MODES, *WIRE_DRAW_MODES, "place", "crossref", "crossblock",
                                "find", "text", "rect", "ellipse", "arrow", "annotate",
                                "branch_annot", "terminal_place", "wire_break", "wire_glue"):
             self.scene.set_mode("select")
@@ -15094,7 +16033,7 @@ class MainWindow(QMainWindow):
         for w in ([self.menuBar(), self.page_tree, self.device_list,
                    self.dock_lib, self.wire_toolbar, self.schematic_export_toolbar]
                   + getattr(self, "_toolbar_lock_widgets", [])
-                  + ([self.wire_nav] if getattr(self, "wire_nav", None) is not None else [])):
+                  + ([self.wire_nav_page] if getattr(self, "wire_nav_page", None) is not None else [])):
             w.setEnabled(not on)
         for a in (getattr(self, "_menu_actions", []) + getattr(self, "_toolbar_actions", [])
                   + [getattr(self, "act_settings", None)]):
@@ -15126,7 +16065,7 @@ class MainWindow(QMainWindow):
             self._sync_wire_color_button(self._default_toolbar_color())
         kind = ((self._terminal_place_state or {}).get("kind")
                 if mode == "terminal_place" else None)
-        self._style_mode_btns(mode == "line", mode in ("crossref", "crossblock"),
+        self._style_mode_btns(mode in WIRE_DRAW_MODES, mode in ("crossref", "crossblock"),
                               mode == "find", mode == "text",
                               mode == "rect", mode == "ellipse", mode == "annotate",
                               mode == "terminal_place" and kind == "terminal",
@@ -15155,23 +16094,23 @@ class MainWindow(QMainWindow):
             # 刚进入查找模式不锁，便于先切换页面、再选其它页面的导线
             self._apply_find_lock("window" if self._find_win is not None else None)
         hints = {
-            "crossref": "跨接模式：点击导线任意点输入跨接名称，不同页面同名自动连通；Esc 退出",
-            "crossblock": "跨接块模式：点击空白放置虚线方块，双击方块编辑名称与点位数；Esc 退出",
-            "annotate": "线号标注：点击导线为其线束设置线号 / 线径 / 颜色；代表线自动显示标签；Esc 退出",
+            "crossref": "跨接模式：点击导线任意点输入跨接名称，不同页面同名自动连通",
+            "crossblock": "跨接块模式：点击空白放置虚线方块，双击方块编辑名称与点位数",
+            "annotate": "线号标注：点击导线为其线束设置线号 / 线径 / 颜色；代表线自动显示标签",
             "branch_annot": (
-                "线号分支标注：点击已标线号的导线，为该段生成“父线号 + 字母”分支号；Esc 退出"),
+                "线号分支标注：点击已标线号的导线，为该段设置分支号"),
             "terminal_place": (
-                "点位放置：点击图纸放置选中点位；Esc 取消" if kind == "pin"
-                else ("电控柜端子放置：点击图纸放置下一个点位；Esc 退出" if kind == "cabinet"
-                      else "端子排放置：点击图纸放置下一个端子点位；Esc 退出")),
+                "点位放置：点击图纸放置选中点位" if kind == "pin"
+                else ("电柜插头放置：点击图纸放置下一个点位" if kind == "cabinet"
+                      else "端子排放置：点击图纸放置下一个端子点位")),
             "find": "查找模式：点击一根导线，随后弹出查找窗口；命中的页面与导线显示为绿色",
             "text": "文字模式：点击图纸空白处添加备注；双击已有备注可修改内容（留空删除）",
             "rect": "矩形工具：按住左键拖出矩形；线色/线型取上方导线属性工具栏，填充色取填充按钮",
             "ellipse": "椭圆工具：按住左键拖出椭圆；线色/线型取上方导线属性工具栏，填充色取填充按钮",
-            "wire_break": "中断点：点击导线，在该处把线束打断（保留中断点位置）；Esc 退出",
-            "wire_glue": "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）；Esc 退出",
-            "repeat_connect_pick": i18n.tr("重复连接：点选一根样板导线，按 Enter 确认。Esc 退出"),
-            "repeat_connect": i18n.tr("重复连接：沿样板线段等长出线。点击起点，移动鼠标选择出线侧，再点击确认。Esc 退出"),
+            "wire_break": "中断点：点击导线，在该处把线束打断（保留中断点位置）",
+            "wire_glue": "粘合线束：依次点击两根导线（未连接末端重合则并成一条线）",
+            "repeat_connect_pick": i18n.tr("重复连接：点选样板导线，按 Ctrl 可多选，按 Enter 确认。"),
+            "repeat_connect": i18n.tr("重复连接：复制所选样板的完整路径。点击起点，移动鼠标选择出线侧，再点击确认。"),
         }
         if mode in hints:
             self.statusBar().showMessage(hints[mode], 0 if mode == "repeat_connect_pick" else 10000)
@@ -15468,6 +16407,7 @@ class MainWindow(QMainWindow):
             # PDF 固定按白纸黑线渲染：深色主题下图纸会反色（白线落在白纸上）
             _canvas.DARK_CANVAS = False
             self.scene.pdf_export_mode = True      # 不画背景网格
+            self.scene.refresh_remark_ink()
             self.scene.clearSelection()
             self.scene.set_find_highlight(set())
             self._find_highlight = {}
@@ -15511,6 +16451,7 @@ class MainWindow(QMainWindow):
             buffer.close()
             _canvas.DARK_CANVAS = old_dark
             self.scene.pdf_export_mode = False
+            self.scene.refresh_remark_ink()
             self._find_highlight = keep_highlight
             if self.current_page_id != keep:
                 self._switch_page(keep, save_current=False)
@@ -15561,6 +16502,7 @@ class MainWindow(QMainWindow):
             check_export_target(path)
             _canvas.DARK_CANVAS = False
             self.scene.pdf_export_mode = True
+            self.scene.refresh_remark_ink()
             for index, page in enumerate(pages):
                 if page["id"] != self.current_page_id:
                     self._switch_page(page["id"], save_current=False)
@@ -15599,6 +16541,7 @@ class MainWindow(QMainWindow):
             buffer.close()
             _canvas.DARK_CANVAS = old_dark
             self.scene.pdf_export_mode = False
+            self.scene.refresh_remark_ink()
             if self.current_page_id != keep:
                 self._switch_page(keep, save_current=False)
                 self.page_tree.reload(keep)
@@ -15708,6 +16651,7 @@ class MainWindow(QMainWindow):
         self._refresh_drawing_language()
 
     def _refresh_drawing_language(self):
+        self.scene.refresh_device_remarks()
         for item in self.scene.items():
             if isinstance(item, TextNoteItem):
                 item.refresh_drawing_text()
@@ -15825,6 +16769,19 @@ class MainWindow(QMainWindow):
             return False
         category_edits = dlg.category_language_table.edits()
         category_presentation.save_names(category_edits)
+        _s.setValue(STYLE_KEY, {"family": dlg.cb_remark_font.currentFont().family(),
+                               "size": dlg.sp_remark_size.value(),
+                               "color": dlg.btn_remark_color._color,
+                               "max_dist": dlg.sp_remark_distance.value()})
+        blocks = [item for item in self.scene.items() if isinstance(item, CrossBlockItem)
+                  and item.element.get("show_pin_remarks")]
+        for block in blocks:
+            block.prepareGeometryChange()
+        _s.setValue(CROSS_TABLE_STYLE_KEY, {"family": dlg.cross_table_font.currentFont().family(),
+                                           **{key: field.value() for key, field in dlg.cross_table_fields.items()}})
+        for block in blocks:
+            block.update()
+        self.scene.refresh_device_remarks()
         dim_size = dlg.sp_cabinet_dim_size.value()
         snap_size = dlg.sp_hole_dim_snap.value()
         snap_size_changed = snap_size != dimension_snap_size()
@@ -15895,7 +16852,6 @@ class MainWindow(QMainWindow):
                                (ANNOT_FONT_SIZE_KEY, style["font_size"]),
                                (ANNOT_TEXT_COLOR_KEY, style["text_color"]),
                                (ANNOT_SLASH_COLOR_KEY, style["slash_color"]),
-                               (ANNOT_DEFAULT_WIDTH_KEY, style["default_width"]),
                                (ANNOT_MAX_DIST_KEY, style["max_dist"])):
                 _s.setValue(key, value)
             for it in self.scene.items():
@@ -16135,8 +17091,7 @@ class MainWindow(QMainWindow):
         # 悬停提示同步显示当前快捷键
         tips = {
             "line": ("画线", self.btn_line,
-                     "正交折线：单击起点/折点，点到引脚或已有线自动相连；"
-                     "双击 / 右键 / Enter 结束，Backspace 撤销上一点；再点一下退出"),
+                     i18n.tr("点图标画线，点右侧小三角选择正交画线或两点斜线。")),
             "repeat_connect": ("重复连接", self.btn_repeat_connect,
                                "可先选样板导线，或进入后点选导线并按 Enter。Esc 退出"),
             "cross": ("跨接", self.btn_cross,
@@ -16194,8 +17149,9 @@ class MainWindow(QMainWindow):
         self._dark = theme.is_dark(key)
         theme.apply_app(key)
         self._refresh_navigation_icons()
-        for kind, button in self._parts_browse_buttons.items():
-            button.setIcon(self._tool_icon(kind))
+        for buttons in (self._parts_browse_buttons, self._wire_browse_buttons):
+            for kind, button in buttons.items():
+                button.setIcon(self._tool_icon(kind))
         self.lib_panel.refresh_icons()
         if persist:
             theme.save_key(key)
@@ -16204,6 +17160,9 @@ class MainWindow(QMainWindow):
         # 图纸底色跟随主题：深色主题下线条/文字自动反相为浅色
         from . import canvas as canvas_mod
         canvas_mod.DARK_CANVAS = theme.CANVAS[key]["dark"]
+        if getattr(self, "_find_win", None) is not None:
+            self._find_win.wire_color_legend.refresh_colors(canvas_mod.DARK_CANVAS)
+        self.scene.refresh_remark_ink()
         # 重绘工具栏图标与模式按钮（选中浅红 / 未选中跟随底色）
         if hasattr(self, "_icon_buttons"):
             self._refresh_tool_icons()
@@ -16216,7 +17175,7 @@ class MainWindow(QMainWindow):
             mode = self.scene.mode
             kind = ((self._terminal_place_state or {}).get("kind")
                     if mode == "terminal_place" else None)
-            self._style_mode_btns(mode == "line", mode in ("crossref", "crossblock"),
+            self._style_mode_btns(mode in WIRE_DRAW_MODES, mode in ("crossref", "crossblock"),
                                   mode == "find", mode == "text",
                                   mode == "rect", mode == "ellipse", mode == "annotate",
                                   mode == "terminal_place" and kind == "terminal",
@@ -16257,10 +17216,19 @@ class MainWindow(QMainWindow):
             self._layout_win.refresh_devices(graphics_changed=True)
             self._layout_win.reload()
         self._sync_divider_button()
-        if self.current_page_id is not None:
-            self._switch_page(self.current_page_id)
-        else:
-            self.refresh_device_list()
+        self._refresh_part_views()
+
+    def _refresh_part_views(self):
+        """后台同步元件列表和当前图纸，保留主窗口和导航的当前位置。"""
+        if self.current_page_id is not None and self._archive_view is None:
+            self.scene.load_elements(self.scene.serialize(), self._resolve_part,
+                                     self.scene.serialize_wires())
+            if self._prune_dangling_xref_notes():
+                self._save_current_page()
+            if self._find_win is not None:
+                self._find_win.sync_page(self.current_page_id)
+        self._refresh_timer.stop()
+        self._flush_scene_refresh(elements_changed=True)
 
     def _confirm_discard(self):
         if self.db.path is None:

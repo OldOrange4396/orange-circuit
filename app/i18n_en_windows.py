@@ -226,9 +226,7 @@ EN_MAP = {
     "第 1 步：单击确定起点（可落在引脚 / 线束端点 / 导线上）":
         "Step 1: click to set the start point (pin / bundle end / wire)",
     "第 2 步：已加 {n} 个折点 · 继续单击加折点，": "Step 2: {n} vertices added · click to add more, ",
-    "双击 / 右键 / Enter 结束": "double-click / right-click / Enter to finish",
-    "Backspace 撤销上一点   ·   Esc 退出画线":
-        "Backspace undo last point   ·   Esc exit drawing",
+    "双击或右键结束": "double-click or right-click to finish",
     "连接到导线": "Connect to Wire",
     "点位 “{key}” 与一根导线重叠但尚未连接，\n是否将该点位连接到这根导线上？":
         "Pin “{key}” overlaps a wire but is not connected.\nConnect this pin to that wire?",

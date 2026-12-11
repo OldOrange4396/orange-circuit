@@ -67,6 +67,9 @@ def mode_icon(kind, color=None):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(col)
         p.drawEllipse(QPointF(3, 18), 2.2, 2.2)
+    elif kind == "line_diagonal":
+        p.setPen(_pen(1.8))
+        p.drawLine(QPointF(3, 17), QPointF(17, 3))
     elif kind == "repeat_connect":
         # 一根主线接三处并排点位。
         p.setPen(_pen(1.5))

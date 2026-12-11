@@ -1273,7 +1273,7 @@ class CustomHoleCanvas(QGraphicsView):
                 p0 = self.draft[-1]
                 if self.add_segment(p0, (x, y)):
                     self.draft = [(x, y)]
-                    return "线段已生成：回车结束，或继续输入下一点。"
+                    return "线段已生成，可继续输入下一点。"
                 return "线段：起点与终点不能重合。"
             self.draft = [(x, y)]
             self.viewport().update()
@@ -2125,7 +2125,7 @@ class CustomHoleCanvas(QGraphicsView):
                 if self.add_segment(p0, (x, y)):
                     self.draft = [(x, y)]
                     if callable(self.status_cb):
-                        self.status_cb("线段已生成：回车结束，或继续点击下一点。")
+                        self.status_cb("线段已生成，可继续点击下一点。")
                 else:
                     if callable(self.status_cb):
                         self.status_cb("线段：起点与终点不能重合。")
@@ -2699,17 +2699,16 @@ class CustomHoleDialog(QDialog):
         form.addRow(name_label + ":", self.ed_name)
         tip = QLabel("直线 / 圆 / 方块：各自图标绘制，拖拽时有动态预览，"
                      "也可在坐标行输入精确数值后点「移动 / 绘制」。\n"
-                     "直线每次点击生成一段独立线段，回车或双击结束；"
+                     "直线每次点击生成一段独立线段，双击结束；"
                      "可开「正交」或「X / Y 对齐」只画横线 / 竖线。\n"
                      "选择：点中图形后输入 X / Y 移动；「图形设定」改尺寸；"
-                     "选中直线段可直接改起点、终点坐标；Del 删除选中图形。\n"
+                     "选中直线段可直接改起点、终点坐标。\n"
                      "标注：捕捉自动识别（顶点 / 边 / 圆心 / 圆周 / 孔位中心），"
                      "选择线性 / 对齐 / 半径 / 直径后点两点，再拖动鼠标定位置；"
                      "双击数字改值即可驱动图形；选择模式下可拖标注线（正交）或数字（自由）。\n"
                      "修剪：先用「选择」点一条线，再点剪刀，点击要删除的一侧；"
                      "剪完自动回到选择模式。\n"
-                     "镜像以坐标轴为基准：水平镜像 = X 轴，垂直镜像 = Y 轴。\n"
-                     "ESC 回到选择模式；撤销使用设置里的撤销快捷键。")
+                     "镜像以坐标轴为基准：水平镜像 = X 轴，垂直镜像 = Y 轴。")
         tip.setStyleSheet("color:palette(mid);")
         tip.setWordWrap(True)
         form.addRow(tip)
@@ -2952,7 +2951,7 @@ class CustomHoleDialog(QDialog):
             length = self.sp_len.value()
             if length <= 1e-9:
                 self.canvas.draft = [start]
-                msg = "已设置起点，请输入长度后回车（或直接点下一点）。"
+                msg = "已设置起点，可输入长度或直接点下一点。"
             else:
                 rad = math.radians(deg)
                 end = (start[0] + length * math.cos(rad),
@@ -2974,7 +2973,7 @@ class CustomHoleDialog(QDialog):
             if (abs(end[0] - start[0]) < 1e-9
                     and abs(end[1] - start[1]) < 1e-9):
                 self.canvas.draft = [start]
-                msg = "已设置起点，请输入终点 X / Y 后回车（或直接点对角点）。"
+                msg = "已设置起点，可输入终点 X / Y 或直接点对角点。"
             else:
                 if self.canvas.add_rect(start[0], start[1], end[0], end[1]):
                     self.canvas.draft = []
@@ -3019,8 +3018,8 @@ class CustomHoleDialog(QDialog):
         self.canvas._sync_cursor()
         self._sync_inputs()
         hints = {
-            "select": "选择：点图形或线段；输入 X / Y 移动，或旋转 / 镜像；Del 删除。",
-            "line": "直线：每次点击生成一段独立线段；回车 / 双击结束；可开正交 / X / Y 对齐。",
+            "select": "选择：点图形或线段；输入 X / Y 移动，或旋转 / 镜像。",
+            "line": "直线：每次点击生成一段独立线段；双击结束；可开正交 / X / Y 对齐。",
             "rect": "方块：点第一个角点后移动鼠标预览，再点对角点；也可输入 X / Y / 宽 / 高。",
             "circle": "圆：点圆心后移动鼠标预览半径，再点圆周；也可输入圆心 / 半径。",
             "text": "文字：点击画布落点后输入多行文字；选择模式下可拖动，双击可改字体 / 字号 / 颜色。",

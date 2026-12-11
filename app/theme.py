@@ -8,11 +8,12 @@
   的纸面颜色，因此换主题不会改变 PDF / DXF / PNG / BOM 的工程图外观。
 """
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, QSize, Qt
 from PySide6.QtGui import (QColor, QGuiApplication, QIcon, QImage, QPainter, QPalette,
                            QPainterPath, QPen, QPicture, QPixmap, QRegion)
-from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QToolButton, QVBoxLayout, QWidget
 
 THEME_KEY = "ui/theme"
 _SLATE_BACKGROUND = "#454f61"
@@ -196,6 +197,8 @@ QMainWindow, QDialog {{ background: {bg}; }}
 QMenuBar {{ background: {panel}; color: {fg}; padding: 2px; }}
 QMenuBar::item {{ padding: 4px 10px; border-radius: 4px; }}
 QMenuBar::item:selected {{ background: {menu_hover}; }}
+QMenuBar#schematicMenuBar {{ padding: 3px 2px 0; }}
+QMenuBar#schematicMenuBar::item {{ padding: 2px 10px; }}
 QMenu {{ background: {panel}; color: {fg}; border: 1px solid {border}; padding: 4px; }}
 QMenu::item {{ padding: 5px 22px 5px 14px; border-radius: 4px; }}
 /* 勾选栏使用与普通菜单相同的左侧留白，保持文字起点一致。 */
@@ -204,6 +207,8 @@ QMenu[menuIndicatorInPadding="true"]::indicator {{ width: 14px; }}
 QMenu::item:selected {{ background: {menu_hover}; color: {accent}; }}
 QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
 QToolBar {{ background: {panel}; border: none; spacing: 4px; padding: 3px 6px; }}
+QToolBar#main_toolbar, QToolBar#main_toolbar_2, QToolBar#wire_toolbar,
+QToolBar#schematic_export_toolbar {{ spacing: 2px; padding: 1px 4px; }}
 QWidget#drawingToolbar {{ background: {bg}; }}
 QWidget#drawingToolbar QLabel, QWidget#schematicToolbarSpacer {{ background: transparent; }}
 QFrame#previewBox {{ background: {panel}; border: 1px solid {border_strong}; border-radius: 4px; }}
@@ -219,6 +224,7 @@ QWidget#propPanel {{ background: {panel}; }}
 QWidget#propPanel QLabel {{ background: transparent; }}
 QToolBar#mainToolbarSeparator {{ background: {border_strong}; border: none; margin: 0; padding: 0; }}
 QToolBar::separator {{ background: {border}; width: 1px; margin: 4px 6px; }}
+QToolBar#main_toolbar::separator, QToolBar#main_toolbar_2::separator {{ margin: 4px 3px; }}
 QToolButton {{ border: 1px solid transparent; border-radius: 6px; padding: 2px; }}
 QToolButton:hover {{ background: {hover}; border-color: {border}; }}
 QToolButton:pressed {{ background: {pressed}; }}
@@ -240,7 +246,13 @@ QTreeWidget#schematicPartsTree {{ border: none; }}
 QSpinBox:disabled, QDoubleSpinBox:disabled {{
     color: {disabled_fg}; background: {disabled_bg}; border-color: {border};
 }}
-QComboBox {{ padding: 2px 6px; }}
+QComboBox {{ padding: 2px 16px 2px 6px; }}
+QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right;
+                       width: 12px; margin: 4px 1px; border-left: 1px solid {border}; }}
+QComboBox::down-arrow, QToolButton::menu-arrow {{ image: url("{dropdown_arrow}");
+                                                  width: 6px; height: 6px; }}
+QToolButton::menu-button {{ width: 12px; border: none; margin: 5px 0;
+                            border-left: 1px solid {border}; }}
 QTreeWidget::item, QListWidget::item {{ padding: 3px 2px; border-radius: 4px; }}
 QTreeWidget::item:selected, QListWidget::item:selected {{
     background: {sel_bg}; color: {sel_fg};
@@ -259,6 +271,7 @@ QTableWidget {{ background: {input}; alternate-background-color: {alt}; color: {
 QTableWidget::item {{ padding: 4px 6px; }}
 QTableWidget::item:selected {{ background: {sel_bg}; color: {sel_fg}; }}
 QTabWidget::pane {{ border: 1px solid {border}; border-radius: 8px; background: {panel}; }}
+QTabWidget#harnessPartsTabs::pane {{ border: none; background: transparent; }}
 QTabBar::tab {{ background: transparent; color: {sub}; padding: 6px 8px;
                margin-right: 2px; border: 1px solid transparent; border-radius: 6px; }}
 QTabBar::tab:selected {{ background: {tab_sel}; color: {accent}; border: 1px solid {border}; }}
@@ -300,6 +313,12 @@ QScrollBar::handle:horizontal:hover {{ background: {scroll_hover}; }}
 QSplitter::handle {{ background: {splitter}; }}
 QSplitter::handle:horizontal {{ width: 4px; }}
 QSplitter::handle:vertical {{ height: 4px; }}
+QSplitter#harnessLeftSplitter::handle:vertical {{
+    height: 9px;
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+        stop: 0 transparent, stop: 0.44 transparent, stop: 0.441 {border_strong},
+        stop: 0.559 {border_strong}, stop: 0.56 transparent, stop: 1 transparent);
+}}
 QSplitter[schematicGrip="true"]::handle,
 QMainWindow[schematicGrips="true"]::separator {{
     background: transparent; border: none;
@@ -309,7 +328,9 @@ QMainWindow[schematicGrips="true"]::separator {{ width: 7px; height: 7px; }}
 
 
 def qss(key):
-    return _QSS_TEMPLATE.format(**palette(key))
+    arrow = "dropdown_light.svg" if is_dark(key) else "dropdown_dark.svg"
+    asset = Path(__file__).resolve().parent / "assets" / arrow
+    return _QSS_TEMPLATE.format(dropdown_arrow=asset.as_posix(), **palette(key))
 
 
 def drawing_toolbar(*rows):
@@ -365,9 +386,49 @@ def icon_accent(light, dark=None):
     return light
 
 
+def cross_icon_accent():
+    return icon_accent("#b86408", "#ffc171")
+
+
 def tool_icon_color(active=False):
     """操作图标用中性灰；选中按钮的浅色底使用深灰。"""
     return "#e0e0e0" if is_dark(current()) and not active else "#404040"
+
+
+TOOL_BUTTON_ARROW_WIDTH = 12
+
+
+def paint_short_separator(painter, x, top, height, *, active=False):
+    color = "#ef9a9a" if active else palette(current())["border"]
+    if height > 10:
+        painter.save()
+        painter.setPen(QPen(QColor(color), 1))
+        painter.drawLine(x, top + 5, x, top + height - 6)
+        painter.restore()
+
+
+def paint_tool_button_arrow(painter, widget, active=False):
+    colors = palette(current())
+    arrow = tool_icon_color(active) if widget.isEnabled() else colors["disabled_fg"]
+    x = widget.width() - TOOL_BUTTON_ARROW_WIDTH
+    cy = widget.height() / 2
+    paint_short_separator(painter, x, 0, widget.height(), active=active)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(arrow))
+    triangle = QPainterPath()
+    cx = x + TOOL_BUTTON_ARROW_WIDTH / 2
+    triangle.moveTo(cx - 2.1, cy - 2.0)
+    triangle.lineTo(cx + 2.1, cy - 2.0)
+    triangle.quadTo(cx + 2.9, cy - 2.0, cx + 2.4, cy - 1.3)
+    triangle.lineTo(cx + 0.5, cy + 2.1)
+    triangle.quadTo(cx, cy + 2.9, cx - 0.5, cy + 2.1)
+    triangle.lineTo(cx - 2.4, cy - 1.3)
+    triangle.quadTo(cx - 2.9, cy - 2.0, cx - 2.1, cy - 2.0)
+    triangle.closeSubpath()
+    painter.drawPath(triangle)
+    painter.restore()
 
 
 TOOL_ICON_SIZE = 20
@@ -398,9 +459,11 @@ def style_toolbar_button(button, *, active=False, split=False):
         checked_bg, checked_border = colors["checked_bg"], colors["checked_border"]
     text_beside = button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
     icon_only = not text_beside and (not button.icon().isNull() or not button.text())
+    split = split or button.popupMode() == QToolButton.ToolButtonPopupMode.MenuButtonPopup
     button.setIconSize(QSize(TOOL_ICON_SIZE, TOOL_ICON_SIZE))
     if split:
-        button.setFixedSize(TOOL_BUTTON_WIDTH + button.ARROW_W, TOOL_BUTTON_HEIGHT)
+        button.setFixedSize(TOOL_BUTTON_WIDTH + getattr(button, "ARROW_W", TOOL_BUTTON_ARROW_WIDTH),
+                            TOOL_BUTTON_HEIGHT)
     elif icon_only:
         button.setFixedSize(TOOL_BUTTON_WIDTH, TOOL_BUTTON_HEIGHT)
     else:

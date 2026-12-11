@@ -3,15 +3,15 @@ import os
 import time
 from .project_filenames import project_filename, project_import_location
 
-from PySide6.QtCore import QSize, Qt, QThread, Signal
+from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
-from . import theme
+from . import i18n, theme
 from .layout_state import remember_header, remember_splitter
 from .import_progress import ImportProgress, run_import
 from .export_target import check_export_target, export_error_message
@@ -163,8 +163,8 @@ class GalleryDialog(QDialog):
         self.lbl_thumb = QLabel()
         self.lbl_thumb.setFixedSize(300, 190)
         self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_thumb.setStyleSheet(
-            "border:1px solid #cfd8dc;border-radius:6px;background:#fafafa;")
+        self._preview_dark = theme.is_dark(theme.current())
+        self._style_preview()
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -288,13 +288,15 @@ class GalleryDialog(QDialog):
         if not key and len(self.visible_types) == 1:
             key = self.visible_types[0]
         if not key:
-            labels = [TYPE_LABELS[k] for k in self.visible_types]
-            label, ok = QInputDialog.getItem(self, "新建文件夹", "所属分类", labels, 0, False)
+            labels = [i18n.tr(TYPE_LABELS[k]) for k in self.visible_types]
+            label, ok = QInputDialog.getItem(
+                self, i18n.tr("新建文件夹"), i18n.tr("所属分类"), labels, 0, False)
             if not ok:
                 return
             key = self.visible_types[labels.index(label)]
-        location = "/".join(filter(None, (TYPE_LABELS[key], parent)))
-        name, ok = QInputDialog.getText(self, "新建文件夹", "在 %s 下新建文件夹" % location)
+        location = "/".join(filter(None, (i18n.tr(TYPE_LABELS[key]), parent)))
+        name, ok = QInputDialog.getText(
+            self, i18n.tr("新建文件夹"), i18n.trf("在 {location} 下新建文件夹", location=location))
         name = name.strip()
         if not ok or not name:
             return
@@ -318,18 +320,22 @@ class GalleryDialog(QDialog):
         if row not in {index.row() for index in self.table.selectedIndexes()}:
             self.table.selectRow(row)
         menu = QMenu(self)
+        copy_name = menu.addAction(i18n.tr("复制名称"))
         rename = menu.addAction("重命名…")
         move = menu.addAction("移动到文件夹…")
         delete = menu.addAction("删除")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen is None:
             return
+        if chosen == copy_name:
+            QApplication.clipboard().setText(os.path.splitext(item["name"])[0])
+            return
         if chosen == delete:
             self._delete_selected()
             return
         if chosen == rename:
             name, ok = QInputDialog.getText(
-                self, "重命名文件", "文件名称（保留原扩展名）",
+                self, i18n.tr("重命名文件"), i18n.tr("文件名称（保留原扩展名）"),
                 text=os.path.splitext(item["name"])[0])
             if not ok:
                 return
@@ -345,8 +351,9 @@ class GalleryDialog(QDialog):
             return
         key = item["type"]
         folders = ["", *self.lib.category_folders(key)]
-        labels = [TYPE_LABELS[key] + ("/" + folder if folder else "") for folder in folders]
-        label, ok = QInputDialog.getItem(self, "移动到文件夹", "目标文件夹", labels, 0, False)
+        labels = [i18n.tr(TYPE_LABELS[key]) + ("/" + folder if folder else "") for folder in folders]
+        label, ok = QInputDialog.getItem(
+            self, i18n.tr("移动到文件夹"), i18n.tr("目标文件夹"), labels, 0, False)
         if not ok:
             return
         folder = folders[labels.index(label)]
@@ -372,7 +379,7 @@ class GalleryDialog(QDialog):
         if menu.exec(self.cat_list.viewport().mapToGlobal(pos)) != rename:
             return
         name, ok = QInputDialog.getText(
-            self, "重命名文件夹", "文件夹名称", text=category.split("/")[-1])
+            self, i18n.tr("重命名文件夹"), i18n.tr("文件夹名称"), text=category.split("/")[-1])
         if not ok:
             return
         try:
@@ -449,6 +456,26 @@ class GalleryDialog(QDialog):
         if cur and cur[0]["id"] == item_id:
             self._update_preview()
 
+    def _style_preview(self):
+        colors = theme.palette(theme.current())
+        self.lbl_thumb.setStyleSheet(
+            f"border:1px solid {colors['border']};border-radius:6px;background:{colors['input']};")
+
+    def apply_ui_theme(self, _key):
+        self._style_preview()
+        dark = theme.is_dark(theme.current())
+        if dark == self._preview_dark:
+            return
+        self._preview_dark = dark
+        selected = [item["id"] for item in self.selected_items()]
+        self._fill_table()
+        self.table.clearSelection()
+        selection = self.table.selectionModel()
+        for item_id in selected:
+            row = self._row_by_id[item_id]
+            selection.select(self.table.model().index(row, 1),
+                             QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+
     def _update_preview(self, *_):
         items = self.selected_items()
         if not items:
@@ -490,13 +517,14 @@ class GalleryDialog(QDialog):
         exts = ("图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.tif *.tiff *.ico);;"
                 "DXF (*.dxf);;STP (*.stp *.step);;所有文件 (*.*)")
         db = getattr(self.parent(), "db", None)
-        paths, _ = QFileDialog.getOpenFileNames(self, "导入到图库", project_import_location(db), exts)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, i18n.tr("导入到图库"), project_import_location(db), i18n.tr(exts))
         if not paths:
             return
         self._add_paths(paths, "图库 · 批量导入")
 
     def _import_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择要递归导入的文件夹")
+        folder = QFileDialog.getExistingDirectory(self, i18n.tr("选择要递归导入的文件夹"))
         if not folder:
             return
         def collect():
@@ -564,7 +592,7 @@ class GalleryDialog(QDialog):
     def _export_zip(self):
         default = project_filename(getattr(self.parent(), "db", None), time.strftime("图库_%Y%m%d.zip"))
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出图库 ZIP", default, "图库包 (*.zip);;所有文件 (*)")
+            self, i18n.tr("导出图库 ZIP"), default, i18n.tr("图库包 (*.zip);;所有文件 (*)"))
         if not path:
             return
         if not path.lower().endswith(".zip"):
@@ -583,8 +611,8 @@ class GalleryDialog(QDialog):
     def _import_zip(self):
         db = getattr(self.parent(), "db", None)
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入图库 ZIP", project_import_location(db, time.strftime("图库_%Y%m%d.zip")),
-            "图库包 (*.zip);;所有文件 (*)")
+            self, i18n.tr("导入图库 ZIP"), project_import_location(db, time.strftime("图库_%Y%m%d.zip")),
+            i18n.tr("图库包 (*.zip);;所有文件 (*)"))
         if not path:
             return
         try:

@@ -4002,10 +4002,12 @@ class Cabinet3DWindow(QWidget):
 
     # ----- 导出 -----
     def export_step_file(self):
+        from . import i18n
+
         if self.cabinet_id is None:
             return False
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 STEP", project_filename(self.db, "柜体三维.stp"),
+            self, i18n.tr("导出 STEP"), project_filename(self.db, "柜体三维.stp"),
             "STEP (*.stp *.step)")
         if not path:
             return False
@@ -4017,18 +4019,20 @@ class Cabinet3DWindow(QWidget):
             check_export_target(path, replace=True)
             scene = self.view.scene
             faces, lines, approximated, has_surfaces = run_import(
-                self, "导出 STEP", "正在生成柜内布局 STEP…",
+                self, i18n.tr("导出 STEP"), i18n.tr("正在生成柜内布局 STEP…"),
                 lambda: export_step(path, scene))
         except (OSError, ValueError) as exc:
             self.status.setText(export_error_message(exc, path))
             return False
-        note = "（%d 个面片" % faces
         if lines:
-            note += "；%d 条刻线/十字未导出，STEP 只表达面" % lines
-        note += "）"
+            note = i18n.trf("（{faces} 个面片；{lines} 条刻线/十字未导出，STEP 只表达面）",
+                            faces=faces, lines=lines)
+        else:
+            note = i18n.trf("（{faces} 个面片）", faces=faces)
         if approximated:
-            note += " %d 个零件使用近似几何。重新导入原始 STEP 可恢复实体。" % approximated
+            note += i18n.trf(" {n} 个零件使用近似几何。重新导入原始 STEP 可恢复实体。",
+                             n=approximated)
         elif has_surfaces:
-            note += " 文件包含开放曲面。"
-        self.status.setText("已导出 STEP：%s%s" % (path, note))
+            note += i18n.tr(" 文件包含开放曲面。")
+        self.status.setText(i18n.trf("已导出 STEP：{path}{note}", path=path, note=note))
         return True

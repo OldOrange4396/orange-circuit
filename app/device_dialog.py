@@ -2,25 +2,27 @@
 import csv
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from collections import OrderedDict
 from weakref import WeakKeyDictionary
 
-from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QItemSelectionModel, QPointF, QRectF, QSettings, QSignalBlocker, QSize,
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QItemSelectionModel, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize,
                             Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter,
-                           QPen, QPixmap, QPolygonF, QTransform)
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox,
+                           QPainterPath, QPen, QPixmap, QPolygonF, QTransform, QUndoCommand, QUndoStack)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                               QSlider, QSpinBox, QSplitter, QStackedWidget, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+                               QSlider, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
+                               QStyleOptionButton, QStylePainter, QTableWidget, QTableWidgetItem,
                                QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget, QLineEdit)
 
@@ -34,6 +36,7 @@ from .gallery import record_import, record_import_bytes, type_of_name
 from .gallery_ui import pick_gallery_files
 from .project_filenames import project_filename, project_import_location
 from .import_progress import ImportProgress, LayoutLoadProgress, run_import
+from .preview_render import PreviewRender
 from .export_target import check_export_target, export_error_message
 from .layout_state import remember_header, remember_splitter
 from .symbol_editor import SymbolEditorDialog, decode_symbol
@@ -46,6 +49,7 @@ LAYOUT_ATT_PREFIX = "__cabinet_layout__"
 STP_MESH_PREFIX = "__stp_mesh__"
 # 手动绘制的布局轮廓（向量几何，用于下次「手动绘制」继续编辑）
 LAYOUT_GEOM_PREFIX = "__layout_geom__"
+_INTERNAL_ATTACHMENT_PREFIXES = (LAYOUT_ATT_PREFIX, STP_MESH_PREFIX, LAYOUT_GEOM_PREFIX)
 # 布局图来源：图片（可改尺寸）/ DXF / STP（尺寸以文件为准）
 LAYOUT_SRC_DXF = "__dxf__"
 LAYOUT_SRC_STP = "__stp__"
@@ -135,6 +139,194 @@ def _polish_table(table):
         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
 
+class _TableTextDelegate(QStyledItemDelegate):
+    """输入法组字时，保留正在编辑的表格单元格。"""
+
+    def eventFilter(self, editor, event):
+        if isinstance(editor, QLineEdit):
+            if event.type() == QEvent.Type.InputMethod:
+                editor._ime_composing = bool(event.preeditString())
+            elif (getattr(editor, "_ime_composing", False)
+                  and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                  and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab,
+                                      Qt.Key.Key_Backtab, Qt.Key.Key_Escape)):
+                # 输入法优先处理候选按键；组字未结束时，表格不能据此关闭编辑器。
+                event.accept()
+                return True
+        return super().eventFilter(editor, event)
+
+
+class _PinAddButton(QPushButton):
+    def __init__(self, text):
+        super().__init__(text)
+        self.popup_menu = QMenu(self)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(size.width() + theme.TOOL_BUTTON_ARROW_WIDTH)
+        return size
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, _event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        arrow_width = theme.TOOL_BUTTON_ARROW_WIDTH
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButtonBevel, option)
+        option.rect = option.rect.adjusted(0, 0, -arrow_width, 0)
+        painter.drawControl(QStyle.ControlElement.CE_PushButtonLabel, option)
+        theme.paint_tool_button_arrow(painter, self)
+        painter.end()
+
+    def _show_options(self):
+        self.popup_menu.popup(self.mapToGlobal(
+            QPoint(self.width() - theme.TOOL_BUTTON_ARROW_WIDTH, self.height())))
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.position().x() >= self.width() - theme.TOOL_BUTTON_ARROW_WIDTH):
+            self._show_options()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Down:
+            self._show_options()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _CellTable(QTableWidget):
+    clear_requested = Signal()
+
+    def event(self, event):
+        if (event.type() == QEvent.Type.ShortcutOverride
+                and self.state() != QAbstractItemView.State.EditingState
+                and event.key() == Qt.Key.Key_Delete):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if (self.state() != QAbstractItemView.State.EditingState
+                and event.key() == Qt.Key.Key_Delete):
+            self.clear_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _PinTable(_CellTable):
+    paste_requested = Signal(int, int, object)
+
+    def __init__(self, rows, columns):
+        super().__init__(rows, columns)
+        self.undo_stack = QUndoStack(self)
+
+    def event(self, event):
+        if (event.type() == QEvent.Type.ShortcutOverride
+                and self.state() != QAbstractItemView.State.EditingState
+                and (event.matches(QKeySequence.StandardKey.Copy)
+                     or event.matches(QKeySequence.StandardKey.Paste)
+                     or event.matches(QKeySequence.StandardKey.Undo)
+                     or event.matches(QKeySequence.StandardKey.Redo))):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if self.state() == QAbstractItemView.State.EditingState:
+            super().keyPressEvent(event)
+        elif event.matches(QKeySequence.StandardKey.Undo):
+            self.undo_stack.undo()
+            event.accept()
+        elif event.matches(QKeySequence.StandardKey.Redo):
+            self.undo_stack.redo()
+            event.accept()
+        elif event.matches(QKeySequence.StandardKey.Copy):
+            selected = {(index.row(), index.column()): index.data() or ""
+                        for index in self.selectedIndexes()}
+            if selected:
+                rows, columns = zip(*selected)
+                output = io.StringIO(newline="")
+                writer = csv.writer(output, delimiter="\t")
+                writer.writerows(
+                    [selected.get((row, col), "") for col in range(min(columns), max(columns) + 1)]
+                    for row in range(min(rows), max(rows) + 1))
+                QApplication.clipboard().setText(output.getvalue())
+            event.accept()
+        elif event.matches(QKeySequence.StandardKey.Paste):
+            row, col = self.currentRow(), self.currentColumn()
+            for selection in self.selectedRanges():
+                if (selection.topRow() <= row <= selection.bottomRow()
+                        and selection.leftColumn() <= col <= selection.rightColumn()):
+                    row, col = selection.topRow(), selection.leftColumn()
+                    break
+            text = QApplication.clipboard().text()
+            if row >= 0 and col >= 0 and text:
+                cells = list(csv.reader(io.StringIO(text, newline=""), delimiter="\t"))
+                self.paste_requested.emit(row, col, cells)
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
+_PIN_SAVED_TEXT = Qt.ItemDataRole.UserRole + 1
+
+
+class _PinCellEdit(QUndoCommand):
+    def __init__(self, apply, before, after):
+        super().__init__()
+        self._apply = apply
+        self._before = before
+        self._after = after
+
+    def redo(self):
+        self._apply(self._after)
+
+    def undo(self):
+        self._apply(self._before)
+
+
+class _ConnectorEditDelegate(_TableTextDelegate):
+    """柜子插头输入暂停后提交，复用表格的保存及同步流程。"""
+
+    def __init__(self, dialog):
+        super().__init__(dialog.conn_table)
+        self._dialog = dialog
+
+    def createEditor(self, parent, option, index):
+        editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit) and self._dialog.cb_cat.currentData() == "cabinet":
+            timer = QTimer(editor)
+            timer.setSingleShot(True)
+            timer.setInterval(300)
+            editor._connector_commit = (timer, str(index.data(Qt.ItemDataRole.EditRole) or ""))
+            editor.textEdited.connect(lambda _text: timer.start())
+            timer.timeout.connect(lambda: self.commitData.emit(editor))
+        return editor
+
+    def eventFilter(self, editor, event):
+        pending = getattr(editor, "_connector_commit", None)
+        if pending is not None:
+            timer, original = pending
+            if event.type() == QEvent.Type.InputMethod:
+                if event.preeditString():
+                    timer.stop()
+                elif getattr(editor, "_ime_composing", False):
+                    timer.start()
+            elif (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape
+                  and not getattr(editor, "_ime_composing", False)):
+                timer.stop()
+                editor.setText(original)
+                self.commitData.emit(editor)
+        return super().eventFilter(editor, event)
+
+
 def _load_image_data(data, *, auto_transform=False):
     return QPixmap.fromImage(_decode_image_data(data, auto_transform=auto_transform))
 
@@ -177,13 +369,14 @@ DEFAULT_CONNECTOR_DXF_LINE_WIDTH = 8.0
 
 def _render_dxf_preview(path, line_width=DEFAULT_CONNECTOR_DXF_LINE_WIDTH):
     """把插头 DXF 图示渲染成高分辨率预览图，供当前插头保存和缩放查看。"""
-    from .gallery import dxf_segments
+    from .gallery import dxf_geometry
 
-    segments = dxf_segments(path)
-    if not segments:
+    segments, fills = dxf_geometry(path, fill=True)
+    if not segments and not fills:
         return QImage()
-    xs = [p[0] for p in segments] + [p[2] for p in segments]
-    ys = [p[1] for p in segments] + [p[3] for p in segments]
+    points = [(x, y) for x1, y1, x2, y2 in segments for x, y in ((x1, y1), (x2, y2))]
+    points.extend(point for fill in fills for ring in fill for point in ring)
+    xs, ys = zip(*points)
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
     span_x = max(max_x - min_x, 1e-9)
@@ -198,22 +391,31 @@ def _render_dxf_preview(path, line_width=DEFAULT_CONNECTOR_DXF_LINE_WIDTH):
     offset_x = (width - draw_w) / 2.0
     offset_y = (height - draw_h) / 2.0
 
-    outline = [
-        [round((offset_x + (x1 - min_x) * scale) / width, 6),
-         round((offset_y + (max_y - y1) * scale) / height, 6),
-         round((offset_x + (x2 - min_x) * scale) / width, 6),
-         round((offset_y + (max_y - y2) * scale) / height, 6)]
-        for x1, y1, x2, y2 in segments
-    ]
-    return _draw_connector_dxf(outline, width, height, line_width)
+    def normalized(x, y):
+        return [round((offset_x + (x - min_x) * scale) / width, 6),
+                round((offset_y + (max_y - y) * scale) / height, 6)]
+
+    outline = [normalized(x1, y1) + normalized(x2, y2) for x1, y1, x2, y2 in segments]
+    filled = [[[normalized(x, y) for x, y in ring] for ring in fill] for fill in fills]
+    return _draw_connector_dxf(outline, width, height, line_width, fills=filled)
 
 
-def _draw_connector_dxf(outline, width, height, line_width):
+def _draw_connector_dxf(outline, width, height, line_width, *, fills=()):
     image = QImage(width, height, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(QColor("#263238"), line_width)
+    ink = QColor("#263238")
+    boundaries = []
+    for fill in fills:
+        path = QPainterPath()
+        path.setFillRule(Qt.FillRule.OddEvenFill)
+        for ring in fill:
+            path.addPolygon(QPolygonF([QPointF(x * width, y * height) for x, y in ring]))
+            path.closeSubpath()
+            boundaries.extend(a + b for a, b in zip(ring, ring[1:] + ring[:1]) if a != b)
+        painter.fillPath(path, ink)
+    pen = QPen(ink, line_width)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
@@ -221,9 +423,35 @@ def _draw_connector_dxf(outline, width, height, line_width):
         painter.drawLine(QPointF(x1 * width, y1 * height),
                          QPointF(x2 * width, y2 * height))
     painter.end()
-    image.setText("oc_dxf_outline", json.dumps(outline, separators=(",", ":")))
+    # 线束 DXF 导出仍读取完整轮廓；线宽调整只重绘普通描边。
+    image.setText("oc_dxf_outline", json.dumps(outline + boundaries, separators=(",", ":")))
+    if fills:
+        image.setText("oc_dxf_fills", json.dumps(fills, separators=(",", ":")))
+        image.setText("oc_dxf_stroke_count", str(len(outline)))
     image.setText("oc_dxf_line_width", str(line_width))
     return image
+
+
+def _connector_dxf_paths(image):
+    def valid_coordinates(row, length):
+        return (isinstance(row, list) and len(row) == length
+                and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in row))
+
+    outline = json.loads(image.text("oc_dxf_outline") or "[]")
+    if not isinstance(outline, list) or not all(valid_coordinates(row, 4) for row in outline):
+        return [], []
+    fills = json.loads(image.text("oc_dxf_fills") or "[]")
+    if not fills:
+        return outline, []
+    count = int(image.text("oc_dxf_stroke_count") or len(outline))
+    if (0 <= count <= len(outline) and isinstance(fills, list)
+            and all(isinstance(fill, list) and fill
+                    and all(isinstance(ring, list) and len(ring) >= 3
+                            and all(valid_coordinates(point, 2) for point in ring)
+                            for ring in fill)
+                    for fill in fills)):
+        return outline[:count], fills
+    return outline, []
 
 
 class _ZoomPanImage(QWidget):
@@ -437,6 +665,7 @@ class _Layout3DView(Cabinet3DView):
         self._initial_camera = tuple(vars(self.cam).values())
         self._frame_key = None
         self._frame_pixmap = None
+        self._step_renderer = PreviewRender(self)
         self._settle_timer = QTimer(self)
         self._settle_timer.setSingleShot(True)
         self._settle_timer.setInterval(120)
@@ -451,7 +680,14 @@ class _Layout3DView(Cabinet3DView):
     def paintEvent(self, event):
         if self.scene.quads or self.scene.patches:
             painter = QPainter(self)
-            painter.drawPixmap(0, 0, self._preview_frame())
+            if getattr(self.scene, "step_preview", None):
+                image = self._step_frame()
+                if image is None:
+                    painter.fillRect(self.rect(), QColor(247, 249, 250))
+                else:
+                    painter.drawImage(0, 0, image)
+            else:
+                painter.drawPixmap(0, 0, self._preview_frame())
             painter.end()
         else:
             super().paintEvent(event)
@@ -462,13 +698,28 @@ class _Layout3DView(Cabinet3DView):
                                  self.placeholder)
                 painter.end()
 
+    def _step_frame(self):
+        camera = tuple(vars(self.cam).values())
+        width, height, dpr = self.width(), self.height(), self.devicePixelRatioF()
+        group = (self.scene, width, height, dpr)
+        initial = camera == self._initial_camera
+        key = (width, height, dpr, camera)
+        cached = self._initial_frames.get(self.scene) if initial else None
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        image = self._step_renderer.frame(
+            group, camera, _render_step_preview, self.scene.step_preview, self.scene.bounds,
+            vars(self.cam).copy(), width, height, dpr)
+        if initial and image is not None and self._step_renderer.completed == (group, camera):
+            self._initial_frames[self.scene] = (key, image)
+        return image
+
     def _preview_frame(self):
         camera = tuple(vars(self.cam).values())
         width, height = self.width(), self.height()
         dpr = self.devicePixelRatioF()
         options = (self.cut, self.show_labels, self.highlight, self.hl_color)
         moving = self._drag_mode is not None or self._settle_timer.isActive()
-        step_preview = getattr(self.scene, "step_preview", None)
         scene = self._interactive_scenes.get(self.scene, self.scene) if moving else self.scene
         fast = moving and scene is not self.scene
         key = (width, height, dpr, camera, options, fast)
@@ -482,12 +733,9 @@ class _Layout3DView(Cabinet3DView):
             pixmap = QPixmap(math.ceil(width * dpr), math.ceil(height * dpr))
             pixmap.setDevicePixelRatio(dpr)
             painter = QPainter(pixmap)
-            if step_preview:
-                _draw_step_outlines(painter, step_preview, self.scene.bounds, self.cam, width, height)
-            else:
-                draw_scene(painter, scene, self.cam, width, height,
-                           cut=self.cut, labels=self.show_labels,
-                           highlight=self.highlight, hl_color=self.hl_color)
+            draw_scene(painter, scene, self.cam, width, height,
+                       cut=self.cut, labels=self.show_labels,
+                       highlight=self.highlight, hl_color=self.hl_color)
             painter.end()
             if initial:
                 self._initial_frames[self.scene] = (key, pixmap)
@@ -506,25 +754,32 @@ class _Layout3DView(Cabinet3DView):
         super().wheelEvent(event)
 
 
-def _draw_step_outlines(painter, preview, bounds, camera, width, height):
+def _render_step_preview(preview, bounds, camera_state, width, height, dpr):
     """Use the same depth-tested surface rendering as the STP face picker."""
-    from .cabinet_3d import _basis
+    from .cabinet_3d import Camera, _basis
     from .step_face_dialog import draw_step_raster, raster_step_surfaces
 
-    faces, indices, surfaces = preview
+    faces, surfaces = preview
+    camera = Camera()
+    vars(camera).update(camera_state)
     target = tuple((bounds[i] + bounds[i + 3]) * 0.5 for i in range(3))
     radius = max(1.0, math.dist(bounds[:3], bounds[3:]) * 0.5)
     eye, fwd, right, up, dist = _basis(camera, target, radius)
     scale = max(120.0, min(width, height) * 1.25) / max(1.0, dist)
     buffer, palette = raster_step_surfaces(
-        faces, indices, surfaces, eye, tuple(-v for v in fwd), right, up,
+        len(faces), surfaces, eye, tuple(-v for v in fwd), right, up,
         scale, max(1, width), max(1, height))
     roles = {"install": (191, 215, 197), "bottom": (184, 213, 237)}
     for index, face in enumerate(faces):
         role = face["role"]
         if role in roles:
             palette[index] = roles[role]
+    image = QImage(math.ceil(width * dpr), math.ceil(height * dpr), QImage.Format.Format_RGB32)
+    image.setDevicePixelRatio(dpr)
+    painter = QPainter(image)
     draw_step_raster(painter, QRectF(0, 0, width, height), buffer, palette)
+    painter.end()
+    return image
 
 
 def _interactive_stp_scene(scene):
@@ -647,7 +902,8 @@ def device_type_catalog(db):
     return {key: (label, db.list_subcategories(key)) for key, label in db.list_categories()}
 
 
-def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_empty):
+def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_empty,
+                         category=None):
     """按元件类型分组添加设备节点到 root（None = 树顶层），返回命中的设备节点。
 
     子类型可多层嵌套；无子类型的设备直接挂父类型。
@@ -661,15 +917,20 @@ def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_
     for key in groups:
         labels.setdefault(key, key)
     for key, label in labels.items():
+        if category is not None and key != category:
+            continue
         devs = groups.get(key, [])
         if not devs and (not show_empty or key not in catalog) and not category_presentation.fixed_category(key):
             continue
-        node = QTreeWidgetItem([i18n.trf("{label}（{n}）",
-                                         label=category_presentation.label(key, label), n=len(devs))])
-        node.setData(0, Qt.ItemDataRole.UserRole,
-                     {"type": "category", "category": key, "subcategory": ""})
-        category_icons.set_item_icon(node, key, label=label)
-        node.setFont(0, bold)
+        if category is not None:
+            node = tree.invisibleRootItem()
+        else:
+            node = QTreeWidgetItem([i18n.trf("{label}（{n}）",
+                                             label=category_presentation.label(key, label), n=len(devs))])
+            node.setData(0, Qt.ItemDataRole.UserRole,
+                         {"type": "category", "category": key, "subcategory": ""})
+            category_icons.set_item_icon(node, key, label=label)
+            node.setFont(0, bold)
         def add_device(parent_node, d):
             nonlocal select_item
             text = d["name"] + (f"   ({d['part_number']})" if d["part_number"] else "")
@@ -713,6 +974,8 @@ def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_
             child.setText(0, i18n.trf("{label}（{n}）",
                                     label=category_presentation.subcategory_label(key, path),
                                     n=sub_counts.get(path, 0)))
+        if category is not None:
+            continue
         if root is None:
             tree.addTopLevelItem(node)
         else:
@@ -748,7 +1011,7 @@ def _rename_category(parent, db, key, path):
 
 
 def _delete_category(parent, db, key, path, *, prepare=None):
-    if category_presentation.fixed_category(key, path):
+    if category_presentation.category_deletion_protected(key, path):
         return False
     title = i18n.tr("删除子类型" if path else "删除类型")
     name = path or dict(db.list_categories()).get(key, key)
@@ -769,11 +1032,13 @@ def _delete_category(parent, db, key, path, *, prepare=None):
     return True
 
 
-def fill_device_tree(tree, devices, select_id=None, scope=None, *, expand=False, catalog=None):
+def fill_device_tree(tree, devices, select_id=None, scope=None, *, expand=False, catalog=None,
+                     category=None):
     """填充设备树。
 
     scope=None：通用设备库 / 项目设备库 两个根节点（兼容旧布局）；
     scope='global'/'project'：只显示指定库，按类型直接分组。
+    category 指定时：合并两库中该类型的内容，直接显示其子类型和设备。
     select_id 命中时选中该设备并展开它所在的路径。
     """
     # 列宽跟随完整名称，列表较窄时通过横向滚动查看，不截成省略号。
@@ -796,10 +1061,11 @@ def fill_device_tree(tree, devices, select_id=None, scope=None, *, expand=False,
                 parent = parent.parent()
             tree.setCurrentItem(item)
 
-    if scope in ("global", "project"):
-        scoped = [d for d in devices if d.get("scope", "project") == scope]
+    if category is not None or scope in ("global", "project"):
+        scoped = (devices if category is not None
+                  else [d for d in devices if d.get("scope", "project") == scope])
         reveal(_fill_category_nodes(tree, None, scoped, select_id, bold, catalog,
-                                    show_empty=scope == "global"))
+                                    show_empty=scope == "global", category=category))
         if expand:
             tree.expandAll()
         return
@@ -927,7 +1193,8 @@ class CategoryManagerDialog(QDialog):
         self.b_new.setEnabled(bool(data))
         editable = bool(data and not category_presentation.fixed_category(data["parent"], data["sub"]))
         self.b_rename.setEnabled(editable)
-        self.b_del.setEnabled(editable)
+        self.b_del.setEnabled(bool(data and not category_presentation.category_deletion_protected(
+            data["parent"], data["sub"])))
         row = self.tree.indexOfTopLevelItem(self.tree.currentItem()) if data else -1
         self.b_up.setEnabled(row > 0)
         self.b_down.setEnabled(0 <= row < self.tree.topLevelItemCount() - 1)
@@ -1622,16 +1889,17 @@ class DeviceLibraryDialog(QDialog):
         v1 = QVBoxLayout(self.gb_conn)
         self.lbl_connector_usage = QLabel(i18n.tr(
             "继电器、开关等无插件元件无需填写插头型号。"
-            "插头序号填写功能名称（如线圈、常开触点），无需上传插头图示（仅用于线束图）。"))
+            "插头序号填写功能名称（如线圈、常开触点），无需上传线束端插头图示（仅用于线束图）。"))
         self.lbl_connector_usage.setWordWrap(True)
         v1.addWidget(self.lbl_connector_usage)
-        self.conn_table = QTableWidget(0, 3)
+        self.conn_table = _CellTable(0, 3)
+        self.conn_table.setItemDelegate(_ConnectorEditDelegate(self))
         self.conn_table.setHorizontalHeaderLabels(
             [i18n.tr("插头序号"), i18n.tr("零件端插头型号"), i18n.tr("线束端插头型号")])
         self.conn_table.horizontalHeader().setStretchLastSection(True)
         _polish_table(self.conn_table)
-        self.conn_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.conn_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.conn_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.conn_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         cbtns = QHBoxLayout()
         self.b_add_conn = QPushButton(i18n.tr("添加插头"))
         self.b_del_conn = QPushButton(i18n.tr("删除插头"))
@@ -1642,7 +1910,7 @@ class DeviceLibraryDialog(QDialog):
         v1.addWidget(self.conn_table, 1)
         v1.addLayout(cbtns)
         # 线束端插头图示：随插头保存，选中插头时在此页显示（滚轮缩放 / 左键拖动）
-        self.conn_image_group = QGroupBox(i18n.tr("插头图示（仅用于线束图）"))
+        self.conn_image_group = QGroupBox(i18n.tr("线束端插头图示（仅用于线束图）"))
         image_layout = QVBoxLayout(self.conn_image_group)
         self.lbl_conn_img = _ZoomPanImage()
         self.lbl_conn_img.set_text(i18n.tr("（未导入插头图片）"))
@@ -1651,7 +1919,7 @@ class DeviceLibraryDialog(QDialog):
         self.b_conn_img.setToolTip(i18n.tr("把图片导入到当前选中的插头"))
         self.b_conn_img_gallery = QPushButton(i18n.tr("从图库导入…"))
         self.b_conn_img_gallery.setIcon(theme.gallery_icon())
-        self.b_conn_img_gallery.setToolTip(i18n.tr("从本地图库选择插头图示"))
+        self.b_conn_img_gallery.setToolTip(i18n.tr("从本地图库选择线束端插头图示"))
         self.b_conn_img_dxf = QPushButton(i18n.tr("导入 DXF…"))
         self.b_conn_img_dxf.setToolTip(i18n.tr("把 DXF 图示导入到当前选中的插头"))
         self.b_conn_img_clear = QPushButton(i18n.tr("清除图片"))
@@ -1697,7 +1965,9 @@ class DeviceLibraryDialog(QDialog):
             "同一端子的多个引脚仍按表格顺序分别放置。"))
         self.lbl_terminal_pin_rule.setWordWrap(True)
         v2.addWidget(self.lbl_terminal_pin_rule)
-        self.pin_table = QTableWidget(0, len(self.PIN_FIELDS))
+        self.pin_table = _PinTable(0, len(self.PIN_FIELDS))
+        self._pin_undo_connector = None
+        self.pin_table.setItemDelegate(_TableTextDelegate(self.pin_table))
         self.pin_table.setHorizontalHeaderLabels(
             [i18n.tr(label) for label in self.PIN_TABLE_HEADERS[:-1]])
         pin_header = self.pin_table.horizontalHeader()
@@ -1710,9 +1980,11 @@ class DeviceLibraryDialog(QDialog):
         _polish_table(self.pin_table)
         # 引脚可多选（Ctrl / Shift），便于一次删除多个引脚
         self.pin_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.pin_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.pin_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         pbtns = QHBoxLayout()
-        self.b_add_pin = QPushButton(i18n.tr("添加引脚"))
+        self.b_add_pin = _PinAddButton(i18n.tr("添加引脚"))
+        self.b_add_pin.clicked.connect(self._add_pin)
+        self.b_add_pin.popup_menu.addAction(i18n.tr("添加多个引脚…"), self._add_multiple_pins)
         self.b_del_pin = QPushButton(i18n.tr("删除引脚"))
         self.b_del_pin.setToolTip(i18n.tr("可按住 Ctrl / Shift 多选引脚后一次删除"))
         self.b_exp_pins = QPushButton(i18n.tr("导出引脚表格…"))
@@ -1758,10 +2030,12 @@ class DeviceLibraryDialog(QDialog):
         abtns = QHBoxLayout()
         abtns.setContentsMargins(8, 3, 8, 6)
         abtns.setSpacing(8)
-        self.b_add_att, self.b_exp_att, self.b_del_att = (QToolButton() for _ in range(3))
+        self.b_add_att, self.b_exp_att, self.b_rename_att, self.b_del_att = (
+            QToolButton() for _ in range(4))
         self._attachment_icons = (
             (self.b_add_att, "attachment_add", "添加附件（手册）"),
             (self.b_exp_att, "attachment_export", "导出选中"),
+            (self.b_rename_att, "rename", "重命名附件"),
             (self.b_del_att, "delete", "删除"),
         )
         for button, icon, label in self._attachment_icons:
@@ -1782,6 +2056,7 @@ class DeviceLibraryDialog(QDialog):
         attachment_split.setStretchFactor(1, 1)
         attachment_split.setSizes([240, 680])
         remember_splitter(attachment_split, "devlib/attachment_split")
+        self.b_rename_att.setEnabled(False)
         self.att_list.currentItemChanged.connect(self._preview_attachment)
 
         # -- 柜内布局图 --
@@ -1882,6 +2157,7 @@ class DeviceLibraryDialog(QDialog):
         self._symbol_footer.addStretch(1)
         v4.addLayout(self._symbol_footer)
         self._symbol_editor = None
+        self._connector_symbols_dirty = False
 
         tabs.addTab(w1, i18n.tr("基本信息"))
         tabs.addTab(w2, i18n.tr("插头与引脚"))
@@ -1934,17 +2210,20 @@ class DeviceLibraryDialog(QDialog):
         self.ed_name.editingFinished.connect(self._on_name_finished)
         self.ed_part.editingFinished.connect(self._on_name_finished)
         self.conn_table.cellChanged.connect(self._conn_cell_changed)
-        self.conn_table.itemSelectionChanged.connect(self._load_pins)
+        self.conn_table.clear_requested.connect(self._clear_connector_cells)
+        self.conn_table.selectionModel().currentRowChanged.connect(self._on_connector_row_changed)
         self.b_add_conn.clicked.connect(self._add_conn)
         self.b_del_conn.clicked.connect(self._del_conn)
         self.pin_table.cellChanged.connect(self._pin_cell_changed)
+        self.pin_table.paste_requested.connect(self._paste_pin_cells)
+        self.pin_table.clear_requested.connect(self._clear_pin_cells)
         self.pin_table.itemSelectionChanged.connect(self._refresh_pin_order_buttons)
-        self.b_add_pin.clicked.connect(self._add_pin)
         self.b_del_pin.clicked.connect(self._del_pin)
         self.b_exp_pins.clicked.connect(self._export_pins_table)
         self.b_imp_pins.clicked.connect(self._import_pins_table)
         self.b_add_att.clicked.connect(self._add_att)
         self.b_exp_att.clicked.connect(self._exp_att)
+        self.b_rename_att.clicked.connect(self._rename_att)
         self.b_del_att.clicked.connect(self._del_att)
         self.att_list.itemDoubleClicked.connect(self._open_att)
         self.b_conn_img.clicked.connect(lambda: self._import_conn_img())
@@ -1974,6 +2253,11 @@ class DeviceLibraryDialog(QDialog):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
         self._save_timer.timeout.connect(self._flush_autosave)
+        self._connector_refresh_timer = QTimer(self)
+        self._connector_refresh_timer.setSingleShot(True)
+        self._connector_refresh_timer.setInterval(220)
+        self._connector_refresh_timer.timeout.connect(self.library_changed.emit)
+        self.library_changed.connect(self._connector_refresh_timer.stop)
 
         self._restore_layout()
         self.refresh_list(device_id)
@@ -2011,6 +2295,9 @@ class DeviceLibraryDialog(QDialog):
         self._ensure_layout_preview()
 
     def hideEvent(self, event):
+        if self._connector_refresh_timer.isActive():
+            self._connector_refresh_timer.stop()
+            self.library_changed.emit()
         self.layout_load_progress.cancel()
         super().hideEvent(event)
 
@@ -2028,7 +2315,7 @@ class DeviceLibraryDialog(QDialog):
     def refresh_if_device_removed(self):
         if self.current_id is not None and self.db.get_device_full(self.current_id) is None:
             self.current_id = None
-            self.refresh_list()
+            self.refresh_list(preserve_expansion=True)
 
     # ---------- 列表 ----------
     def _on_tab_changed(self, index):
@@ -2050,12 +2337,12 @@ class DeviceLibraryDialog(QDialog):
             else:
                 self._load_detail()
 
-    def refresh_list(self, select_id=None, *, switch_confirmed=False):
+    def refresh_list(self, select_id=None, *, switch_confirmed=False, preserve_expansion=False):
         if (select_id is not None and select_id != self.current_id
                 and not switch_confirmed and not self._prepare_device_switch()):
             select_id = None
         cur = select_id if select_id is not None else self.current_id
-        self._refresh_device_trees(cur)
+        self._refresh_device_trees(cur, preserve_expansion=preserve_expansion)
         did = self._selected_tree_data()
         did = did if isinstance(did, int) else cur
         # 搜索和类型树刷新不应丢弃当前设备的画布修改。
@@ -2069,15 +2356,21 @@ class DeviceLibraryDialog(QDialog):
         else:
             self._load_detail()
 
-    def _refresh_device_trees(self, cur):
+    def _refresh_device_trees(self, cur, *, preserve_expansion=False):
         """重建两棵设备树并定位当前设备，保留右侧详情。"""
         self._loading = True
         query = self.search.text().strip()
         catalog = device_type_catalog(self.db) if not query else None
         devices = self.db.list_devices(query)
         for scope, tree in self.trees.items():
+            if preserve_expansion:
+                expanded = {key for item, key in self._device_folders(tree) if item.isExpanded()}
             scoped = [d for d in devices if d.get("scope", "project") == scope]
-            fill_device_tree(tree, scoped, cur, scope=scope, expand=bool(query), catalog=catalog)
+            fill_device_tree(tree, scoped, cur, scope=scope,
+                             expand=bool(query) and not preserve_expansion, catalog=catalog)
+            if preserve_expansion:
+                for item, key in self._device_folders(tree):
+                    item.setExpanded(key in expanded)
             self.lib_tabs.setTabText(
                 self.lib_tabs.indexOf(tree),
                 i18n.trf("{label}（{n}）",
@@ -2091,6 +2384,13 @@ class DeviceLibraryDialog(QDialog):
                 self.tree = self.trees["project"]
         self._loading = False
         self._sync_device_actions()
+
+    @staticmethod
+    def _device_folders(tree):
+        for item in iter_tree_items(tree):
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("type") == "category":
+                yield item, (data["category"], data.get("subcategory") or "")
 
     def _on_select_device(self):
         if self._loading:
@@ -2154,7 +2454,8 @@ class DeviceLibraryDialog(QDialog):
         editable = is_device or (is_category and not category_presentation.fixed_category(
             data["category"], data.get("subcategory")))
         self.b_copy.setEnabled(is_device or is_category)
-        self.b_del.setEnabled(editable)
+        self.b_del.setEnabled(is_device or (is_category and not category_presentation.category_deletion_protected(
+            data["category"], data.get("subcategory"))))
         self.b_rename.setEnabled(editable)
 
     def _selected_category(self):
@@ -2336,9 +2637,7 @@ class DeviceLibraryDialog(QDialog):
         self.att_list.clear()
         for a in dev["attachments"]:
             # 柜内布局图存在附件表里，但不在附件列表中出现
-            if (str(a.get("filename") or "").startswith(LAYOUT_ATT_PREFIX)
-                    or str(a.get("filename") or "").startswith(STP_MESH_PREFIX)
-                    or str(a.get("filename") or "").startswith(LAYOUT_GEOM_PREFIX)):
+            if str(a.get("filename") or "").startswith(_INTERNAL_ATTACHMENT_PREFIXES):
                 continue
             self._append_attachment_item(a["id"], a["filename"])
         self._loading = False
@@ -2375,9 +2674,7 @@ class DeviceLibraryDialog(QDialog):
                 it.setData(Qt.ItemDataRole.UserRole, conn["id"])
                 self.conn_table.setItem(row, col, it)
         if self.conn_table.rowCount():
-            self.conn_table.selectRow(selected_row)
-        blocker.unblock()
-        self._loading = was_loading
+            self.conn_table.setCurrentCell(selected_row, 0)
         # 单体符号与端子排只允许 1 个插头（分离符号可多插头），已有 1 个时禁用“添加”
         limited = is_term or variant == "simple"
         self.b_add_conn.setEnabled(not (limited and self.conn_table.rowCount() >= 1))
@@ -2400,6 +2697,8 @@ class DeviceLibraryDialog(QDialog):
         self.conn_table.setToolTip(
             i18n.tr("该符号变体只能有 1 个插头；标红的插头需要删除后重新创建")
             if warn else "")
+        blocker.unblock()
+        self._loading = was_loading
         self._load_pins(dev)
 
     def _current_conn_id(self):
@@ -2409,41 +2708,39 @@ class DeviceLibraryDialog(QDialog):
         it = self.conn_table.item(row, 0)
         return it.data(Qt.ItemDataRole.UserRole) if it else None
 
-    def _load_pins(self, dev=None, *, selected_ids=()):
+    def _on_connector_row_changed(self, *_):
+        if not self._loading:
+            self._load_pins()
+
+    def _load_pins(self, dev=None):
         was_loading = self._loading
         self._loading = True
         blocker = QSignalBlocker(self.pin_table)
         self.pin_table.setRowCount(0)
-        restored_rows = []
         cid = self._current_conn_id()
+        if cid != self._pin_undo_connector:
+            self.pin_table.undo_stack.clear()
+            self._pin_undo_connector = cid
         if cid is not None:
-            full = dev if dev is not None else self.db.get_device_full(self.current_id)
-            for conn in full["connectors"]:
-                if conn["id"] == cid:
-                    for p in conn["pins"]:
-                        row = self.pin_table.rowCount()
-                        self.pin_table.insertRow(row)
-                        if p["id"] in selected_ids:
-                            restored_rows.append(row)
-                        for col, field in enumerate(self.PIN_FIELDS):
-                            cell = QTableWidgetItem(p.get(field, ""))
-                            if col == 0:
-                                cell.setData(Qt.ItemDataRole.UserRole, p["id"])
-                            self.pin_table.setItem(row, col, cell)
-                    break
-        if restored_rows:
-            model = self.pin_table.selectionModel()
-            first = self.pin_table.model().index(restored_rows[0], 0)
-            model.setCurrentIndex(first, QItemSelectionModel.SelectionFlag.NoUpdate)
-            for row in restored_rows:
-                model.select(self.pin_table.model().index(row, 0),
-                             QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-            self.pin_table.scrollToItem(self.pin_table.item(restored_rows[0], 0))
+            pins = (self.db.get_connector_pins(self.current_id, cid) if dev is None else
+                    next((conn["pins"] for conn in dev["connectors"] if conn["id"] == cid), []))
+            self.pin_table.setRowCount(len(pins))
+            for row, pin in enumerate(pins):
+                self._fill_pin_row(row, pin)
         blocker.unblock()
         self._loading = was_loading
         self._refresh_conn_img()
         self._refresh_connector_order_buttons()
         self._refresh_pin_order_buttons()
+
+    def _fill_pin_row(self, row, pin):
+        for col, field in enumerate(self.PIN_FIELDS):
+            value = pin.get(field, "")
+            cell = QTableWidgetItem(value)
+            cell.setData(_PIN_SAVED_TEXT, value)
+            if col == 0:
+                cell.setData(Qt.ItemDataRole.UserRole, pin["id"])
+            self.pin_table.setItem(row, col, cell)
 
     @staticmethod
     def _order_buttons(layout, move):
@@ -2468,7 +2765,7 @@ class DeviceLibraryDialog(QDialog):
         self.b_conn_down.setEnabled(movable and row < self.conn_table.rowCount() - 1)
 
     def _selected_pin_rows(self):
-        return sorted(index.row() for index in self.pin_table.selectionModel().selectedRows())
+        return sorted({index.row() for index in self.pin_table.selectedIndexes()})
 
     def _refresh_pin_order_buttons(self):
         rows = self._selected_pin_rows()
@@ -2481,7 +2778,7 @@ class DeviceLibraryDialog(QDialog):
         item = self.conn_table.item(row, 0) if row >= 0 else None
         number = item.text().strip() if item is not None else ""
         prefix = f"{number} " if number else ""
-        self.conn_image_group.setTitle(prefix + i18n.tr("插头图示（仅用于线束图）"))
+        self.conn_image_group.setTitle(prefix + i18n.tr("线束端插头图示（仅用于线束图）"))
         self.pin_definition_group.setTitle(prefix + i18n.tr("引脚定义"))
 
     def _refresh_conn_img(self, image=None):
@@ -2499,15 +2796,14 @@ class DeviceLibraryDialog(QDialog):
             image = _decode_image_data(data)
         pm = QPixmap.fromImage(image)
         self._conn_dxf_outline = []
+        self._conn_dxf_fills = []
         width = DEFAULT_CONNECTOR_DXF_LINE_WIDTH
         try:
-            outline = json.loads(image.text("oc_dxf_outline") or "[]")
+            outline, fills = _connector_dxf_paths(image)
             saved_width = float(image.text("oc_dxf_line_width") or "2.2")
-            if (isinstance(outline, list) and outline and math.isfinite(saved_width)
-                    and all(isinstance(row, list) and len(row) == 4
-                            and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in row)
-                            for row in outline)):
+            if outline and math.isfinite(saved_width):
                 self._conn_dxf_outline = outline
+                self._conn_dxf_fills = fills
                 self._conn_dxf_size = (image.width(), image.height())
                 width = saved_width
         except (ValueError, TypeError):
@@ -2576,7 +2872,7 @@ class DeviceLibraryDialog(QDialog):
                 self, i18n.tr("从图库导入"), i18n.tr("请先选择要导入到的插头。"))
             return
         paths = pick_gallery_files(self, multi=False, types=("image", "dxf"),
-                                   title="从图库导入插头图示")
+                                   title=i18n.tr("从图库导入线束端插头图示"))
         if not paths:
             return
         if type_of_name(paths[0]) not in ("image", "dxf"):
@@ -2639,7 +2935,8 @@ class DeviceLibraryDialog(QDialog):
             return
         self._show_conn_dxf_width(value)
         width, height = self._conn_dxf_size
-        result = _draw_connector_dxf(self._conn_dxf_outline, width, height, value / 10)
+        result = _draw_connector_dxf(self._conn_dxf_outline, width, height, value / 10,
+                                     fills=self._conn_dxf_fills)
         if not self._save_conn_dxf_image(cid, result):
             self._refresh_conn_img()
 
@@ -2695,14 +2992,14 @@ class DeviceLibraryDialog(QDialog):
             self.library_changed.emit()
         self.refresh_list()
 
-    def refresh_category_presentation(self):
+    def refresh_category_presentation(self, *, preserve_expansion=False):
         path = self.cb_subcat.currentData() or ""
         _populate_category_combo(self.cb_cat, self.cb_cat.currentData())
         _populate_subcategory_combo(self.cb_subcat, self.db, self.cb_cat.currentData(), path)
-        self.refresh_list()
+        self.refresh_list(preserve_expansion=preserve_expansion)
 
-    def _refresh_types(self):
-        self.refresh_category_presentation()
+    def _refresh_types(self, *, preserve_expansion=False):
+        self.refresh_category_presentation(preserve_expansion=preserve_expansion)
         self.library_changed.emit()
 
     def _new_tree_subcategory(self):
@@ -2727,10 +3024,10 @@ class DeviceLibraryDialog(QDialog):
         scope = "global" if self.tree is self.trees["global"] else "project"
         dlg = NewDeviceDialog(self.db, self, category=selected.get("category", "other"),
                               subcategory=selected.get("subcategory") or "", scope=scope)
-        dlg.types_changed.connect(self._refresh_types)
+        dlg.types_changed.connect(lambda: self._refresh_types(preserve_expansion=True))
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.created_device_id is None:
             return
-        self.open_device(dlg.created_device_id)
+        self.refresh_list(dlg.created_device_id, preserve_expansion=True)
         self.library_changed.emit()
 
     def _copy_device(self):
@@ -2786,7 +3083,7 @@ class DeviceLibraryDialog(QDialog):
             return
         self.db.delete_device(self.current_id)
         self.current_id = None
-        self.refresh_list()
+        self.refresh_list(preserve_expansion=True)
         self.library_changed.emit()
 
     # ---------- 基本信息自动保存 ----------
@@ -2904,6 +3201,9 @@ class DeviceLibraryDialog(QDialog):
         """处理当前符号的未保存修改，取消时保留画布。"""
         editor = self._symbol_editor
         if editor is not None and editor.has_unsaved_changes():
+            if self._connector_symbols_dirty:
+                self._reload_symbol_table(preserve_draft=True)
+                editor = self._symbol_editor
             choice = QMessageBox.question(
                 self, i18n.tr("保存符号"),
                 i18n.tr("图形化点位编辑器有未保存的修改，是否保存？"),
@@ -2941,26 +3241,42 @@ class DeviceLibraryDialog(QDialog):
 
     # ---------- 插头操作 ----------
     def _conn_cell_changed(self, row, col):
+        item = self.conn_table.item(row, col)
+        if item is not None:
+            self._save_connector_cells([(item, item.text())])
+
+    def _clear_connector_cells(self):
+        table = self.conn_table
+        self._save_connector_cells([(item, "") for item in table.selectedItems()
+                                    if item.text() and not table.isColumnHidden(item.column())])
+
+    def _save_connector_cells(self, changes):
         if self._loading or self.current_id is None or self._fixed_terminal_connector:
             return
-        it = self.conn_table.item(row, col)
-        cid = it.data(Qt.ItemDataRole.UserRole) if it else None
-        if cid is not None:
-            # 插头序号 / 插头型号允许包含空格：原样保存，不做 strip
-            if col == 2:
-                self.db.update_connector(cid, model_wire=it.text())
-            elif col == 1:
-                self.db.update_connector(cid, model=it.text())
-            elif self.cb_cat.currentData() == "terminal":
-                # 端子排只有一个“端子序号”：型号与插头序号同时写入，
-                # 保证图纸（型号优先）与显示值都随修改实时更新
-                self.db.update_connector(cid, model=it.text(), plug_no=it.text())
-            else:
-                self.db.update_connector(cid, plug_no=it.text())
-            if col == 0 and row == self.conn_table.currentRow():
-                self._refresh_connector_titles()
-            self._reload_symbol_table(preserve_draft=True)
-        self.library_changed.emit()
+        edits = {}
+        cells = []
+        is_terminal = self.cb_cat.currentData() == "terminal"
+        for item, value in changes:
+            cid = item.data(Qt.ItemDataRole.UserRole)
+            if cid is None or not (item.flags() & Qt.ItemFlag.ItemIsEditable):
+                continue
+            column = item.column()
+            fields = edits.setdefault(cid, {})
+            fields[("plug_no", "model", "model_wire")[column]] = value
+            if is_terminal and column == 0:
+                # 可编辑的端子序号同时保存在型号和插头序号中。
+                fields["model"] = value
+            cells.append((item, value))
+        if not edits:
+            return
+        self.db.update_connectors(edits)
+        with QSignalBlocker(self.conn_table):
+            for item, value in cells:
+                if item.text() != value:
+                    item.setText(value)
+        if any(item.column() == 0 and item.row() == self.conn_table.currentRow() for item, _ in cells):
+            self._refresh_connector_titles()
+        self._schedule_connector_refresh()
 
     def _add_conn(self):
         if self.current_id is None or self._fixed_terminal_connector:
@@ -2976,12 +3292,11 @@ class DeviceLibraryDialog(QDialog):
                         "符号变体改为“分离符号”或“多页分布”。"))
             return
         try:
-            self.db.add_connector(self.current_id, f"端子{n}" if is_term else str(n))
+            cid = self.db.add_connector(self.current_id, f"端子{n}" if is_term else str(n))
         except ValueError as exc:
             QMessageBox.warning(self, i18n.tr("无法添加"), str(exc))
             return
-        self._load_connectors()
-        self.conn_table.selectRow(self.conn_table.rowCount() - 1)
+        self._load_connectors(selected_id=cid)
         self._reload_symbol_table(preserve_draft=True)
         self.library_changed.emit()
 
@@ -3010,40 +3325,111 @@ class DeviceLibraryDialog(QDialog):
         cid = self._current_conn_id()
         if cid is None:
             return
-        pids = [self.pin_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                for row in self._selected_pin_rows()]
-        if self.db.move_pins(cid, pids, step):
-            self._load_pins(selected_ids=pids)
-            self._reload_symbol_table(preserve_draft=True)
-            self.library_changed.emit()
+        table = self.pin_table
+        ids = [table.item(row, 0).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())]
+        selected = [(ids[index.row()], index.column()) for index in table.selectedIndexes()]
+        order = self.db.move_pins(cid, {pid for pid, _ in selected}, step)
+        if not order:
+            return
+        if set(ids) != set(order):
+            self.pin_table.undo_stack.clear()
+            self._load_pins()
+            self._schedule_connector_refresh()
+            return
+        destinations = {pid: row for row, pid in enumerate(order)}
+        changed = [(row, pid) for row, pid in enumerate(ids) if pid != order[row]]
+        with QSignalBlocker(table):
+            table.clearSelection()
+            moved = {pid: [table.takeItem(row, col) for col in range(table.columnCount())]
+                     for row, pid in changed}
+            for pid, items in moved.items():
+                for col, item in enumerate(items):
+                    table.setItem(destinations[pid], col, item)
+            model = table.selectionModel()
+            row, col = min((destinations[pid], col) for pid, col in selected)
+            model.setCurrentIndex(table.model().index(row, col), QItemSelectionModel.SelectionFlag.NoUpdate)
+            for pid, col in selected:
+                model.select(table.model().index(destinations[pid], col),
+                             QItemSelectionModel.SelectionFlag.Select)
+            table.scrollToItem(table.item(row, col))
+        self._refresh_pin_order_buttons()
+        self._schedule_connector_refresh()
 
     def _pin_cell_changed(self, row, col):
         if self._loading:
             return
-        it = self.pin_table.item(row, 0)
-        pid = it.data(Qt.ItemDataRole.UserRole) if it else None
-        if pid is None:
+        self._edit_pin_cells([(row, col, self.pin_table.item(row, col).text())])
+
+    def _paste_pin_cells(self, row, col, cells):
+        if (row + len(cells) > self.pin_table.rowCount()
+                or any(col + len(values) > self.pin_table.columnCount() for values in cells)):
+            QMessageBox.information(self, i18n.tr("粘贴"), i18n.tr("粘贴范围超出引脚表格。"))
             return
-        if col >= len(self.PIN_FIELDS):
-            return
-        fields = {self.PIN_FIELDS[col]:
-                  self.pin_table.item(row, col).text()}
-        self.db.update_pin(pid, **fields)
-        self._reload_symbol_table(preserve_draft=True)
-        self.library_changed.emit()
+        self._edit_pin_cells((r, c, value) for r, values in enumerate(cells, row)
+                             for c, value in enumerate(values, col))
+
+    def _clear_pin_cells(self):
+        self._edit_pin_cells((index.row(), index.column(), "")
+                             for index in self.pin_table.selectedIndexes())
+
+    def _edit_pin_cells(self, changes):
+        before, after = {}, {}
+        for row, col, value in changes:
+            pin_id = self.pin_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            saved = self.pin_table.item(row, col).data(_PIN_SAVED_TEXT)
+            if value != saved:
+                key = (pin_id, col)
+                before[key], after[key] = saved, value
+        if after:
+            self.pin_table.undo_stack.push(_PinCellEdit(self._apply_pin_cell_edits, before, after))
+
+    def _apply_pin_cell_edits(self, changes):
+        table = self.pin_table
+        rows = {table.item(row, 0).data(Qt.ItemDataRole.UserRole): row
+                for row in range(table.rowCount())}
+        edits = {}
+        for (pin_id, col), value in changes.items():
+            edits.setdefault(pin_id, {})[self.PIN_FIELDS[col]] = value
+        self.db.update_pins(edits)
+        with QSignalBlocker(table):
+            for (pin_id, col), value in changes.items():
+                cell = table.item(rows[pin_id], col)
+                cell.setData(_PIN_SAVED_TEXT, value)
+                cell.setText(value)
+        self._schedule_connector_refresh()
+
+    def _schedule_connector_refresh(self):
+        """先保存单元格，再合并原理图刷新；符号页按需加载最新数据。"""
+        self._connector_symbols_dirty = True
+        self._connector_refresh_timer.start()
 
     def _add_pin(self):
+        self._append_pin_rows(1)
+
+    def _add_multiple_pins(self):
+        if self._current_conn_id() is None:
+            return
+        count, accepted = QInputDialog.getInt(
+            self, i18n.tr("添加多个引脚…"), i18n.tr("要添加的引脚数量:"), 10, 1, 10000)
+        if accepted:
+            self._append_pin_rows(count)
+
+    def _append_pin_rows(self, count):
         cid = self._current_conn_id()
         if cid is None:
             return
-        n = self.pin_table.rowCount() + 1
+        first = self.pin_table.rowCount()
         is_term = self.cb_cat.currentData() == "terminal"
-        label = "" if is_term else str(n)
-        self.db.add_pin(cid, label)
-        self._load_pins()
-        self.pin_table.selectRow(self.pin_table.rowCount() - 1)
-        self._reload_symbol_table(preserve_draft=True)
-        self.library_changed.emit()
+        labels = ["" if is_term else str(row + 1) for row in range(first, first + count)]
+        pin_ids = self.db.add_pins(cid, labels)
+        with QSignalBlocker(self.pin_table):
+            self.pin_table.setRowCount(first + len(pin_ids))
+            for row, (pin_id, label) in enumerate(zip(pin_ids, labels), first):
+                self._fill_pin_row(row, {"id": pin_id, "number": label})
+            self.pin_table.setCurrentCell(first + len(pin_ids) - 1, 0,
+                                          QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self._refresh_pin_order_buttons()
+        self._schedule_connector_refresh()
 
     def _del_pin(self):
         """删除引脚：支持 Ctrl / Shift 多选后一次删除多个。"""
@@ -3070,6 +3456,7 @@ class DeviceLibraryDialog(QDialog):
                 return
         for pid in pids:
             self.db.delete_pin(pid)
+        self.pin_table.undo_stack.clear()
         self._load_pins()
         self._reload_symbol_table(preserve_draft=True)
         self.library_changed.emit()
@@ -3287,6 +3674,7 @@ class DeviceLibraryDialog(QDialog):
             QMessageBox.warning(self, i18n.tr("导入引脚表格"),
                                 i18n.trf("保存引脚失败：{err}", err=exc))
             return
+        self.pin_table.undo_stack.clear()
         self._load_pins()
         self._reload_symbol_table(preserve_draft=True)
         self.library_changed.emit()
@@ -3348,6 +3736,9 @@ class DeviceLibraryDialog(QDialog):
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._flush_autosave()
+        if self._connector_symbols_dirty:
+            self._reload_symbol_table(preserve_draft=True)
+            return
         if self._symbol_editor is None:
             self._build_symbol_editor()
 
@@ -3454,13 +3845,20 @@ class DeviceLibraryDialog(QDialog):
                          or self._default_pin_template())
             old_syms = (raw_sym.get("pin_symbols")
                         if isinstance(raw_sym.get("pin_symbols"), dict) else {})
-            old_syms = {**old_syms, **draft.get("pin_symbols", {})}
+            old_syms = {str(pid): sym for symbols in (old_syms, draft.get("pin_symbols", {}))
+                        for pid, sym in symbols.items()}
+            first_pid = pin_defs[0][0]
             pin_symbols = {}
             for pid, label in pin_defs:
-                ps = old_syms.get(str(pid), old_syms.get(pid))
+                ps = old_syms.get(str(pid))
                 if isinstance(ps, dict) and isinstance(ps.get("shapes"), list):
                     pin_symbols[pid] = ps
                     continue
+                if not is_term:
+                    seeded = self.db.inherited_pin_symbol(old_syms, first_pid, pid, label)
+                    if seeded is not None:
+                        pin_symbols[pid] = seeded
+                        continue
                 # 首次编辑：用当前模板为该引脚生成独立副本，保持原图外观
                 seeded = dict(base_tmpl)
                 _bp = (base_tmpl.get("pins") or [{}])[0]
@@ -3521,8 +3919,10 @@ class DeviceLibraryDialog(QDialog):
 
             self._mount_symbol_editor(dlg, save_connector_symbols)
             return
-        # 无插头设备：整设备单画布
+        # 单体符号使用整设备画布，旧设备可用保留插头的图形作为初始值。
         cur_sym = draft if "shapes" in draft else decode_symbol(dev.get("symbol"))
+        if not cur_sym and variant == "simple" and len(conns) == 1:
+            cur_sym = self.db.get_connector_symbol(conns[0]["id"])
         if not cur_sym:
             # 用当前 connectors.pins 先构造一个占位 symbol，让用户能看到引脚
             auto_w, auto_h, auto_pins = compute_pin_layout(dev)
@@ -3547,6 +3947,7 @@ class DeviceLibraryDialog(QDialog):
 
     def _reload_symbol_table(self, *, preserve_draft=False):
         """重建编辑器，更新引脚定义时带上同一设备的未保存画布。"""
+        self._connector_symbols_dirty = False
         editor = self._symbol_editor
         draft = None
         selected_key = None
@@ -3570,6 +3971,7 @@ class DeviceLibraryDialog(QDialog):
 
     # ---------- 附件操作 ----------
     def _preview_attachment(self, item, _previous):
+        self.b_rename_att.setEnabled(item is not None)
         if item is None:
             self.att_preview.show_file()
             return
@@ -3598,11 +4000,13 @@ class DeviceLibraryDialog(QDialog):
         with ImportProgress(self, "添加附件") as progress:
             for index, path in enumerate(paths, 1):
                 name = os.path.basename(path)
+                if name.casefold().startswith(_INTERNAL_ATTACHMENT_PREFIXES):
+                    errors.append(f"{name}: {i18n.tr('此文件名由程序保留。')}")
+                    continue
                 try:
                     data = progress.run(i18n.trf("正在读取附件（{index}/{total}）：{file}",
                                                  index=index, total=len(paths), file=name),
                                         Path(path).read_bytes)
-                    name = project_filename(self.db, name)
                     attachment_id = self.db.add_attachment(device_id, name, data)
                 except (OSError, sqlite3.DatabaseError) as exc:
                     errors.append(f"{name}: {exc}")
@@ -3613,6 +4017,39 @@ class DeviceLibraryDialog(QDialog):
             self.library_changed.emit()
         if errors:
             QMessageBox.warning(self, i18n.tr("部分附件未能添加"), "\n".join(errors))
+
+    def _rename_att(self):
+        item = self.att_list.currentItem()
+        if item is None:
+            return
+        attachment_id = item.data(Qt.ItemDataRole.UserRole)
+        old_name = item.text()
+        title = i18n.tr("重命名附件")
+        name, ok = QInputDialog.getText(
+            self, title, i18n.tr("新文件名（可省略原扩展名）："), text=old_name)
+        if not ok:
+            return
+        name = name.strip()
+        if (not name or name.endswith(".") or any(ch in '\\/:*?"<>|' or ord(ch) < 32 for ch in name)
+                or PureWindowsPath(name).is_reserved()
+                or name.casefold().startswith(_INTERNAL_ATTACHMENT_PREFIXES)):
+            QMessageBox.warning(self, title, i18n.tr("请输入有效的附件文件名。"))
+            return
+        old_extension = os.path.splitext(old_name)[1]
+        if not os.path.splitext(name)[1]:
+            name += old_extension
+        if name == old_name:
+            return
+        try:
+            if not self.db.rename_attachment(attachment_id, name):
+                return
+        except sqlite3.DatabaseError as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return
+        item.setText(name)
+        if os.path.splitext(name)[1].casefold() != old_extension.casefold():
+            self._preview_attachment(item, None)
+        self.library_changed.emit()
 
     def _exp_att(self):
         item = self.att_list.currentItem()
@@ -3918,7 +4355,7 @@ class DeviceLibraryDialog(QDialog):
         if has_mesh:
             records = mesh.get("exterior_faces") or ()
             if records:
-                from .step_face_dialog import triangulate_step_surfaces
+                from .step_face_dialog import prepare_step_surfaces
 
                 def rotate_stp_point(x, y, z):
                     return (x * ca - z * sa, y, x * sa + z * ca)
@@ -3935,8 +4372,7 @@ class DeviceLibraryDialog(QDialog):
                     faces.append({"poly": loops[0], "holes": loops[1:], "normal": normal,
                                   "surface": "PLANE" if face.get("plane", True) else "CURVED",
                                   "role": face.get("role", "")})
-                indices = range(len(faces))
-                scene.step_preview = faces, indices, triangulate_step_surfaces(faces, indices)
+                scene.step_preview = faces, prepare_step_surfaces(faces, range(len(faces)))
             else:
                 interactive = _interactive_stp_scene(scene)
         return scene, interactive if interactive is not scene else None

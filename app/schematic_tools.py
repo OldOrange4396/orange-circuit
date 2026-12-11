@@ -12,7 +12,7 @@ from collections import defaultdict
 from typing import Any, Callable, Iterable
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
     QLabel, QLineEdit, QMenu, QMessageBox,
@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import i18n
-from .db import CATEGORY_NAMES, MOUNT_NAMES, resolve_variant
+from .db import (CATEGORY_NAMES, MOUNT_NAMES, connector_remark_key, decode_point_remarks,
+                 point_remark_key, resolve_variant, terminal_pin_label, terminal_sequence)
 
 # 页面元素类型：非元件图形，不参与交叉引用 / BOM
 _NON_PART_TYPES = {"cross_block", "text_note", "shape", "image", "xref_note"}
@@ -215,7 +216,27 @@ def cross_ref_label(index: dict, occ: dict) -> str:
     return f"{token} → " + "、".join(pages)
 
 
-def build_bom_rows(parts: Iterable[dict], occurrences: Iterable[dict], *, connectors_for=None) -> list[dict]:
+def _bom_pin_remarks(part, connectors):
+    lines = []
+    remarks = decode_point_remarks(part.get("pin_remarks"))
+    if not remarks:
+        return "\n".join(lines)
+    terminal = part.get("category") == "terminal"
+    for index, connector in enumerate(connectors, 1):
+        cid = connector.get("id")
+        title = str(connector.get("plug_no") or connector.get("model") or index).strip()
+        if text := remarks.get(connector_remark_key(cid)):
+            lines.append(f"{title}：{text.strip()}")
+        for ordinal, pin in enumerate(connector.get("pins") or (), 1):
+            if text := remarks.get(point_remark_key(cid, pin["id"])):
+                label = (terminal_pin_label(terminal_sequence(connector, index), pin) if terminal
+                         else f"{title}-{pin.get('number') or ordinal}")
+                lines.append(f"{label}：{text.strip()}")
+    return "\n".join(lines)
+
+
+def build_bom_rows(parts: Iterable[dict], occurrences: Iterable[dict], *,
+                   connectors_for=None, remark_connectors_for=None, by_cabinet=False) -> list[dict]:
     """生成 BOM；端子排按项目元件分别列出，其余按库零件与安装区域汇总。"""
     occs = list(occurrences or [])
     by_part: dict[Any, list[dict]] = defaultdict(list)
@@ -234,29 +255,43 @@ def build_bom_rows(parts: Iterable[dict], occurrences: Iterable[dict], *, connec
         category = str(part.get("category") or "")
         category_name = CATEGORY_NAMES.get(category, "")
         subcategory = str(part.get("subcategory") or "")
-        type_name = " - ".join(name for name in
-                               (category_name, *(s.strip() for s in subcategory.split("/"))) if name)
+        categories = [name.strip() for name in subcategory.split("/") if name.strip()]
+        type_name = " - ".join(name for name in (category_name, *categories) if name)
+        if device_name in categories:
+            categories = categories[:categories.index(device_name)]
+        part_type = " - ".join(name for name in (category_name, *categories) if name)
         mounting = str(part.get("mounting") or "cabinet")
+        cabinet_body = (part.get("kind") == "cabinet" and part.get("cabinet_id") is not None
+                        and part.get("link_cabinet_id") == part.get("cabinet_id"))
         unit = str(part.get("unit") or "个")
         try:
             qty = int(part.get("quantity") or 1)
         except (TypeError, ValueError):
             qty = 1
         # 柜内/柜外分开统计，避免同型号跨柜组合并到一行
-        remark = str(part.get("remark") or "")
+        connectors = list(connectors_for(part) if connectors_for else part.get("connectors") or ())
+        remark_connectors = remark_connectors_for(part) if remark_connectors_for else connectors
+        project_remark = str(part.get("remark") or "").strip()
+        pin_remarks = _bom_pin_remarks(part, remark_connectors)
+        remark = "\n".join(text for text in (project_remark, pin_remarks) if text)
         connector_counts = {}
-        for connector in (connectors_for(part) if connectors_for else part.get("connectors") or ()):
+        for connector in connectors:
             plug_model = str(connector.get("model_wire") or "").strip()
             if plug_model:
                 connector_counts[plug_model] = connector_counts.get(plug_model, 0) + 1
-        key = (device_name, model, type_name, mounting, remark,
+        # 保留已有汇总规则，包括只有设备库备注不同的零部件。
+        grouping_remark = project_remark or str(part.get("library_remark") or "").strip()
+        key = (device_name, model, type_name, mounting, remark, grouping_remark,
                tuple(sorted(connector_counts.items())),
+               part.get("cabinet_id") if by_cabinet else None,
+               cabinet_body if by_cabinet else False,
                pid if category == "terminal" else None)
         if key not in merged:
             merged[key] = {
                 "device_name": device_name,
                 "name": "、".join(part_names),
                 "model": model, "type_name": type_name,
+                "part_type": part_type,
                 "mount": mounting,
                 "mount_name": MOUNT_NAMES.get(mounting, MOUNT_NAMES["cabinet"]),
                 "qty": qty, "unit": unit,
@@ -264,6 +299,10 @@ def build_bom_rows(parts: Iterable[dict], occurrences: Iterable[dict], *, connec
                 "pages": "、".join(pages),
                 "connector_counts": connector_counts,
             }
+            if by_cabinet:
+                merged[key]["cabinet_id"] = part.get("cabinet_id")
+                merged[key]["cabinet_name"] = part.get("cabinet_name")
+                merged[key]["cabinet_body"] = cabinet_body
             order.append(key)
         else:
             row = merged[key]
@@ -284,7 +323,11 @@ def build_bom_rows(parts: Iterable[dict], occurrences: Iterable[dict], *, connec
     return rows
 
 
-BOM_HEADER = ["序号", "元件名称", "零部件名称", "元件型号", "元件类型",
+BOM_HEADER = ["序号", "元件名称", "零部件名称", "零部件型号", "零部件类型",
+              "数量", "单位", "线束端插件型号", "元件单价", "单套插头价格", "所在图纸页", "元件备注"]
+# 各柜工作表共用的 Excel 列宽，按原理图 BOM 参考排版设置。
+BOM_COLUMN_WIDTHS = (6.3, 34.7, 17.6, 15.3, 18.7, 6.1, 6.1, 16.4, 8.4, 10.7, 9.6, 41.6)
+CSV_BOM_HEADER = ["序号", "元件名称", "零部件名称", "元件型号", "元件类型",
               "数量", "单位", "线束端插件型号", "元件单价", "单套插头价格", "备注", "所在图纸页"]
 
 
@@ -300,10 +343,15 @@ def bom_groups(rows: list[dict]) -> list[tuple[str, list[dict]]]:
     return groups
 
 
-def _bom_row_values(row: dict):
+def _bom_row_values(row: dict, *, xlsx=False):
     quantity = row.get("qty", 0)
     plugs = "、".join(f"{model} × {count * quantity}"
                      for model, count in row.get("connector_counts", {}).items())
+    if xlsx:
+        return [row.get("seq", ""), row.get("name", ""), row.get("device_name", ""),
+                row.get("model", ""),
+                row.get("part_type", row.get("type_name", "")), quantity, row.get("unit", "个"),
+                plugs, None, None, row.get("pages", ""), row.get("remark", "")]
     return [row.get("seq", ""), row.get("name", ""), row.get("device_name", ""),
             row.get("model", ""), row.get("type_name", ""), quantity,
             row.get("unit", "个"), plugs, None, None, row.get("remark", ""), row.get("pages", "")]
@@ -319,28 +367,52 @@ def add_table_borders(sheet):
             cell.border = border
 
 
-def write_bom_sheet(ws, rows):
-    from openpyxl.styles import Font
+def write_bom_sheet(ws, rows, *, title="BOM"):
+    from openpyxl.styles import Alignment, Font
     from openpyxl.utils import get_column_letter
 
-    ws.title = "BOM"
+    ws.title = title
     ws.append(BOM_HEADER)
-    for label, group in bom_groups(rows):
-        ws.append([label])          # 分组小标题行：柜内 / 柜外
-        for r in group:
-            ws.append(_bom_row_values(r))
+    for column, width in enumerate(BOM_COLUMN_WIDTHS, 1):
+        ws.column_dimensions[get_column_letter(column)].width = width
+    ws.row_dimensions[1].height = 27
+    sequence = 0
+    def append_part(row):
+        nonlocal sequence
+        sequence += 1
+        ws.append(_bom_row_values(dict(row, seq=sequence), xlsx=True))
+
+    for row in rows:
+        if row.get("cabinet_body"):
+            append_part(row)
+    group_rows = []
+    for label, group in bom_groups([row for row in rows if not row.get("cabinet_body")]):
+        ws.append([label])
+        group_rows.append(ws.max_row)
+        for row in group:
+            append_part(row)
     last_row = ws.max_row
+    for row in group_rows:
+        ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=len(BOM_HEADER))
     add_table_borders(ws)
-    _autosize(ws, BOM_HEADER)
     total_row = last_row + 2
-    ws.cell(total_row, 8, "合计").font = Font(bold=True)
+    ws.cell(total_row, BOM_HEADER.index("线束端插件型号") + 1, "合计").font = Font(bold=True)
     end = max(2, last_row)
-    for column in (9, 10):
+    quantity_column = get_column_letter(BOM_HEADER.index("数量") + 1)
+    for heading in ("元件单价", "单套插头价格"):
+        column = BOM_HEADER.index(heading) + 1
         letter = get_column_letter(column)
         cell = ws.cell(total_row, column,
-                       f"=SUMPRODUCT(F2:F{end},{letter}2:{letter}{end})")
+                       f"=SUMPRODUCT({quantity_column}2:{quantity_column}{end},{letter}2:{letter}{end})")
         cell.font = Font(bold=True)
         cell.number_format = "#,##0.00"
+    alignment = Alignment(wrap_text=True, vertical="top")
+    for row in ws.iter_rows():
+        for cell in row:
+            cell.alignment = alignment
+        lines = max(str(cell.value or "").count("\n") + 1 for cell in row)
+        if lines > 1:
+            ws.row_dimensions[row[0].row].height = 15 * lines
     ws.freeze_panes = "A2"
 
 
@@ -348,26 +420,38 @@ def export_bom_xlsx(rows: list[dict], path):
     from openpyxl import Workbook
 
     wb = Workbook()
-    write_bom_sheet(wb.active, rows)
+    write_bom_sheets(wb, rows)
     wb.save(path)
     return path
 
 
-def _autosize(ws, headers):
-    from openpyxl.utils import get_column_letter
-    widths = [len(str(h)) for h in headers]
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        for i, value in enumerate(row):
-            if i < len(widths):
-                widths[i] = max(widths[i], len(str(value or "")))
-    for i, width in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = min(60, width + 4)
+def write_bom_sheets(book, rows):
+    groups = {}
+    for row in rows:
+        key = row.get("cabinet_id"), row.get("cabinet_name")
+        groups.setdefault(key, []).append(row)
+    if not groups:
+        write_bom_sheet(book.active, [])
+        return
+    initial = book.active
+    used = {sheet.title.casefold() for sheet in book if sheet is not initial}
+    for index, ((_, cabinet), group) in enumerate(groups.items()):
+        base = re.sub(r'[\\/*?:\[\]]', "_", cabinet or "BOM").strip(" '") or "BOM"
+        title = base[:31].rstrip("'")
+        suffix = 1
+        while title.casefold() in used:
+            suffix += 1
+            number = f" ({suffix})"
+            title = base[:31 - len(number)] + number
+        used.add(title.casefold())
+        sheet = initial if index == 0 else book.create_sheet(index=index)
+        write_bom_sheet(sheet, group, title=title)
 
 
 def export_bom_csv(rows: list[dict], path):
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(BOM_HEADER)
+        writer.writerow(CSV_BOM_HEADER)
         for label, group in bom_groups(rows):
             writer.writerow([label])    # 分组小标题行：柜内 / 柜外
             for r in group:
@@ -388,8 +472,7 @@ class ComponentFindDialog(QDialog):
     TYPE_PART = "元件"
     TYPE_WIRE = "线号"
 
-    def __init__(self, parts, placements=None, wires=None, parent=None,
-                 statuses=None):
+    def __init__(self, parts, placements=None, parent=None, *, statuses=None, wire_tree):
         super().__init__(parent)
         self.setWindowTitle(i18n.tr("查找"))
         self.resize(660, 500)
@@ -399,7 +482,7 @@ class ComponentFindDialog(QDialog):
             placements = {pid: [{}] for pid in placements}
         self._placements = {k: list(v or []) for k, v in (placements or {}).items()}
         self._statuses = dict(statuses or {})
-        self._wires = list(wires or [])
+        self.wire_tree = wire_tree
         self._selected_part_id = None
         self._selected_wire = None
         self._selected_target = None
@@ -428,6 +511,8 @@ class ComponentFindDialog(QDialog):
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._list_menu)
         root.addWidget(self.list, 1)
+        self.wire_tree.wire_find_requested.connect(self._accept_wire)
+        root.addWidget(self.wire_tree, 1)
         self.hint = QLabel()
         self.hint.setStyleSheet("color:palette(mid);")
         self.hint.setWordWrap(True)
@@ -454,8 +539,9 @@ class ComponentFindDialog(QDialog):
         self.cb_type.setCurrentIndex(1 if str(search_type) == "wire" else 0)
 
     def _on_type_changed(self, *_):
+        self.wire_tree.setVisible(self._is_wire_mode())
+        self.list.setVisible(not self._is_wire_mode())
         if self._is_wire_mode():
-            self.list.setHeaderLabels([i18n.tr("线号"), i18n.tr("位置")])
             self.ed_search.setPlaceholderText(
                 i18n.tr("输入线号（支持包含匹配），双击结果跳到对应导线"))
             self.hint.setText(i18n.tr("双击候选：跳到该线号所在图纸并选中高亮导线。"))
@@ -501,24 +587,16 @@ class ComponentFindDialog(QDialog):
                 if self._occ_covers(o, cid, pid)]
 
     def _set_gray(self, item, gray=True):
-        brush = QColor("#9e9e9e") if gray else QColor("#212121")
+        brush = QBrush(QColor("#9e9e9e")) if gray else QBrush()
         for c in range(self.list.columnCount()):
             item.setForeground(c, brush)
 
     def _refresh(self):
         kw = self.ed_search.text().strip().lower()
-        self.list.clear()
         if self._is_wire_mode():
-            for w in self._wires:
-                des = str(w.get("designation") or "")
-                if not des or (kw and kw not in des.lower()):
-                    continue
-                item = QTreeWidgetItem([des, str(w.get("page_name") or "")])
-                item.setData(0, Qt.ItemDataRole.UserRole,
-                             {"kind": "wire", "page_id": w.get("page_id"),
-                              "uid": w.get("uid")})
-                self.list.addTopLevelItem(item)
+            self.wire_tree.set_filter(kw)
             return
+        self.list.clear()
         for part in self._parts:
             pid = part.get("id")
             name = str(part.get("name") or "")
@@ -599,10 +677,7 @@ class ComponentFindDialog(QDialog):
 
     def _accept_item(self, item, column=0):
         data = item.data(0, Qt.ItemDataRole.UserRole) or {}
-        if isinstance(data, dict) and data.get("kind") == "wire":
-            self._selected_wire = {"page_id": data.get("page_id"),
-                                   "uid": data.get("uid")}
-        elif isinstance(data, dict) and data.get("kind") in ("connector", "pin"):
+        if isinstance(data, dict) and data.get("kind") in ("connector", "pin"):
             if not data.get("page_id"):
                 what = i18n.tr("插头") if data.get("kind") == "connector" \
                     else i18n.tr("点位")
@@ -619,7 +694,22 @@ class ComponentFindDialog(QDialog):
             self._selected_part_id = data   # 兼容旧数据：直接存 part_id
         self.accept()
 
+    def _accept_wire(self, designation):
+        self._selected_wire = designation
+        self.accept()
+
+    def _accept_wire_item(self, item):
+        if item is not None and not item.isHidden():
+            designation = item.data(0, Qt.ItemDataRole.UserRole)
+            if designation:
+                self._accept_wire(designation)
+            elif item.childCount():
+                item.setExpanded(not item.isExpanded())
+
     def _accept_current(self):
+        if self._is_wire_mode():
+            self._accept_wire_item(self.wire_tree.currentItem())
+            return
         item = self.list.currentItem()
         if item is None:
             return

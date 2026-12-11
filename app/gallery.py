@@ -226,8 +226,8 @@ def _cache_path(item, w, h, *, dark=False):
                              item.get("mtime"), w, h)).encode("utf-8", "replace")
     ).hexdigest()
     if type_of_name(item.get("path") or "") == "dxf":
-        # 渲染器升级后使旧缩略图失效，避免继续显示缺少文字的预览。
-        key += "-dxf-v4-" + ("dark" if dark else "light")
+        # 文字度量变更后使旧缩略图失效。
+        key += "-dxf-v5-" + ("dark" if dark else "light")
     return os.path.join(base, key + ".png")
 
 
@@ -258,6 +258,7 @@ def record_dxf(path, *, text_policy):
     from ezdxf.addons.drawing import Frontend, RenderContext, recorder
     from ezdxf.addons.drawing.config import Configuration
     from ezdxf.fonts import fonts
+    from ezdxf.tools.text_layout import LayoutError
 
     class TextContext(RenderContext):
         def resolve_font(self, entity):
@@ -273,52 +274,81 @@ def record_dxf(path, *, text_policy):
                         return face
             return super().resolve_font(entity)
 
+    class DrawingFrontend(Frontend):
+        def draw_complex_mtext(self, mtext, properties):
+            try:
+                super().draw_complex_mtext(mtext, properties)
+            except LayoutError:
+                # CAD 原字体换成系统字体后，原文字框可能比单个字还窄。
+                # 仅在排版失败时以自动宽度重试，保留插入点、对齐和行内格式。
+                retry = mtext.copy()
+                retry.dxf.width = 0
+                try:
+                    super().draw_complex_mtext(retry, properties)
+                except LayoutError:
+                    retry.text = retry.plain_text()
+                    self.draw_simple_mtext(retry, properties)
+
     doc = ezdxf.readfile(path)
     backend = recorder.Recorder()
-    Frontend(TextContext(doc), backend, Configuration(
+    DrawingFrontend(TextContext(doc), backend, Configuration(
         text_policy=text_policy)).draw_layout(doc.modelspace(), finalize=True)
     return backend.player()
+
+
+def dxf_geometry(path, *, fill=False):
+    """提取描边线段与填充区域，每个填充区域保留自己的外轮廓和孔。"""
+    from ezdxf.addons.drawing import recorder
+    from ezdxf.addons.drawing.config import TextPolicy
+
+    policy = TextPolicy.FILLING if fill else TextPolicy.OUTLINE
+    player = record_dxf(path, text_policy=policy)
+    segments, fills = [], []
+
+    def add(a, b):
+        if not a.isclose(b):
+            segments.append((float(a.x), float(a.y), float(b.x), float(b.y)))
+
+    def contours(paths):
+        for source in paths:
+            for sub in source.sub_paths():
+                yield list(sub.flattening(0.02))
+
+    def add_fill(rings):
+        polygons = [[(float(p.x), float(p.y)) for p in ring]
+                    for ring in rings if len(ring) >= 3]
+        if polygons:
+            fills.append(polygons)
+
+    for record, _properties in player.recordings():
+        if isinstance(record, recorder.PointsRecord):
+            pts = list(record.points.vertices())
+            if fill and len(pts) > 2:
+                add_fill([pts])
+            else:
+                for a, b in zip(pts, pts[1:]):
+                    add(a, b)
+                if len(pts) > 2:
+                    add(pts[-1], pts[0])
+        elif isinstance(record, recorder.SolidLinesRecord):
+            pts = list(record.lines.vertices())
+            for a, b in zip(pts[::2], pts[1::2]):
+                add(a, b)
+        elif isinstance(record, recorder.FilledPathsRecord) and fill:
+            add_fill(contours(record.paths))
+        elif isinstance(record, (recorder.PathRecord, recorder.FilledPathsRecord)):
+            paths = [record.path] if isinstance(record, recorder.PathRecord) else record.paths
+            for ring in contours(paths):
+                for a, b in zip(ring, ring[1:]):
+                    add(a, b)
+    return segments, fills
 
 
 def dxf_segments(path, *, strict=False):
     """将 DXF 可见图元转为轮廓线，保留块变换、曲线和文字轮廓。"""
     try:
-        from ezdxf.addons.drawing import recorder
-        from ezdxf.addons.drawing.config import TextPolicy
-
-        player = record_dxf(path, text_policy=TextPolicy.OUTLINE)
-        segs = []
-
-        def add(a, b):
-            if not a.isclose(b):
-                segs.append((float(a.x), float(a.y), float(b.x), float(b.y)))
-
-        def add_path(path):
-            # 每个字形可能有多个独立轮廓，不能在轮廓之间额外连线。
-            for sub in path.sub_paths():
-                vertices = iter(sub.flattening(0.02))
-                previous = next(vertices, None)
-                for vertex in vertices:
-                    add(previous, vertex)
-                    previous = vertex
-
-        for record, _properties in player.recordings():
-            if isinstance(record, recorder.PointsRecord):
-                pts = list(record.points.vertices())
-                for a, b in zip(pts, pts[1:]):
-                    add(a, b)
-                if len(pts) > 2:
-                    add(pts[-1], pts[0])
-            elif isinstance(record, recorder.SolidLinesRecord):
-                pts = list(record.lines.vertices())
-                for a, b in zip(pts[::2], pts[1::2]):
-                    add(a, b)
-            elif isinstance(record, recorder.PathRecord):
-                add_path(record.path)
-            elif isinstance(record, recorder.FilledPathsRecord):
-                for path in record.paths:
-                    add_path(path)
-        return segs
+        segments, _ = dxf_geometry(path)
+        return segments
     except Exception:
         if strict:
             raise

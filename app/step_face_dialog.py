@@ -5,7 +5,7 @@
 两个面都选定后，按 (u, v, w) 正交基投影，得到二维轮廓与深度。
 """
 import math
-from functools import lru_cache
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGridLayout
 
 from .cabinet_3d import pan_camera, rotate_camera, view_gesture_settings
 from .cabinet_depth import CabinetDepthBuffer
+from .preview_render import PreviewRender
 
 from .step_io import (MIN_FACE_AREA, _face_tris, face_area, face_basis,
                       face_is_plane, face_usable, mesh_from_faces, part_face_mask)
@@ -77,59 +78,83 @@ def prepare_face_preview(faces):
     radius = max(1.0, 0.5 * math.sqrt(sum((max(axis) - min(axis)) ** 2
                                            for axis in (xs, ys, zs))))
     indices = [i for i, ok in enumerate(visible) if ok]
-    return visible, usable, center, radius, indices, triangulate_step_surfaces(faces, indices)
+    return visible, usable, center, radius, prepare_step_surfaces(faces, indices)
 
 
-def triangulate_step_surfaces(faces, indices):
+@dataclass
+class StepSurfaces:
+    vertices: np.ndarray
+    edges: np.ndarray
+    indices: np.ndarray
+    normals: np.ndarray
+    planes: list
+    triangles: np.ndarray
+    triangle_faces: np.ndarray
+
+
+def prepare_step_surfaces(faces, indices):
+    """Index fixed geometry once for the face picker and saved STEP preview."""
+    vertices = {}
+    edges = {}
+    visible, normals, planes = [], [], []
     triangles, triangle_faces = [], []
     for i in indices:
         face = faces[i]
-        if not face_is_plane(face):
+        loops = [tuple(vertices.setdefault(tuple(point), len(vertices)) for point in loop)
+                 for loop in (face["poly"], *(face.get("holes") or ())) if len(loop) >= 3]
+        if loops:
+            visible.append(i)
+            normals.append(face["normal"])
+            for loop in loops:
+                for edge in zip(loop, (*loop[1:], loop[0])):
+                    edges[edge] = None
+        if face_is_plane(face):
+            if loops:
+                planes.append((len(visible) - 1, loops))
+        else:
             surface = _face_tris(face["poly"], face["normal"], holes=face.get("holes") or ())
             triangles.extend(surface)
             triangle_faces.extend([i] * len(surface))
-    return np.asarray(triangles, dtype=float).reshape(-1, 3, 3), np.asarray(triangle_faces, dtype=int)
+    return StepSurfaces(
+        np.asarray(list(vertices), dtype=float).reshape(-1, 3),
+        np.asarray(list(edges), dtype=int).reshape(-1, 2),
+        np.asarray(visible, dtype=int), np.asarray(normals, dtype=float).reshape(-1, 3),
+        planes, np.asarray(triangles, dtype=float).reshape(-1, 3, 3),
+        np.asarray(triangle_faces, dtype=int))
 
 
-def raster_step_surfaces(faces, indices, surfaces, origin, eye, right, up, scale, width, height):
+def raster_step_surfaces(face_count, surfaces, origin, eye, right, up, scale, width, height):
     """Render STEP face loops and tessellated curves with one depth buffer."""
-    triangles, triangle_faces = surfaces
     cx = width / 2 - _dot(origin, right) * scale
     cy = height / 2 + _dot(origin, up) * scale
-
-    @lru_cache(maxsize=None)
-    def project(point):
-        return (cx + _dot(point, right) * scale, cy - _dot(point, up) * scale,
-                -_dot(point, eye))
+    xyz = surfaces.vertices.T
+    projected = np.column_stack((cx + _dot(xyz, right) * scale,
+                                 cy - _dot(xyz, up) * scale, -_dot(xyz, eye)))
+    facing = _dot(surfaces.normals.T, eye)
 
     buffer = CabinetDepthBuffer(width, height, (0, 0, 0), track_faces=True)
     # 最后一行对应背景。由可见面索引着色，悬停和选面无需重新算深度。
-    palette = np.full((len(faces) + 1, 3), (247, 249, 250), dtype=np.uint8)
-    edges = []
-    for index in indices:
-        face = faces[index]
-        loops = [[project(tuple(point)) for point in loop]
-                 for loop in (face["poly"], *(face.get("holes") or ())) if len(loop) >= 3]
-        if not loops:
+    palette = np.full((face_count + 1, 3), (247, 249, 250), dtype=np.uint8)
+    palette[surfaces.indices] = (236, 239, 241)
+    palette[surfaces.indices[facing > 0]] = (207, 216, 220)
+    points = projected.tolist()
+    normals = surfaces.normals.tolist()
+    for row, loops in surfaces.planes:
+        face_facing = float(facing[row])
+        if abs(face_facing) <= 1e-8:
             continue
-        normal = face["normal"]
-        facing = _dot(normal, eye)
-        palette[index] = (207, 216, 220) if facing > 0 else (236, 239, 241)
-        if face_is_plane(face) and abs(facing) > 1e-8:
-            # 正交投影下从平面方程求像素深度，避免使用整面的平均深度。
-            x, y, depth = loops[0][0]
-            ax = _dot(normal, right) / (facing * scale)
-            ay = -_dot(normal, up) / (facing * scale)
-            plane = (ax, ay, depth - ax * x - ay * y)
-            buffer.fill(loops, plane, (0, 0, 0), face=index)
-        for loop in loops:
-            edges.extend(zip(loop, (*loop[1:], loop[0])))
-    if len(triangles):
+        x, y, depth = points[loops[0][0]]
+        ax = _dot(normals[row], right) / (face_facing * scale)
+        ay = -_dot(normals[row], up) / (face_facing * scale)
+        plane = (ax, ay, depth - ax * x - ay * y)
+        buffer.fill([[points[point] for point in loop] for loop in loops],
+                    plane, (0, 0, 0), face=surfaces.indices[row])
+    if len(surfaces.triangles):
         axes = np.array((np.multiply(right, scale), np.multiply(up, -scale), np.negative(eye)))
-        projected = triangles @ axes.T + (cx, cy, 0)
-        buffer.fill_face_triangles(projected, triangle_faces)
-    if edges:
-        buffer.stroke_face_edges(np.asarray(edges), (1, 0, 0), 0.8 / scale)
+        triangles = surfaces.triangles @ axes.T + (cx, cy, 0)
+        buffer.fill_face_triangles(triangles, surfaces.triangle_faces)
+    if len(surfaces.edges):
+        buffer.stroke_face_edges(projected[surfaces.edges], (1, 0, 0), 0.8 / scale)
     return buffer, palette
 
 
@@ -162,14 +187,14 @@ class _FaceView(QWidget):
         self.setMinimumSize(560, 400)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        (self.visible_faces, self.usable, self._center, self._radius,
-         self._visible_indices, self._surfaces) = (
+        self.visible_faces, self.usable, self._center, self._radius, self._surfaces = (
             prepare_face_preview(faces) if prepared is None else prepared)
         self._last = None
         self._press_position = None
         self._dragged = False
-        self._raster_key = None
-        self._raster = None
+        self._gesture_inv = (False, False)
+        self._renderer = PreviewRender(self)
+        self._displayed_raster = None
 
     # ---- 相机 ----
     def _basis(self):
@@ -196,7 +221,7 @@ class _FaceView(QWidget):
         """与布局图和孔位图共用旋转方向设置。"""
         fwd, up = self._basis()
         camera = SimpleNamespace(fwd=fwd, up=up, yaw=self.yaw, pitch=self.pitch)
-        invert_x, invert_y = view_gesture_settings()
+        invert_x, invert_y = self._gesture_inv
         rotate_camera(camera, dx, dy, invert_x=invert_x, invert_y=invert_y)
         self._fwd, self._up = camera.fwd, camera.up
         self.yaw, self.pitch = camera.yaw, camera.pitch
@@ -208,12 +233,15 @@ class _FaceView(QWidget):
         self._up = _norm(up)
         self.yaw = math.atan2(-self._fwd[1], -self._fwd[0])
         self.pitch = math.asin(max(-1.0, min(1.0, -self._fwd[2])))
+        self.hover = None
         self.update()
 
     def mousePressEvent(self, event):
         self._last = event.position()
         self._press_position = event.position()
         self._dragged = False
+        kind = "rotate" if event.button() == Qt.MouseButton.LeftButton else "pan"
+        self._gesture_inv = view_gesture_settings(kind)
 
     def mouseMoveEvent(self, event):
         pos = event.position()
@@ -225,18 +253,20 @@ class _FaceView(QWidget):
             # B1：完全自由旋转，不再把俯仰限制在 ±1.45
             self._rotate(dx, dy)
             self._last = pos
+            self.hover = None
             self.update()
             return
         if event.buttons() & (Qt.MouseButton.MiddleButton | Qt.MouseButton.RightButton) and self._last is not None:
             fwd, up = self._basis()
             camera = SimpleNamespace(fwd=fwd, up=up, yaw=self.yaw, pitch=self.pitch,
                                      px=self._pan[0], py=self._pan[1], pz=self._pan[2])
-            inv_x, inv_y = view_gesture_settings("pan")
+            inv_x, inv_y = self._gesture_inv
             pan_camera(camera, pos.x()-self._last.x(), pos.y()-self._last.y(),
                        self.zoom, inv_x, inv_y)
             self._pan = (camera.px, camera.py, camera.pz)
             self._last = pos
             self._dragged = True
+            self.hover = None
             self.update()
             return
         hit = self._hit_test(pos)
@@ -248,10 +278,14 @@ class _FaceView(QWidget):
 
     def wheelEvent(self, event):
         self.zoom = max(0.2, min(20.0, self.zoom * (1.12 if event.angleDelta().y() > 0 else 1 / 1.12)))
+        self.hover = None
         self.update()
 
     def _hit_test(self, pos):
-        buffer, _palette = self._face_raster()
+        # Pick against the frame actually shown, even while the next one is rendering.
+        buffer = self._displayed_raster
+        if buffer is None or (buffer.width, buffer.height) != (self.width(), self.height()):
+            return None
         x, y = math.floor(pos.x()), math.floor(pos.y())
         if 0 <= x < buffer.width and 0 <= y < buffer.height:
             index = int(buffer.faces[y, x])
@@ -289,26 +323,26 @@ class _FaceView(QWidget):
         eye, right, up = self._axes()
         scale, origin = self._projection()
         width, height = max(1, self.width()), max(1, self.height())
-        key = (eye, right, up, origin, scale, width, height)
-        if key == self._raster_key:
-            return self._raster
-
-        buffer, palette = raster_step_surfaces(
-            self.faces, self._visible_indices, self._surfaces,
+        return self._renderer.frame(
+            (width, height), (eye, right, up, origin, scale), raster_step_surfaces,
+            len(self.faces), self._surfaces,
             origin, eye, right, up, scale, width, height)
-        self._raster_key = key
-        self._raster = buffer, palette
-        return self._raster
 
     def paintEvent(self, _event):
-        buffer, base_palette = self._face_raster()
-        palette = base_palette.copy()
-        for index, color in ((self.hover, (255, 204, 128)), (self.pick, (239, 154, 154)),
-                             (self.bottom, (100, 181, 246)), (self.install, (129, 199, 132))):
-            if index is not None:
-                palette[index] = color
         painter = QPainter(self)
-        draw_step_raster(painter, self.rect(), buffer, palette)
+        raster = self._face_raster()
+        if raster is None:
+            painter.fillRect(self.rect(), QColor(247, 249, 250))
+            self._displayed_raster = None
+        else:
+            buffer, base_palette = raster
+            palette = base_palette.copy()
+            for index, color in ((self.hover, (255, 204, 128)), (self.pick, (239, 154, 154)),
+                                 (self.bottom, (100, 181, 246)), (self.install, (129, 199, 132))):
+                if index is not None:
+                    palette[index] = color
+            draw_step_raster(painter, self.rect(), buffer, palette)
+            self._displayed_raster = buffer
         # B1：提示文字原先画在 (12, 22)，正好被左上角的六视图按钮压住。
         # 改为画在视图底部居中，二者不再互相遮挡。
         painter.setPen(QColor("#37474f"))

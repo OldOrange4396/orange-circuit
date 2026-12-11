@@ -2779,7 +2779,7 @@ class CabinetLayoutWindow(QWidget):
             return
         default = project_filename(self.db, "%s-柜内布局.pdf" % (cab.get("name") or "柜体"))
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出柜内布局 PDF", default, "PDF (*.pdf)")
+            self, i18n.tr("导出柜内布局 PDF"), default, "PDF (*.pdf)")
         if not path:
             return
         if not path.lower().endswith(".pdf"):
@@ -2943,7 +2943,8 @@ class CabinetLayoutWindow(QWidget):
         if not faces:
             return
         default = project_filename(self.db, "%s-柜内布局.dxf" % (cab.get("name") or "柜体"))
-        path, _ = QFileDialog.getSaveFileName(self, "导出柜内布局 DXF", default, "DXF (*.dxf)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, i18n.tr("导出柜内布局 DXF"), default, "DXF (*.dxf)")
         if not path:
             return
         if not path.lower().endswith(".dxf"):
@@ -3810,7 +3811,7 @@ class CabinetLayoutWindow(QWidget):
                 "part_id": it.rec.get("part_id") or 0,
             })
         if self.clipboard:
-            self.show_status("已复制 %d 个对象（Ctrl+V 粘贴）" % len(self.clipboard))
+            self.show_status("已复制 %d 个对象" % len(self.clipboard))
 
     def paste_items(self):
         if not self.clipboard or self.current_cabinet_id is None:

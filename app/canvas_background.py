@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
                                QFormLayout, QHBoxLayout, QLabel, QPushButton,
                                QSlider, QVBoxLayout, QWidget)
 
+from . import i18n
 from .import_progress import run_import
 
 MODES = {
@@ -321,9 +322,9 @@ class BackgroundEditor(QWidget):
 
     def _pick(self):
         path, _filter = QFileDialog.getOpenFileName(
-            self, "选择%s背景图片" % MODES.get(self.mode, self.mode),
+            self, i18n.trf("选择{mode}背景图片", mode=i18n.tr(MODES.get(self.mode, self.mode))),
             str(self.cfg.get("path") or ""),
-            "图片 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)")
+            i18n.tr("图片 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)"))
         if path:
             blur = int(self.cfg.get("blur") or 0)
             desat = int(self.cfg.get("desat") or 0)

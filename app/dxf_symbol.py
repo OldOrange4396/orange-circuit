@@ -1,15 +1,19 @@
 """可随符号保存的完整 DXF 图形，曲线与文字保持各自的数据类型。"""
+from pathlib import PureWindowsPath
+
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QFont, QFontMetricsF, QPainterPath, QPainterPathStroker,
+from PySide6.QtGui import (QFont, QFontDatabase, QFontMetricsF, QPainterPath, QPainterPathStroker,
                            QPen, QTransform)
 
 
 DEFAULT_DXF_LINE_WIDTH = 0.6
 
 
-def text_font(family):
-    font = QFont(family or "Arial")
+def text_font(text):
+    font = QFont(text.get("font") or "Arial")
     font.setPixelSize(100)
+    font.setBold(bool(text.get("bold")))
+    font.setItalic(bool(text.get("italic")))
     return font
 
 
@@ -111,14 +115,29 @@ def read_dxf(path):
     bounds = geometry.boundingRect() if not geometry.isEmpty() else None
     for filled in fills:
         bounds = filled.boundingRect() if bounds is None else bounds.united(filled.boundingRect())
+    font_styles = {}
     for entity in recursive_decompose(doc.modelspace()):
         if entity.dxftype() not in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF"): continue
         if not context.resolve_all(entity).is_visible: continue
         face = context.resolve_font(entity)
-        family = face.family if face else "Arial"
         raw = entity.plain_text()
-        if any("\u3400" <= c <= "\u9fff" for c in raw): family = "Microsoft YaHei"
-        font = text_font(family)
+        style_name = entity.dxf.get("style", "Standard")
+        has_cjk = any("\u3400" <= c <= "\u9fff" for c in raw)
+        style_key = (style_name, has_cjk)
+        if style_key not in font_styles:
+            style = doc.styles.get(style_name) if style_name in doc.styles else None
+            family, italic, bold = style.get_extended_font_data() if style else ("", False, False)
+            filename = PureWindowsPath(style.dxf.font or "").stem if style else ""
+            resolved = face.family if face else "Arial"
+            fallback = "Microsoft YaHei" if has_cjk else resolved
+            # CAD may name a TTF that Windows supplies as a TTC. Prefer its installed
+            # family over the DXF renderer's substitute so the glyph keeps its bearings.
+            candidates = (family, filename, fallback, resolved)
+            family = next((name for name in candidates if name and QFontDatabase.hasFamily(name)),
+                          fallback)
+            font_styles[style_key] = {"font": family, "bold": bold, "italic": italic}
+        font_data = font_styles[style_key]
+        font = text_font(font_data)
         metrics = Metrics(font)
         for value, matrix, height in simplified_text_chunks(entity, metrics, font_face=face):
             origin = matrix.transform(Vec3())
@@ -128,7 +147,7 @@ def read_dxf(path):
             transform = QTransform(a.x*k, -a.y*k, -b.x*k, b.y*k, origin.x, -origin.y)
             r = transform.mapRect(metrics.fm.boundingRect(value))
             bounds = r if bounds is None else bounds.united(r)
-            texts.append({"text": value, "font": family,
+            texts.append({"text": value, **font_data,
                           "matrix": [transform.m11(), transform.m12(), transform.m21(),
                                      transform.m22(), transform.dx(), transform.dy()]})
     if bounds is None or (geometry.isEmpty() and not fills and not texts):
@@ -196,7 +215,7 @@ def paint_dxf(painter, data, color, path=None, fills=None, *, text_color=None):
     for text in texts:
         painter.save()
         painter.setTransform(QTransform(*text["matrix"]), True)
-        painter.setFont(text_font(text.get("font")))
+        painter.setFont(text_font(text))
         painter.drawText(QPointF(), text["text"])
         painter.restore()
     painter.restore()

@@ -14,6 +14,9 @@ _CUSTOM_ICONS_KEY = "ui/custom_device_category_icons"
 _RELEASED_TYPE_SYMBOLS = {
     "custom_1795072727751": "indicator_lamp",
     "custom_1794836117447": "solenoid_valve",
+    "custom_8700336186a74bc2a46a16721ebb0549": "engine",
+    "custom_d58ca62049124cad861a344b03c5bb1e": "isolated_transmitter",
+    "custom_5f3be2d96bdc4fcf90f85083e3c9caf3": "joystick",
 }
 _RELEASED_LABEL_SYMBOLS = {
     "显示屏": "display",
@@ -26,6 +29,7 @@ _RELEASED_LABEL_SYMBOLS = {
     "电机驱动器": "motor_driver",
     "电机": "motor_housing",
     "电池": "battery",
+    "动力电池": "battery",
     "散热器": "heat_sink",
     "电阻": "resistor",
     "二极管": "diode",
@@ -33,6 +37,9 @@ _RELEASED_LABEL_SYMBOLS = {
     "变频器": "inverter",
     "插头": "plug",
     "遥控接收器": "remote_receiver",
+    "发动机": "engine",
+    "隔离变送器": "isolated_transmitter",
+    "电控手柄": "joystick",
 }
 
 # 同一设备族使用相近的图标颜色，深色主题下使用更亮的线条。
@@ -44,7 +51,8 @@ _COLORS = {
     "red": ("#a33e54", "#f3a4b3"),
     "slate": ("#526b83", "#aabfd5"),
 }
-_FOLDER_COLORS = {"cabinet": "red", "inside": "teal", "outside": "orange"}
+_FOLDER_COLORS = {"cabinet": "red", "inside": "teal", "outside": "orange",
+                  "cabinet_connectors": "blue"}
 _DETAIL_COLORS = {
     "blue": ("#265d9e", "#93c3ff"),
     "teal": ("#0f6d66", "#7bd9ce"),
@@ -62,6 +70,7 @@ _SYMBOL_COLORS = {
     "breaker": "red", "switch": "red", "buzzer": "red",
     "debug_connector": "blue", "plug": "blue", "resistor": "orange",
     "diode": "purple", "transistor": "purple", "heat_sink": "teal",
+    "engine": "orange", "isolated_transmitter": "teal", "joystick": "blue",
 }
 
 
@@ -265,6 +274,35 @@ def _symbol(category, color, size):
         circle(8, 10.8, 0.65)
         painter.drawArc(QRectF(4.45, 1.45, 7.1, 7.1), 38 * 16, 104 * 16)
         painter.drawArc(QRectF(6.2, 3.2, 3.6, 3.6), 38 * 16, 104 * 16)
+    elif category == "engine":
+        painter.setBrush(theme.icon_fill(color))
+        painter.drawPolygon([
+            QPointF(x, y) for x, y in (
+                (3.5, 5.5), (5.5, 5.5), (7, 4), (10.5, 4), (12, 6),
+                (14.5, 6), (14.5, 11), (12, 11), (11, 12.5),
+                (6.5, 12.5), (5, 10.5), (3.5, 10.5),
+            )
+        ])
+        line(5.5, 2, 11, 2)
+        line(8.25, 2, 8.25, 4)
+        line(1.4, 6, 1.4, 10)
+        line(1.4, 8, 3.5, 8)
+    elif category == "isolated_transmitter":
+        painter.setBrush(theme.icon_fill(color))
+        rect(3, 2.5, 10, 11)
+        line(1, 8, 6.25, 8)
+        polyline((5, 6.5), (6.5, 8), (5, 9.5))
+        line(9.75, 8, 15, 8)
+        accent("orange")
+        for y in (4.5, 7.5, 10.5):
+            line(8, y, 8, y + 1)
+    elif category == "joystick":
+        painter.setBrush(theme.icon_fill(color))
+        painter.drawRoundedRect(QRectF(2, 11, 12, 3), 0.8, 0.8)
+        painter.drawArc(QRectF(5, 8.5, 6, 5), 0, 180 * 16)
+        line(8, 8.5, 10.5, 5.5)
+        accent("orange")
+        circle(11.7, 4, 1.9)
     else:
         painter.drawPolygon([QPointF(8, 2), QPointF(14, 5.4), QPointF(14, 11),
                              QPointF(8, 14.5), QPointF(2, 11), QPointF(2, 5.4)])
@@ -344,7 +382,7 @@ def symbol_choices():
     from .db import DEFAULT_CATEGORIES
     names = {key: label for label, key in _RELEASED_LABEL_SYMBOLS.items()}
     names.update(dict(DEFAULT_CATEGORIES))
-    names.update(ground="GND", indicator_lamp="指示灯")
+    names.update(ground="GND", indicator_lamp="指示灯", battery="电池")
     return [(symbol, names.get(symbol, symbol))
             for symbol in dict.fromkeys([*_SYMBOL_COLORS, "other"])]
 
