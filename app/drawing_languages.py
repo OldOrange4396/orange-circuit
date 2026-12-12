@@ -1,6 +1,7 @@
 """Project-local drawing translations and editable Excel exchange."""
 import json
 import re
+from typing import NamedTuple
 from xml.etree.ElementTree import ParseError
 
 
@@ -9,11 +10,14 @@ CHINESE = "中文"
 CATEGORIES = {"schematic": "原理图", "harness": "线束图"}
 SOURCE_COLUMN = "原文"
 PAGE_COLUMN = "所在图纸"
+TERM_COLUMN = "翻译词条"
 
 
-def translation_parts(text):
-    """Return the translatable text and any unchanged identifier suffix."""
+def _description_and_suffix(text):
+    """Separate a descriptive label from its trailing identifier."""
     def has_description(value):
+        if re.fullmatch(r"[A-Z0-9]+(?:[-‐‑–./_:][A-Z0-9]+)*", value):
+            return False
         if any(ch.isalpha() and not ch.isascii() for ch in value):
             return True
         words = re.findall(r"(?<![A-Za-z0-9])[A-Za-z]+(?![A-Za-z0-9])", value)
@@ -28,6 +32,28 @@ def translation_parts(text):
                                         or any(ch.isdigit() for ch in token) or len(token) == 1):
             return source, suffix
     return (text, "") if has_description(text) else ("", "")
+
+
+_IDENTIFIER_PREFIX = re.compile(
+    r"^(\s*[A-Za-z]*\d+[A-Za-z0-9]*(?:[-‐‑–./_:][A-Za-z0-9]+)*"
+    r"[\s\-‐‑–./_:：·]*)")
+_CONNECTOR_MODEL = re.compile(r"\s*(?:（[^（）]+）|\([^()]+\))\s*$")
+
+
+class DrawingText(NamedTuple):
+    source: str
+    connector_title: bool
+
+
+def translation_parts(text):
+    """Separate translation text from identifiers preserved on the drawing."""
+    match = _IDENTIFIER_PREFIX.match(text)
+    prefix = match.group() if match else ""
+    remaining = text[len(prefix):]
+    body = remaining.rstrip()
+    stripped = body.lstrip()
+    source, suffix = _description_and_suffix(stripped)
+    return prefix + body[:len(body) - len(stripped)], source, suffix + remaining[len(body):]
 
 
 def _read_json(value):
@@ -58,7 +84,7 @@ class DrawingLanguages:
 
     def add(self, name):
         name = name.strip()
-        if (not name or len(name) > 60 or name in (SOURCE_COLUMN, PAGE_COLUMN)
+        if (not name or len(name) > 60 or name in (SOURCE_COLUMN, PAGE_COLUMN, TERM_COLUMN)
                 or name.casefold() in {item.casefold() for item in self.names}):
             raise ValueError("请输入不同于已有列名的语言名称（最多 60 字）。")
         self._save(self.active, {**self.translations, name: {}})
@@ -67,32 +93,79 @@ class DrawingLanguages:
         if name in self.names and name != self.active:
             self._save(name, self.translations)
 
-    def translate(self, category, source):
+    def translate(self, category, source, *, connector_title=False):
         text = str(source) if source is not None else ""
         if self.active == CHINESE or category not in CATEGORIES:
             return text
-        source, suffix = translation_parts(text)
-        if not source:
+        translated = self.translated_text(category, text, self.active, connector_title=connector_title)
+        if translated is not None:
+            return translated
+        model = _CONNECTOR_MODEL.search(text) if connector_title else None
+        label = text[:model.start()] if model else text
+        if not translation_parts(label)[1]:
             return text
-        translated = self.translations.get(self.active, {}).get(category, {}).get(source, "")
-        return translated + suffix if translated else ""
+        return model.group().lstrip() if model else ""
 
-    def export_xlsx(self, path):
+    def translated_text(self, category, text, language, *, connector_title=False):
+        """Return the full rendered label only when a saved translation exists."""
+        model = _CONNECTOR_MODEL.search(text) if connector_title else None
+        label = text[:model.start()] if model else text
+        model_suffix = model.group() if model else ""
+        prefix, source, suffix = translation_parts(label)
+        if not source:
+            return None
+        entries = self.translations.get(language, {}).get(category, {})
+        if source in entries:
+            translation = entries[source]
+            return prefix + translation + suffix + model_suffix if translation else None
+        old_source, old_suffix = _description_and_suffix(label)
+        old_translation = entries.get(old_source)
+        return old_translation + old_suffix + model_suffix if old_translation else None
+
+    def export_xlsx(self, path, *, pages=None, page_cabinets=None, include_all=False):
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font
+        from .i18n import tr
 
         book = Workbook()
+        book.remove(book.active)
         names = self.names[1:]
-        rows = self.collect()
+        drawings = self.collect_pages(pages=pages, include_all=include_all)
+        if not drawings:
+            raise ValueError(tr("当前项目没有可导出的图纸。"))
+        page_cabinets = page_cabinets or {}
         alignment = Alignment(vertical="top", wrap_text=True)
-        for index, (category, label) in enumerate(CATEGORIES.items()):
-            sheet = book.active if index == 0 else book.create_sheet()
-            sheet.title = label
+        count = 0
+        used_titles = set()
+        for (category, page_id), (page_name, entries) in drawings.items():
+            cabinet = page_cabinets.get(page_id, "") if category == "schematic" else ""
+            page_label = " / ".join(filter(None, (cabinet, page_name)))
+            title = "-".join(filter(None, (CATEGORIES[category], cabinet, page_name)))
+            title = re.sub(r"[:\\/？?*\[\]\x00-\x1f]", "-", title).strip("'")
+            candidate = title[:31].rstrip("'")
+            index = 2
+            while candidate.casefold() in used_titles:
+                suffix = f"-{index}"
+                candidate = title[:31 - len(suffix)] + suffix
+                index += 1
+            used_titles.add(candidate.casefold())
+            sheet = book.create_sheet(candidate)
             sheet.freeze_panes = "B2"
-            sheet.append((SOURCE_COLUMN, *names, PAGE_COLUMN))
-            for source in rows[category]:
-                sheet.append((source, *(self.translations[name].get(category, {}).get(source, "")
-                                        for name in names), " / ".join(rows[category][source])))
+            metadata = (TERM_COLUMN,) if include_all else ()
+            sheet.append((SOURCE_COLUMN, *names, *metadata, PAGE_COLUMN))
+            if include_all:
+                for raw, entry in entries.items():
+                    values = tuple(
+                        self.translated_text(category, raw, name, connector_title=entry.connector_title) or ""
+                        if entry.source else "" for name in names)
+                    sheet.append((raw, *values, entry.source, page_label))
+            else:
+                sources = dict.fromkeys(entry.source for entry in entries.values() if entry.source)
+                for source in sources:
+                    values = tuple(self.translations[name].get(category, {}).get(source, "")
+                                   for name in names)
+                    sheet.append((source, *values, page_label))
+            count += sheet.max_row - 1
             for row in sheet.iter_rows():
                 for cell in row:
                     cell.data_type = "s"
@@ -102,7 +175,7 @@ class DrawingLanguages:
                 sheet.column_dimensions[cell.column_letter].width = 60 if cell.column == 1 else 45
             sheet.auto_filter.ref = sheet.dimensions
         book.save(path)
-        return sum(map(len, rows.values()))
+        return count
 
     def import_xlsx(self, path):
         from copy import deepcopy
@@ -117,15 +190,21 @@ class DrawingLanguages:
         try:
             translations = deepcopy(self.translations)
             live_sources = None
-            seen = set()
-            for category, label in CATEGORIES.items():
-                if label not in book.sheetnames:
-                    raise ValueError("请使用包含「原理图」和「线束图」工作表的新版本导出表。")
+            imported = {}
+            drawing_sheets = [(category, title) for title in book.sheetnames
+                              for category, label in CATEGORIES.items()
+                              if title == label or title.startswith(label + "-")]
+            if not drawing_sheets:
+                raise ValueError(trf("请使用本软件导出的图纸文字表。"))
+            for category, label in drawing_sheets:
+                sheet_sources = set()
                 row_iter = book[label].iter_rows()
                 headers = tuple(cell.value for cell in next(row_iter, ()))
                 if not headers or headers[0] != SOURCE_COLUMN:
                     raise ValueError(trf("「{sheet}」工作表第一列必须是「原文」。", sheet=label))
-                columns = [(index, name) for index, name in enumerate(headers[1:], 1) if name and name != PAGE_COLUMN]
+                term_index = headers.index(TERM_COLUMN) if TERM_COLUMN in headers else None
+                columns = [(index, name) for index, name in enumerate(headers[1:], 1)
+                           if name and name not in (PAGE_COLUMN, TERM_COLUMN)]
                 if (not columns or len({name for _, name in columns}) != len(columns)
                         or any(name not in self.translations for _, name in columns)):
                     raise ValueError("语言列必须对应项目中已新增的语言，且不能重名。")
@@ -137,26 +216,49 @@ class DrawingLanguages:
                     raw = row[0]
                     if raw is None or not str(raw).strip() or cells[0].data_type == "f":
                         raise ValueError(trf("「{sheet}」第 {n} 行的原文无效。", **location))
-                    source = str(raw)
-                    if (category, source) in seen:
+                    if raw in sheet_sources:
                         raise ValueError(trf("「{sheet}」第 {n} 行的原文重复。", **location))
-                    seen.add((category, source))
+                    sheet_sources.add(raw)
+                    source = str(raw)
+                    prefix, suffix = "", ""
+                    if term_index is not None:
+                        term = row[term_index] if term_index < len(row) else None
+                        if not term:
+                            continue
+                        prefix, source, suffix = str(raw).partition(str(term))
+                        if not source:
+                            raise ValueError(trf("「{sheet}」第 {n} 行的翻译词条与原文不匹配。", **location))
                     for index, name in columns:
                         value = row[index] if index < len(row) else None
                         if index < len(cells) and cells[index].data_type == "f":
                             raise ValueError(trf("「{sheet}」第 {n} 行包含公式，请填写文字。", **location))
-                        entries = translations[name].setdefault(category, {})
-                        if value is None or not str(value).strip():
-                            if source in entries:
-                                if live_sources is None:
-                                    live_sources = self.collect()
-                                # An old workbook can still contain a row deleted from the drawing.
-                                if source in live_sources[category]:
-                                    del entries[source]
+                        text = str(value) if value is not None else ""
+                        if term_index is not None and text.startswith(prefix) and text.endswith(suffix):
+                            text = text[len(prefix):len(text) - len(suffix)]
+                        key = name, category, source
+                        if text.strip():
+                            previous = imported.get(key)
+                            if previous and previous != text:
+                                raise ValueError(trf("「{sheet}」第 {n} 行的译文与其他图纸冲突。", **location))
+                            imported[key] = text
                         else:
-                            entries[source] = str(value)
-            self._save(self.active, translations)
-            return len(seen)
+                            imported.setdefault(key, "")
+            filled = {key for key, text in imported.items() if text}
+            if not filled:
+                raise ValueError(trf("此工作簿没有填写译文。请选择已填写译文的图纸文字表。"))
+            for (name, category, source), text in imported.items():
+                entries = translations[name].setdefault(category, {})
+                if text:
+                    entries[source] = text
+                elif source in entries:
+                    if live_sources is None:
+                        live_sources = self.collect()
+                    if source in live_sources[category]:
+                        del entries[source]
+            imported_languages = {name for name, _category, _source in filled}
+            active = next(iter(imported_languages)) if len(imported_languages) == 1 else self.active
+            self._save(active, translations)
+            return len(filled)
         except ParseError as error:
             raise ValueError("无法读取图纸语言表，请选择有效的 Excel 工作簿。") from error
         finally:
@@ -171,59 +273,98 @@ class DrawingLanguages:
         self._save(self.active, self.translations)
 
     def collect(self, *, pages=None, harness=None):
+        groups = {category: {} for category in CATEGORIES}
+        for (category, _page_id), (name, entries) in self.collect_pages(pages=pages, harness=harness).items():
+            for source in dict.fromkeys(entry.source for entry in entries.values()):
+                if source:
+                    locations = groups[category].setdefault(source, [])
+                    if name and name not in locations:
+                        locations.append(name)
+        return groups
+
+    def collect_pages(self, *, pages=None, harness=None, include_all=False):
         from .canvas import CrossBlockItem, SchematicScene, WireItem, device_drawing_texts
+        from .db import PARTS_DOC_FOLDER
         from .harness_window import (HarnessWindow, _CardTable, _HarnessCanvas,
                                      _connector_rows, _harness_connector, _segment_length_text)
 
-        groups = {category: {} for category in CATEGORIES}
+        drawings = {}
 
-        page_name = ""
-        def add(category, *values):
+        def add(*values, translatable=True, connector_title=False):
+            if not translatable and not include_all:
+                return
             for value in values:
                 if isinstance(value, str) and value.strip():
-                    source, _suffix = translation_parts(value)
-                    if source:
-                        locations = groups[category].setdefault(source, [])
-                        if page_name and page_name not in locations:
-                            locations.append(page_name)
+                    model = _CONNECTOR_MODEL.search(value) if connector_title else None
+                    label = value[:model.start()] if model else value
+                    source = translation_parts(label)[1]
+                    if source and (translatable or include_all):
+                        if translatable or value not in entries:
+                            entries[value] = DrawingText(source if translatable else "", connector_title)
 
         if pages is None:
             pages = self.db.list_pages()
+        folders = self.db.list_folders()
+        excluded = {folder["id"] for folder in folders
+                    if folder.get("kind") in ("part", "parts_doc")
+                    or folder.get("name") == PARTS_DOC_FOLDER}
+        while True:
+            children = {folder["id"] for folder in folders if folder.get("parent_id") in excluded}
+            if children <= excluded:
+                break
+            excluded.update(children)
+        pages = [page for page in pages if page.get("folder_id") not in excluded]
         for page in pages:
             page_name = str(page.get("name") or "")
+            entries = {}
+            drawings["schematic", page["id"]] = (page_name, entries)
             dividers = self.db.list_page_dividers(page["id"])
             if dividers:
-                add("schematic", "柜内", "柜外")
+                add("柜内", "柜外")
             for divider in dividers:
-                add("schematic", divider.get("cabinet_name"), divider.get("label"))
+                add(divider.get("cabinet_name"), divider.get("label"))
             devices = []
             for item in page.get("elements") or []:
                 if item.get("type") == "text_note":
-                    add("schematic", item.get("text"))
+                    add(item.get("text"))
                 elif item.get("type") == "cross_block":
                     block = CrossBlockItem(dict(item))
                     if block.show_name():
-                        add("schematic", block.block_name)
-                    add("schematic", block.spec_text())
+                        add(block.block_name)
+                    add(block.spec_text())
+                    if include_all:
+                        hidden = block.hidden_pins()
+                        add(*(block.label_text(index)
+                              for index, _ in enumerate(block.point_local_positions())
+                              if f"P{index + 1}" not in hidden), translatable=False)
+                    if include_all and item.get("show_pin_remarks"):
+                        _table, cells = block.pin_remark_table()
+                        add(*(cell[1] for cell in cells), translatable=False)
                 elif item.get("part_id") is not None:
                     devices.append(item)
                     for note in SchematicScene._element_xref_notes(item):
-                        add("schematic", note.get("text"))
+                        add(note.get("text"))
             if devices:
-                add("schematic", *device_drawing_texts(self.db, devices))
+                raw = (lambda text: add(text, translatable=False)) if include_all else None
+                add(*device_drawing_texts(self.db, devices, untranslated=raw))
             for wire in page.get("wires") or []:
                 if wire.get("aux_base"):
                     continue
+                add(wire.get("cross_ref"), translatable=False)
                 if wire.get("annot_marks"):
                     item = WireItem(dict(wire))
                     if item._annot_positions():
-                        add("schematic", *item._annotation_lines()[1:])
+                        lines = item._annotation_lines()
+                        add(*lines[:1], translatable=False)
+                        add(*lines[1:])
 
         if harness is None:
             harness = _read_json(self.db.get_setting("harness_state"))
         wire_map = None
         for number, sheet in enumerate(harness.get("harnesses") or ([harness] if harness else []), 1):
             page_name = str(sheet.get("name") or sheet.get("title") or f"线束图 {number}")
+            entries = {}
+            drawings["harness", sheet.get("id") or number] = (page_name, entries)
             for card in sheet.get("cards") or []:
                 connector = _harness_connector(self.db, card.get("part_id"), card.get("connector_id"))
                 if connector is not None:
@@ -231,33 +372,36 @@ class DrawingLanguages:
                     if wire_map is None:
                         components = HarnessWindow._net_components_for_pages(pages)
                         wire_map = HarnessWindow._wire_map_for_components(components)
-                    add("harness", title, *(header for field, header in enumerate(_CardTable.HEADERS)
+                    add(title, connector_title=True)
+                    add(*(header for field, header in enumerate(_CardTable.HEADERS)
                                            if field != _CardTable.WIRE_NUMBER_COLUMN))
-                    for _, _, width, color, _, _ in _connector_rows(
+                    add(_CardTable.HEADERS[_CardTable.WIRE_NUMBER_COLUMN], translatable=False)
+                    for pin, wire, width, color, _, _ in _connector_rows(
                             card.get("part_id"), card.get("connector_id"), pins, wire_map):
-                        add("harness", width, color)
+                        add(pin, wire, translatable=False)
+                        add(width, color)
             for item in sheet.get("texts") or []:
-                add("harness", item.get("text"))
+                add(item.get("text"))
             for cable in sheet.get("bundles") or []:
-                add("harness", str(cable.get("label") or "").strip())
+                add(str(cable.get("label") or "").strip())
                 segments = _HarnessCanvas.bundle_segments(cable)
                 for segment, (_, midpoint, length) in enumerate(segments):
                     if midpoint is not None and not _HarnessCanvas._seg_len_hidden(cable, segment):
                         if len(segments) == 1 and not cable.get("seg_lengths"):
                             length = cable.get("length")
-                        add("harness", _segment_length_text(length))
+                        add(_segment_length_text(length))
                 for end in ("anchor_start", "anchor_end"):
                     anchor = cable.get(end) or {}
-                    add("harness", str(anchor.get("note") or "").strip())
+                    add(str(anchor.get("note") or "").strip())
                 for note in cable.get("break_notes") or []:
                     if isinstance(note, dict):
-                        add("harness", str(note.get("label") or "").strip())
+                        add(str(note.get("label") or "").strip())
                 extra_notes = cable.get("extra_conn_notes")
                 if isinstance(extra_notes, dict):
                     for note in extra_notes.values():
                         if isinstance(note, dict):
-                            add("harness", str(note.get("label") or "").strip())
-        return groups
+                            add(str(note.get("label") or "").strip())
+        return drawings
 
 
 def for_project(db):
@@ -269,8 +413,8 @@ def for_project(db):
     return db.drawing_languages
 
 
-def display(owner, category, text):
+def display(owner, category, text, *, connector_title=False):
     languages = getattr(owner, "drawing_languages", None)
     if languages is not None:
-        return languages.translate(category, text)
+        return languages.translate(category, text, connector_title=connector_title)
     return str(text) if text is not None else ""

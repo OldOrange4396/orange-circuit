@@ -1,9 +1,11 @@
 """树分支标记和浏览操作图标共用的图形。"""
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem
 
 from . import theme
+
+SIDEBAR_INDENT = 20
 
 
 def iter_tree_items(tree):
@@ -38,7 +40,63 @@ def branch_triangle(x, y, radius, opened, direction=1):
     return QPolygonF(points)
 
 
+class _DeviceLeafDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        if (index.parent().isValid()
+                and isinstance(index.data(Qt.ItemDataRole.UserRole), int)
+                and not index.model().hasChildren(index)):
+            option = QStyleOptionViewItem(option)
+            option.rect.adjust(-self.parent().indentation(), 0, 0, 0)
+        super().paint(painter, option, index)
+
+
 class BranchTree(QTreeWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.viewport().setObjectName("branchTreeViewport")
+        self._sidebar_hover_row = QRect()
+
+    def use_sidebar_style(self, *, compact_device_leaves=False):
+        self.setProperty("sidebarTree", True)
+        self.setAlternatingRowColors(False)
+        if compact_device_leaves:
+            self.setItemDelegate(_DeviceLeafDelegate(self))
+
+    def _has_fractional_sidebar_scale(self):
+        if not self.property("sidebarTree"):
+            return False
+        ratio = self.viewport().devicePixelRatioF()
+        return abs(ratio - round(ratio)) > 1e-6
+
+    def viewportEvent(self, event):
+        result = super().viewportEvent(event)
+        event_type = event.type()
+        if not self._has_fractional_sidebar_scale() or event_type not in (
+                QEvent.Type.HoverMove, QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
+            return result
+        row = QRect()
+        if event_type != QEvent.Type.HoverLeave:
+            row = self.visualRect(self.indexAt(event.position().toPoint()))
+        if row != self._sidebar_hover_row:
+            # The rounded hover background can touch the next physical pixel
+            # outside Qt's dirty row rectangle at fractional scaling.
+            viewport = self.viewport()
+            for rect in (self._sidebar_hover_row, row):
+                if not rect.isEmpty():
+                    viewport.update(0, rect.top() - 2, viewport.width(), rect.height() + 4)
+            self._sidebar_hover_row = row
+        return result
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if self._has_fractional_sidebar_scale():
+            self.viewport().update()
+
+    def selectionChanged(self, selected, deselected):
+        super().selectionChanged(selected, deselected)
+        if self._has_fractional_sidebar_scale():
+            self.viewport().update()
+
     def drawBranches(self, painter, rect, index):
         indent = self.indentation()
         if indent <= 0 or rect.isEmpty():
@@ -61,6 +119,9 @@ class BranchTree(QTreeWidget):
         try:
             painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
             color = QColor(theme.icon_fg())
+            sidebar = self.property("sidebarTree")
+            if sidebar:
+                x += direction * min(2, indent / 6)
             guide_color = QColor(color)
             guide_color.setAlpha(120)
             guide = QPen(guide_color)
@@ -83,7 +144,9 @@ class BranchTree(QTreeWidget):
                 painter.setPen(guide)
                 painter.drawLine(QPointF(x, start), QPointF(x, rect.bottom() + 1))
 
-            if has_children:
+            if has_children and sidebar:
+                self._draw_sidebar_chevron(painter, x, y, radius, opened, direction, color)
+            elif has_children:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(QPen(color, 1, Qt.PenStyle.SolidLine,
                                     Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -91,3 +154,17 @@ class BranchTree(QTreeWidget):
                 painter.drawPolygon(branch_triangle(x, y, radius, opened, direction))
         finally:
             painter.restore()
+
+    @staticmethod
+    def _draw_sidebar_chevron(painter, x, y, radius, opened, direction, color):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(color, 1.35, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if opened:
+            points = (QPointF(x - radius, y - radius * 0.5), QPointF(x, y + radius * 0.5),
+                      QPointF(x + radius, y - radius * 0.5))
+        else:
+            base = x - direction * radius * 0.5
+            points = (QPointF(base, y - radius), QPointF(x + direction * radius * 0.5, y),
+                      QPointF(base, y + radius))
+        painter.drawPolyline(QPolygonF(points))

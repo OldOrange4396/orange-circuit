@@ -68,7 +68,6 @@ if (Test-Path -LiteralPath $GalleryZip) {
     Remove-Item -LiteralPath $GalleryZip -Force
 }
 Compress-Archive -Path (Join-Path $Gallery "*") -DestinationPath $GalleryZip -CompressionLevel Optimal
-Copy-Item -LiteralPath $DeviceLibrary -Destination $DeviceCopy -Force
 
 & $Python -B $ExportDefaults $DefaultSettings
 if ($LASTEXITCODE -ne 0) {
@@ -96,6 +95,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
+
+# Distribute the same consistent SQLite snapshot that the executable embeds.
+$BundledLibrary = Join-Path $ReleaseAssets "通用设备库-发行版.ocdb"
+Copy-Item -LiteralPath $BundledLibrary -Destination $DeviceCopy -Force
 
 & $ISCC "/DMyAppVersion=$Version" "/DMyAppExe=$StandaloneExe" $Iss
 if ($LASTEXITCODE -ne 0) {

@@ -128,7 +128,8 @@ def _tool_icon(kind, color=None):
         return drawing_icons.align_icon("v" if kind == "align_x" else "h", color)
     if kind in ("mirror_x", "mirror_y"):
         return drawing_icons.mirror_icon("mirror_v" if kind == "mirror_x" else "mirror_h", color)
-    color = color or theme.tool_icon_color()
+    color = color or (theme.drawing_action_color("close") if kind == "close"
+                      else theme.tool_icon_color())
     pm = QPixmap(22, 22)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -193,7 +194,10 @@ def _op_btn(kind, label, tip, text_only=False):
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     btn.setAutoRaise(False)
     btn.setProperty("themedBorder", True)
-    btn.setStyleSheet(theme.border_qss())
+    css = theme.border_qss()
+    if kind == "close":
+        css += theme.drawing_action_qss("QToolButton", "close")
+    btn.setStyleSheet(css)
     return btn
 
 
@@ -2528,7 +2532,7 @@ class CustomHoleDialog(QDialog):
 
     def __init__(self, store, parent=None, name="", points=None, dims=None,
                  kind="custom", shape_id=None, save_template=True,
-                 title="绘制自定义孔", name_label="孔名称"):
+                 title="绘制自定义孔", name_label="孔名称", *, outline_target="hole"):
         super().__init__(parent)
         self.store = store
         self.result_name = ""
@@ -2667,6 +2671,7 @@ class CustomHoleDialog(QDialog):
         row.addWidget(self.sp_len)
         self.btn_apply = QPushButton("移动")
         self.btn_apply.setToolTip("按输入的起点 / 尺寸生成图形；选择模式下只移动 X / Y")
+        self._apply_default_index = row.count()
         row.addWidget(self.btn_apply)
 
         sep = QFrame()
@@ -2715,6 +2720,9 @@ class CustomHoleDialog(QDialog):
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                                 QDialogButtonBox.StandardButton.Cancel)
+        if not outline_locked:
+            btns.button(QDialogButtonBox.StandardButton.Ok).setProperty(
+                "drawingActionTone", "generate")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         for b in btns.buttons():
@@ -2727,6 +2735,16 @@ class CustomHoleDialog(QDialog):
         root.addWidget(self.canvas, 1)
         root.addWidget(self.lbl_status)
         root.addLayout(form)
+        if not outline_locked:
+            closure_tip = QLabel(i18n.tr({
+                "hole": "线段绘制完成后，需闭合线段才可打孔。",
+                "layout": "线段绘制完成后，需闭合线段才可生成图形。",
+                "3d": "线段绘制完成后，需闭合线段才可生成三维。",
+            }[outline_target]))
+            closure_tip.setObjectName("outlineClosureHint")
+            closure_tip.setWordWrap(True)
+            theme.set_text_tone(closure_tip, "error")
+            root.addWidget(closure_tip)
         root.addWidget(btns)
 
         self.btn_undo.clicked.connect(self._undo)
@@ -2831,7 +2849,8 @@ class CustomHoleDialog(QDialog):
         css = theme.border_qss()
         for btn in self.findChildren(QToolButton):
             if btn.property("themedBorder"):
-                btn.setStyleSheet(css)
+                btn.setStyleSheet(css + theme.drawing_action_qss("QToolButton", "close")
+                                  if btn is self.btn_close else css)
             kind = btn.property("handDrawIcon")
             if kind:
                 btn.setIcon(_tool_icon(kind))
@@ -2857,6 +2876,15 @@ class CustomHoleDialog(QDialog):
         # 参数区固定高度占位：未选中图形时整行没有内容（子控件全部隐藏），
         # 只保留空位；选中图形或绘图工具下才显示对应参数，避免界面框跳动
         draw_tool = tool in ("line", "circle", "rect")
+        draw_outline = tool in ("circle", "rect")
+        tone = "generate" if draw_outline else None
+        if self.btn_apply.property("drawingActionTone") != tone:
+            row = self.param_row.layout()
+            row.removeWidget(self.btn_apply)
+            index = row.indexOf(self.sp_y2) + 1 if draw_outline else self._apply_default_index
+            row.insertWidget(index, self.btn_apply)
+            self.btn_apply.setProperty("drawingActionTone", tone)
+            theme.repolish(self.btn_apply)
         selected = tool == "select" and sel is not None
         show_move = draw_tool or selected
         for wgt in (self.lbl_move, self.lbl_x, self.sp_x,

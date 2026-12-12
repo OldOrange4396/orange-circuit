@@ -7,15 +7,17 @@
 - 导出：各导出入口会显式使用白纸黑线或独立的 PDF 绘制逻辑，不读取这里
   的纸面颜色，因此换主题不会改变 PDF / DXF / PNG / BOM 的工程图外观。
 """
+import math
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, QSize, Qt
-from PySide6.QtGui import (QColor, QGuiApplication, QIcon, QImage, QPainter, QPalette,
+from PySide6.QtGui import (QColor, QFont, QIcon, QIconEngine, QImage, QPainter, QPalette,
                            QPainterPath, QPen, QPicture, QPixmap, QRegion)
 from PySide6.QtWidgets import QApplication, QToolButton, QVBoxLayout, QWidget
 
 THEME_KEY = "ui/theme"
+DEFAULT_THEME = "lightgray"
 _SLATE_BACKGROUND = "#454f61"
 _SLATE_PAPER = "#212830"
 
@@ -116,7 +118,7 @@ def normalize(key):
 
 
 def load_key():
-    return normalize(QSettings().value(THEME_KEY, "white"))
+    return normalize(QSettings().value(THEME_KEY, DEFAULT_THEME))
 
 
 def save_key(key):
@@ -242,11 +244,45 @@ QSpinBox, QDoubleSpinBox, QKeySequenceEdit {{
     alternate-background-color: {alt};
     selection-background-color: {sel_bg}; selection-color: {sel_fg};
 }}
-QTreeWidget#schematicPartsTree {{ border: none; }}
+QFrame#schematicPartsPanel, QWidget#schematicPartsControls, QWidget#calledDevicePane,
+QSplitter[librarySidebarPage="true"], QTreeWidget[sidebarTree="true"] {{
+    background: {input}; border: none;
+}}
+QWidget#schematicPartsDivider {{ background: {gridline}; }}
+QLabel[sidebarHeading="true"] {{
+    background: transparent; color: {sub}; font-weight: normal;
+}}
+QWidget#calledDeviceHeader {{ background: transparent; border-bottom: 1px solid {gridline}; }}
+QSplitter[librarySidebarPage="true"] {{
+    border: 1px solid {gridline}; border-radius: 7px;
+}}
+QSplitter#calledDeviceSplit::handle:vertical {{
+    border: none; margin: 0 8px;
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+        stop: 0 transparent, stop: 0.40 transparent, stop: 0.401 {border_strong},
+        stop: 0.599 {border_strong}, stop: 0.60 transparent, stop: 1 transparent);
+}}
+QSplitter#calledDeviceSplit::handle:vertical:hover,
+QSplitter#calledDeviceSplit::handle:vertical:pressed {{
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+        stop: 0 transparent, stop: 0.34 transparent, stop: 0.341 {accent},
+        stop: 0.659 {accent}, stop: 0.66 transparent, stop: 1 transparent);
+}}
+QHeaderView#schematicPartsHeader {{ background: {header}; border: none; }}
+QWidget#deviceLibraryHeading {{ background: {bg}; border: none; }}
+QLineEdit[compactSidebar="true"] {{ padding: 1px 4px; }}
+QComboBox[compactSidebar="true"] {{ padding: 1px 16px 1px 5px; }}
+QTabWidget[compactSidebar="true"] QTabBar::tab {{ padding: 3px 6px; }}
+QTreeWidget#schematicPartsTree::item {{ border-radius: 0; }}
+/* Match the viewport to the rows so fractional scaling cannot expose the panel behind them. */
+QWidget#branchTreeViewport {{ background: {input}; }}
 QSpinBox:disabled, QDoubleSpinBox:disabled {{
     color: {disabled_fg}; background: {disabled_bg}; border-color: {border};
 }}
 QComboBox {{ padding: 2px 16px 2px 6px; }}
+QWidget[wireParameterFields="true"] QLineEdit {{ padding: 2px 6px; }}
+QWidget[wireParameterFields="true"] QComboBox QLineEdit {{ padding: 0; border: none; }}
+QWidget[wireParameterFields="true"] QComboBox:!editable {{ padding-left: 8px; }}
 QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right;
                        width: 12px; margin: 4px 1px; border-left: 1px solid {border}; }}
 QComboBox::down-arrow, QToolButton::menu-arrow {{ image: url("{dropdown_arrow}");
@@ -264,6 +300,9 @@ QListWidget#symbolPinBookmarks::item {{ padding: 0 6px; border-bottom: 1px solid
 QListWidget#symbolPinBookmarks::item:selected {{ border-left: 3px solid #d32f2f; }}
 QHeaderView::section {{ background: {header}; color: {header_fg}; border: none;
                        border-bottom: 1px solid {border}; padding: 6px 8px; }}
+QHeaderView#schematicPartsHeader::section {{
+    background: {header}; color: {header_fg}; border: none; padding: 3px 6px;
+}}
 QTableWidget {{ background: {input}; alternate-background-color: {alt}; color: {fg};
                border: 1px solid {border}; border-radius: 6px;
                gridline-color: {gridline}; selection-background-color: {sel_bg};
@@ -271,17 +310,37 @@ QTableWidget {{ background: {input}; alternate-background-color: {alt}; color: {
 QTableWidget::item {{ padding: 4px 6px; }}
 QTableWidget::item:selected {{ background: {sel_bg}; color: {sel_fg}; }}
 QTabWidget::pane {{ border: 1px solid {border}; border-radius: 8px; background: {panel}; }}
+QTabWidget#deviceLibrarySidebar::pane {{
+    background: {input}; border: none; border-radius: 6px; top: 2px;
+}}
+QTabWidget#deviceLibrarySidebar QTabBar::tab:selected {{
+    background: {input}; color: {accent}; border-color: transparent;
+}}
+QTabWidget#schematicNavigation::pane {{
+    background: {input}; border: 1px solid {gridline}; border-radius: 6px;
+}}
+QTabWidget#schematicNavigation QTabBar::tab:selected {{
+    background: {input}; color: {accent}; border-color: {gridline};
+}}
+QTreeWidget#schematicPageTree {{ border: none; }}
 QTabWidget#harnessPartsTabs::pane {{ border: none; background: transparent; }}
+QTabWidget#drawingLanguageTabs::pane {{ border: none; background: transparent; }}
+QTabWidget#drawingLanguageTabs QTabBar::tab:selected {{ border: none; }}
+QTableWidget#drawingLanguageTable {{ border: none; }}
+QTableWidget#drawingLanguageTable QHeaderView::section {{ border-right: 1px solid {gridline}; }}
+QTableWidget#drawingLanguageTable QHeaderView::section:last,
+QTableWidget#drawingLanguageTable QHeaderView::section:only-one {{ border-right: none; }}
 QTabBar::tab {{ background: transparent; color: {sub}; padding: 6px 8px;
                margin-right: 2px; border: 1px solid transparent; border-radius: 6px; }}
 QTabBar::tab:selected {{ background: {tab_sel}; color: {accent}; border: 1px solid {border}; }}
 QTabBar#symbolConnectorTabs::tab {{ background: {header}; border: 1px solid {border}; }}
-QTabBar#symbolConnectorTabs::tab:selected {{ background: {sel_bg}; color: {sel_fg}; }}
+QTabBar#symbolConnectorTabs::tab:selected {{ background: {input}; color: {accent}; }}
 QPushButton {{ background: {btn_bg}; color: {btn_fg}; border: 1px solid {border};
               border-radius: 6px; padding: 5px 14px; }}
 QPushButton:hover {{ background: {btn_hover}; border-color: {border_strong}; }}
 QPushButton:pressed {{ background: {pressed}; }}
 QPushButton:disabled {{ color: {disabled_fg}; background: {disabled_bg}; border-color: {border}; }}
+{drawing_generate}
 QPushButton[accountAction="login"]:enabled {{
     background: #135da7; color: #ffffff; border: 1px solid #78b7ed; font-weight: 700;
 }}
@@ -310,6 +369,10 @@ QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{ background: {scroll}; min-width: 30px; border-radius: 5px; }}
 QScrollBar::handle:horizontal:hover {{ background: {scroll_hover}; }}
+QTreeWidget[sidebarTree="true"] QScrollBar,
+QTreeWidget[sidebarTree="true"] QScrollBar::groove {{
+    background: {input}; border: none;
+}}
 QSplitter::handle {{ background: {splitter}; }}
 QSplitter::handle:horizontal {{ width: 4px; }}
 QSplitter::handle:vertical {{ height: 4px; }}
@@ -330,7 +393,12 @@ QMainWindow[schematicGrips="true"]::separator {{ width: 7px; height: 7px; }}
 def qss(key):
     arrow = "dropdown_light.svg" if is_dark(key) else "dropdown_dark.svg"
     asset = Path(__file__).resolve().parent / "assets" / arrow
-    return _QSS_TEMPLATE.format(dropdown_arrow=asset.as_posix(), **palette(key))
+    return _QSS_TEMPLATE.format(
+        dropdown_arrow=asset.as_posix(),
+        drawing_generate=drawing_action_qss(
+            'QPushButton[drawingActionTone="generate"]', "generate", key),
+        **palette(key),
+    )
 
 
 def drawing_toolbar(*rows):
@@ -354,6 +422,18 @@ def border_qss(key=None):
             "QToolButton:disabled{color:%s;}"
             % (p["btn_bg"], p["fg"], p["border_strong"], p["hover"],
                p["checked_bg"], p["checked_border"], p["disabled_fg"]))
+
+
+def drawing_action_color(tone, key=None):
+    light, dark = {
+        "generate": ("#236838", "#9cdda9"),
+        "close": ("#215c9f", "#93c5ff"),
+    }[tone]
+    return dark if is_dark(key or current()) else light
+
+
+def drawing_action_qss(selector, tone, key=None):
+    return f"{selector}:enabled{{color:{drawing_action_color(tone, key)};}}"
 
 
 def _mix(c1, c2, t):
@@ -432,6 +512,9 @@ def paint_tool_button_arrow(painter, widget, active=False):
 
 
 TOOL_ICON_SIZE = 20
+_TOOL_GLYPH_SCALE = 0.70
+TOOL_STROKE_WIDTH = 1.4
+SECONDARY_TOOL_STROKE = 1.15
 TOOL_BUTTON_WIDTH = 32
 TOOL_BUTTON_HEIGHT = 28
 
@@ -472,11 +555,14 @@ def style_toolbar_button(button, *, active=False, split=False):
     button.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
     padding = "0 5px" if text_beside or not (icon_only or split) else "0"
     foreground = "color:#303947;" if key == "lightgray" and active else ""
-    button.setStyleSheet(
+    css = (
         f"QToolButton{{padding:{padding};border:1px solid {border};border-radius:6px;"
         f"background:{bg};{foreground}}}QToolButton:hover{{background:{hover};}}"
         f"QToolButton:checked{{background:{checked_bg};border-color:{checked_border};}}"
         "QToolButton::menu-indicator{image:none;}")
+    if tone := button.property("drawingActionTone"):
+        css += drawing_action_qss("QToolButton", tone)
+    button.setStyleSheet(css)
 
 
 def style_export_button(button):
@@ -488,25 +574,6 @@ def style_export_button(button):
         "QToolButton{padding:0 5px;background:transparent;border:0;}"
         "QToolButton:hover,QToolButton:pressed{background:transparent;border:0;}"
         f"QToolButton:enabled:hover{{color:{hover};}}")
-
-
-def toolbar_icon(pixmap):
-    """将不同绘图来源的形状等比缩放并居中到同一工具图标范围。"""
-    bounds = QRegion(pixmap.mask()).boundingRect()
-    if bounds.isEmpty():
-        return icon_from_pixmap(pixmap)
-    source = pixmap.toImage().copy(bounds)
-    side = 2 * TOOL_ICON_SIZE
-    scaled = source.scaled(side - 6, side - 6, Qt.AspectRatioMode.KeepAspectRatio,
-                           Qt.TransformationMode.SmoothTransformation)
-    scaled.setDevicePixelRatio(1)
-    image = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.drawImage((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
-    painter.end()
-    image.setDevicePixelRatio(2)
-    return icon_from_pixmap(QPixmap.fromImage(image))
 
 
 def icon_fill(color):
@@ -530,15 +597,15 @@ def icon_disabled():
 
 
 def _disabled_pixmap(pm):
-    img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
-    col = QColor(icon_disabled())
-    r, g, b = col.red(), col.green(), col.blue()
-    for y in range(img.height()):
-        for x in range(img.width()):
-            a = img.pixelColor(x, y).alpha()
-            if a:
-                img.setPixelColor(x, y, QColor(r, g, b, int(a * 0.86)))
-    return QPixmap.fromImage(img)
+    image = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    ratio = image.devicePixelRatio()
+    color = QColor(icon_disabled())
+    color.setAlpha(219)
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(QRectF(0, 0, image.width() / ratio, image.height() / ratio), color)
+    painter.end()
+    return QPixmap.fromImage(image)
 
 
 def icon_from_pixmap(pm):
@@ -549,45 +616,125 @@ def icon_from_pixmap(pm):
     return icon
 
 
-def icon_from_drawing(drawing, size=TOOL_ICON_SIZE):
-    """按原始图形坐标在各像素密度绘制，保留笔画和留白。"""
-    icon = QIcon()
-    screen = QGuiApplication.primaryScreen()
-    ratios = {1.0, 2.0}
-    if screen is not None:
-        ratios.add(screen.devicePixelRatio())
-    for ratio in sorted(ratios):
-        pixmap = icon_pixmap(size, dpr=ratio)
-        painter = QPainter(pixmap)
-        painter.drawPicture(0, 0, drawing)
-        painter.end()
-        icon.addPixmap(pixmap, QIcon.Mode.Normal, QIcon.State.Off)
-        icon.addPixmap(_disabled_pixmap(pixmap), QIcon.Mode.Disabled, QIcon.State.Off)
-    return icon
+class ToolbarIconPainter(QPainter):
+    """Record a glyph with one stroke width, irrespective of its local scale."""
+
+    def __init__(self, picture, stroke):
+        super().__init__(picture)
+        self.stroke = stroke
+
+    def setPen(self, pen):
+        if isinstance(pen, QPen) and pen.style() != Qt.PenStyle.NoPen:
+            pen = QPen(pen)
+            transform = self.worldTransform()
+            scale = math.hypot(transform.m11(), transform.m12())
+            pen.setWidthF(self.stroke / scale)
+        super().setPen(pen)
 
 
-def gallery_icon(size=20):
+def _tool_picture_bounds(picture, size):
+    ratio = 8
+    padding = 4
+    probe = icon_pixmap(size + 2 * padding, dpr=ratio)
+    painter = QPainter(probe)
+    painter.drawPicture(padding, padding, picture)
+    painter.end()
+    bounds = QRegion(probe.mask()).boundingRect()
+    return QRectF(bounds.x() / ratio - padding, bounds.y() / ratio - padding,
+                  bounds.width() / ratio, bounds.height() / ratio)
+
+
+class _VectorToolIconEngine(QIconEngine):
+    """Paint the picture at the exact size and device scale requested by Qt."""
+
+    def __init__(self, picture, bounds, glyph_scale):
+        super().__init__()
+        self.picture = picture
+        self.bounds = bounds
+        self.glyph_scale = glyph_scale
+        self._images = {}
+
+    def clone(self):
+        return _VectorToolIconEngine(self.picture, self.bounds, self.glyph_scale)
+
+    def _draw(self, painter, rect):
+        extent = max(self.bounds.width(), self.bounds.height())
+        scale = min(rect.width(), rect.height()) * self.glyph_scale / extent
+        painter.save()
+        painter.translate(rect.center())
+        painter.scale(scale, scale)
+        painter.translate(-self.bounds.center())
+        painter.drawPicture(0, 0, self.picture)
+        painter.restore()
+
+    def paint(self, painter, rect, mode, state):
+        if mode == QIcon.Mode.Disabled:
+            ratio = painter.device().devicePixelRatioF()
+            painter.drawPixmap(rect.topLeft(), self.scaledPixmap(rect.size(), mode, state, ratio))
+        else:
+            self._draw(painter, QRectF(rect))
+
+    def pixmap(self, size, mode, state):
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size, mode, state, scale):
+        key = (size.width(), size.height(), mode, scale)
+        if key not in self._images:
+            canvas = icon_pixmap(size.width(), size.height(), dpr=scale)
+            painter = QPainter(canvas)
+            rect = QRectF(0, 0, canvas.width() / scale, canvas.height() / scale)
+            self._draw(painter, rect)
+            painter.end()
+            self._images[key] = _disabled_pixmap(canvas) if mode == QIcon.Mode.Disabled else canvas
+        return self._images[key]
+
+
+def vector_tool_icon(build, size=TOOL_ICON_SIZE, *,
+                     glyph_scale=_TOOL_GLYPH_SCALE, stroke_width=TOOL_STROKE_WIDTH):
+    """Fit the vector geometry while retaining the shared final stroke width."""
+    stroke = stroke_width * size / TOOL_ICON_SIZE
+    picture = build(stroke)
+    for _ in range(2):
+        bounds = _tool_picture_bounds(picture, size)
+        if bounds.isEmpty():
+            return QIcon()
+        extent = max(bounds.width(), bounds.height())
+        picture = build(stroke * extent / (size * glyph_scale))
+    return QIcon(_VectorToolIconEngine(picture, _tool_picture_bounds(picture, size), glyph_scale))
+
+
+def cabinet_name_font():
+    """Keep cabinet headings bold while inheriting the application's UI font."""
+    font = QFont()
+    font.setBold(True)
+    return font
+
+
+def gallery_icon(size=20, *, stroke_width=TOOL_STROKE_WIDTH):
     """统一的图库导入图标：图片轮廓直接接到文件夹上沿。"""
-    drawing = QPicture()
-    p = QPainter(drawing)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.scale(size / 18.0, size / 18.0)
-    pen = QPen(QColor(tool_icon_color()), 1.6)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    picture = QPainterPath(QPointF(8.5, 7.0))
-    for x, y in ((8.5, 1.5), (15.5, 1.5), (15.5, 7.0)):
-        picture.lineTo(x, y)
-    p.drawPath(picture)
-    folder = QPainterPath(QPointF(2.5, 5.0))
-    for x, y in ((7, 5), (8.5, 7), (15.5, 7), (15.5, 14), (2.5, 14)):
-        folder.lineTo(x, y)
-    folder.closeSubpath()
-    p.drawPath(folder)
-    p.end()
-    return icon_from_drawing(drawing, size)
+    def build(stroke):
+        drawing = QPicture()
+        p = ToolbarIconPainter(drawing, stroke)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.scale(size / 18.0, size / 18.0)
+        pen = QPen(QColor(tool_icon_color()), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        picture = QPainterPath(QPointF(8.5, 7.0))
+        for x, y in ((8.5, 1.5), (15.5, 1.5), (15.5, 7.0)):
+            picture.lineTo(x, y)
+        p.drawPath(picture)
+        folder = QPainterPath(QPointF(2.5, 5.0))
+        for x, y in ((7, 5), (8.5, 7), (15.5, 7), (15.5, 14), (2.5, 14)):
+            folder.lineTo(x, y)
+        folder.closeSubpath()
+        p.drawPath(folder)
+        p.end()
+        return drawing
+
+    return vector_tool_icon(build, size, stroke_width=stroke_width)
 
 
 def folder_icon(size=16, *, color=None):
@@ -701,8 +848,8 @@ class _WindowsCaptionTheme(QObject):
             return
 
         def set_attribute(attribute, value):
-            self._set_attribute(hwnd, attribute, self._ctypes.byref(value),
-                                self._ctypes.sizeof(value))
+            return self._set_attribute(hwnd, attribute, self._ctypes.byref(value),
+                                       self._ctypes.sizeof(value))
 
         def colorref(name):
             color = QColor(name)
@@ -714,8 +861,10 @@ class _WindowsCaptionTheme(QObject):
         set_attribute(20, self._wintypes.BOOL(dark))  # DWMWA_USE_IMMERSIVE_DARK_MODE
         border = colors["border_strong" if widget.isActiveWindow() else "border"]
         set_attribute(34, colorref(border) if dark else self._wintypes.DWORD(0xFFFFFFFF))
-        set_attribute(35, colorref(colors["header"]))     # DWMWA_CAPTION_COLOR
-        set_attribute(36, colorref(colors["header_fg"]))  # DWMWA_TEXT_COLOR
+        if set_attribute(35, colorref(colors["header"])) == 0:  # DWMWA_CAPTION_COLOR
+            set_attribute(36, colorref(colors["header_fg"]))   # DWMWA_TEXT_COLOR
+        elif key == DEFAULT_THEME:
+            set_attribute(20, self._wintypes.BOOL(False))
 
 
 def apply_app(key):

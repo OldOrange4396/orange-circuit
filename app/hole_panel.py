@@ -12,7 +12,7 @@ from PySide6.QtCore import (QBuffer, QByteArray, QItemSelectionModel, QMarginsF,
                             QPointF, QRectF, QSizeF,
                             QSettings, QSignalBlocker, Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QDrag, QFont, QFontMetricsF, QIcon,
-                           QKeySequence, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen, QPolygonF,
+                           QKeySequence, QPageSize, QPainter, QPainterPath, QPicture, QPdfWriter, QPen, QPolygonF,
                            QShortcut, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox,
                                QComboBox, QDialog,
@@ -421,145 +421,121 @@ def free_dim_points(dim, pw, ph, margin=0.0):
 # ========================================================================
 def _icon(kind, color=None):
     """用 QPainter 画 20×20 的矢量图标，颜色跟随主题（深色主题用亮色）。"""
+    stroke_width = theme.SECONDARY_TOOL_STROKE
     if kind == "settings":
-        return drawing_icons.settings_icon(color)
+        return drawing_icons.settings_icon(color, stroke_width=stroke_width)
+    if kind in ("fit", "trash", "zoom_in", "zoom_out"):
+        return drawing_icons.tool_icon("delete" if kind == "trash" else kind, color, stroke_width=stroke_width)
+    if kind == "rotate":
+        return drawing_icons.rotate_icon(color, stroke_width=stroke_width)
+    if kind == "dim":
+        color = color or theme.icon_accent("#2165ad", "#83baff")
+        return drawing_icons.dimension_icon(color, stroke_width=stroke_width)
+    if kind == "text":
+        return drawing_icons.mode_icon("text", color, stroke_width=stroke_width)
     color = color or theme.tool_icon_color()
-    pm = theme.icon_pixmap(20)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    # 与其它页面的图标视觉尺寸对齐：保持 20×20 画布，只把图形内容放大 10%。
-    p.translate(10.0, 10.0)
-    p.scale(1.10, 1.10)
-    p.translate(-10.0, -10.0)
-    pen = QPen(QColor(color), 1.6)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    if kind == "plus":
-        p.drawLine(10, 4, 10, 16)
-        p.drawLine(4, 10, 16, 10)
-    elif kind == "minus":
-        p.drawLine(4, 10, 16, 10)
-    elif kind == "fit":
-        for x0, y0, dx, dy in ((3, 3, 4, 4), (17, 3, -4, 4),
-                               (3, 17, 4, -4), (17, 17, -4, -4)):
-            p.drawLine(x0, y0, x0 + dx, y0)
-            p.drawLine(x0, y0, x0, y0 + dy)
-        p.drawRect(7, 7, 6, 6)
-    elif kind == "rotate":
-        # 与原理图旋转图标一致：顺时针圆弧 + 三角箭头
-        p.drawArc(QRectF(3, 3, 12, 12), 60 * 16, 270 * 16)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(color)))
-        tri = QPainterPath()
-        tri.moveTo(11.8, 1.0)
-        tri.lineTo(16.6, 4.0)
-        tri.lineTo(11.2, 7.0)
-        tri.closeSubpath()
-        p.drawPath(tri)
-    elif kind == "array":
-        for gx in (3, 11):
-            for gy in (3, 11):
-                p.drawRect(gx, gy, 6, 6)
-    elif kind == "trash":
-        p.drawLine(4, 6, 16, 6)
-        p.drawLine(8, 4, 12, 4)
-        p.drawPolyline(QPolygonF([QPointF(6, 6), QPointF(7, 17),
-                                  QPointF(13, 17), QPointF(14, 6)]))
-        p.drawLine(9, 9, 9, 14)
-        p.drawLine(11, 9, 11, 14)
-    elif kind == "dim":
-        p.drawLine(4, 6, 4, 15)
-        p.drawLine(16, 6, 16, 15)
-        p.drawLine(4, 10, 16, 10)
-        p.drawLine(4, 10, 7, 8)
-        p.drawLine(4, 10, 7, 12)
-        p.drawLine(16, 10, 13, 8)
-        p.drawLine(16, 10, 13, 12)
-    elif kind == "clear":
-        p.drawLine(5, 15, 15, 5)
-        p.drawLine(5, 5, 15, 15)
-    elif kind == "text":
-        # 文字标注：字母 A
-        p.drawLine(5, 17, 10, 4)
-        p.drawLine(10, 4, 15, 17)
-        p.drawLine(7.2, 12, 12.8, 12)
-    elif kind == "pencil":
-        p.drawPolyline(QPolygonF([QPointF(4, 16), QPointF(5, 12),
-                                  QPointF(13, 4), QPointF(16, 7),
-                                  QPointF(8, 15), QPointF(4, 16)]))
-    elif kind == "shape":
-        path = QPainterPath()
-        path.moveTo(3, 15)
-        path.lineTo(6, 5)
-        path.lineTo(11, 9)
-        path.lineTo(15, 4)
-        path.lineTo(17, 15)
-        path.closeSubpath()
-        p.drawPath(path)
-    elif kind == "import":
-        p.drawLine(10, 3, 10, 12)
-        p.drawPolyline(QPolygonF([QPointF(6, 8), QPointF(10, 12),
-                                  QPointF(14, 8)]))
-        p.drawPolyline(QPolygonF([QPointF(4, 15), QPointF(4, 17),
-                                  QPointF(16, 17), QPointF(16, 15)]))
-    elif kind == "export":
-        p.drawLine(10, 12, 10, 3)
-        p.drawPolyline(QPolygonF([QPointF(6, 7), QPointF(10, 3),
-                                  QPointF(14, 7)]))
-        p.drawPolyline(QPolygonF([QPointF(4, 15), QPointF(4, 17),
-                                  QPointF(16, 17), QPointF(16, 15)]))
-    elif kind == "gear":
-        p.drawEllipse(QPointF(10, 10), 3.2, 3.2)
-        for i in range(8):
-            ang = math.radians(i * 45)
-            p.drawLine(QPointF(10 + 5.4 * math.cos(ang), 10 + 5.4 * math.sin(ang)),
-                       QPointF(10 + 7.4 * math.cos(ang), 10 + 7.4 * math.sin(ang)))
-    elif kind == "cube":
-        p.drawPolygon(QPolygonF([QPointF(10, 3), QPointF(17, 7),
-                                 QPointF(10, 11), QPointF(3, 7)]))
-        p.drawPolyline(QPolygonF([QPointF(3, 7), QPointF(3, 13),
-                                  QPointF(10, 17), QPointF(17, 13),
-                                  QPointF(17, 7)]))
-        p.drawLine(10, 11, 10, 17)
-    elif kind == "layers":
-        p.drawPolygon(QPolygonF([QPointF(10, 3), QPointF(17, 7),
-                                 QPointF(10, 11), QPointF(3, 7)]))
-        p.drawPolyline(QPolygonF([QPointF(3, 11), QPointF(10, 15),
-                                  QPointF(17, 11)]))
-    elif kind == "home":
-        p.drawPolyline(QPolygonF([QPointF(4, 10), QPointF(10, 4),
-                                  QPointF(16, 10)]))
-        p.drawPolyline(QPolygonF([QPointF(6, 10), QPointF(6, 16),
-                                  QPointF(14, 16), QPointF(14, 10)]))
-    elif kind == "edit":
-        p.drawRect(4, 4, 12, 12)
-        p.drawLine(7, 10, 13, 10)
-        p.drawLine(10, 7, 10, 13)
-    elif kind == "snap_edge":
-        p.drawLine(3, 12, 17, 12)
-        p.drawRect(2, 9, 4, 6)
-        p.drawRect(14, 9, 4, 6)
-    elif kind == "snap_center":
-        p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
-        p.drawEllipse(QPointF(10, 10), 1.4, 1.4)
-    elif kind == "snap_hole":
-        p.drawEllipse(QPointF(10, 10), 4.2, 4.2)
-        p.drawLine(10, 3, 10, 17)
-        p.drawLine(3, 10, 17, 10)
-    elif kind == "snap_radius":
-        p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
-        p.drawLine(QPointF(10, 10), QPointF(16, 6))
-        p.drawEllipse(QPointF(10, 10), 1.2, 1.2)
-    elif kind == "snap_diameter":
-        p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
-        p.drawLine(4, 15, 16, 5)
-        p.drawLine(4, 15, 7, 15)
-        p.drawLine(4, 15, 5, 12)
-        p.drawLine(16, 5, 13, 5)
-        p.drawLine(16, 5, 15, 8)
-    p.end()
-    return theme.toolbar_icon(pm)
+    def build(stroke):
+        drawing = QPicture()
+        p = theme.ToolbarIconPainter(drawing, stroke)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 与其它页面的图标视觉尺寸对齐：保持 20×20 画布，只把图形内容放大 10%。
+        p.translate(10.0, 10.0)
+        p.scale(1.10, 1.10)
+        p.translate(-10.0, -10.0)
+        pen = QPen(QColor(color), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "plus":
+            p.drawLine(10, 4, 10, 16)
+            p.drawLine(4, 10, 16, 10)
+        elif kind == "minus":
+            p.drawLine(4, 10, 16, 10)
+        elif kind == "array":
+            for gx in (3, 11):
+                for gy in (3, 11):
+                    p.drawRect(gx, gy, 6, 6)
+        elif kind == "clear":
+            p.drawLine(5, 15, 15, 5)
+            p.drawLine(5, 5, 15, 15)
+        elif kind == "pencil":
+            p.drawPolyline(QPolygonF([QPointF(4, 16), QPointF(5, 12),
+                                      QPointF(13, 4), QPointF(16, 7),
+                                      QPointF(8, 15), QPointF(4, 16)]))
+        elif kind == "shape":
+            path = QPainterPath()
+            path.moveTo(3, 15)
+            path.lineTo(6, 5)
+            path.lineTo(11, 9)
+            path.lineTo(15, 4)
+            path.lineTo(17, 15)
+            path.closeSubpath()
+            p.drawPath(path)
+        elif kind == "import":
+            p.drawLine(10, 3, 10, 12)
+            p.drawPolyline(QPolygonF([QPointF(6, 8), QPointF(10, 12),
+                                      QPointF(14, 8)]))
+            p.drawPolyline(QPolygonF([QPointF(4, 15), QPointF(4, 17),
+                                      QPointF(16, 17), QPointF(16, 15)]))
+        elif kind == "export":
+            p.drawLine(10, 12, 10, 3)
+            p.drawPolyline(QPolygonF([QPointF(6, 7), QPointF(10, 3),
+                                      QPointF(14, 7)]))
+            p.drawPolyline(QPolygonF([QPointF(4, 15), QPointF(4, 17),
+                                      QPointF(16, 17), QPointF(16, 15)]))
+        elif kind == "gear":
+            p.drawEllipse(QPointF(10, 10), 3.2, 3.2)
+            for i in range(8):
+                ang = math.radians(i * 45)
+                p.drawLine(QPointF(10 + 5.4 * math.cos(ang), 10 + 5.4 * math.sin(ang)),
+                           QPointF(10 + 7.4 * math.cos(ang), 10 + 7.4 * math.sin(ang)))
+        elif kind == "cube":
+            p.drawPolygon(QPolygonF([QPointF(10, 3), QPointF(17, 7),
+                                     QPointF(10, 11), QPointF(3, 7)]))
+            p.drawPolyline(QPolygonF([QPointF(3, 7), QPointF(3, 13),
+                                      QPointF(10, 17), QPointF(17, 13),
+                                      QPointF(17, 7)]))
+            p.drawLine(10, 11, 10, 17)
+        elif kind == "layers":
+            p.drawPolygon(QPolygonF([QPointF(10, 3), QPointF(17, 7),
+                                     QPointF(10, 11), QPointF(3, 7)]))
+            p.drawPolyline(QPolygonF([QPointF(3, 11), QPointF(10, 15),
+                                      QPointF(17, 11)]))
+        elif kind == "home":
+            p.drawPolyline(QPolygonF([QPointF(4, 10), QPointF(10, 4),
+                                      QPointF(16, 10)]))
+            p.drawPolyline(QPolygonF([QPointF(6, 10), QPointF(6, 16),
+                                      QPointF(14, 16), QPointF(14, 10)]))
+        elif kind == "edit":
+            p.drawRect(4, 4, 12, 12)
+            p.drawLine(7, 10, 13, 10)
+            p.drawLine(10, 7, 10, 13)
+        elif kind == "snap_edge":
+            p.drawLine(3, 12, 17, 12)
+            p.drawRect(2, 9, 4, 6)
+            p.drawRect(14, 9, 4, 6)
+        elif kind == "snap_center":
+            p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
+            p.drawEllipse(QPointF(10, 10), 1.4, 1.4)
+        elif kind == "snap_hole":
+            p.drawEllipse(QPointF(10, 10), 4.2, 4.2)
+            p.drawLine(10, 3, 10, 17)
+            p.drawLine(3, 10, 17, 10)
+        elif kind == "snap_radius":
+            p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
+            p.drawLine(QPointF(10, 10), QPointF(16, 6))
+            p.drawEllipse(QPointF(10, 10), 1.2, 1.2)
+        elif kind == "snap_diameter":
+            p.drawEllipse(QPointF(10, 10), 6.4, 6.4)
+            p.drawLine(4, 15, 16, 5)
+            p.drawLine(4, 15, 7, 15)
+            p.drawLine(4, 15, 5, 12)
+            p.drawLine(16, 5, 13, 5)
+            p.drawLine(16, 5, 15, 8)
+        p.end()
+        return drawing
+
+    return theme.vector_tool_icon(build, stroke_width=stroke_width)
 
 
 def _view_scale(painter):
@@ -664,7 +640,7 @@ def _align_btn(kind, tip):
     """创建开孔图工具栏的排列按钮。"""
     btn = QToolButton()
     btn.setProperty("holeAlignIcon", kind)
-    btn.setIcon(drawing_icons.align_icon(kind))
+    btn.setIcon(drawing_icons.align_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE))
     btn.setToolTip(i18n.tr(tip))
     btn.setAccessibleName(i18n.tr(tip))
     btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -4607,6 +4583,7 @@ class HoleWindow(QWidget):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("柜体:"))
         self.cb_cab = QComboBox()
+        self.cb_cab.setFont(theme.cabinet_name_font())
         self.cb_cab.setMinimumWidth(180)
         bar.addWidget(self.cb_cab)
         bar.addWidget(QLabel("面:"))
@@ -4630,7 +4607,7 @@ class HoleWindow(QWidget):
         # 导出在第一排右侧，导入在第二排右侧
         self.b_import = _text_btn("导入 DXF 孔", "导入 DXF 文件里的闭合轮廓为导入孔")
         self.b_import_gallery = _text_btn("从图库导入", "从本地图库选择 DXF 导入为孔")
-        self.b_import_gallery.setIcon(theme.gallery_icon())
+        self.b_import_gallery.setIcon(theme.gallery_icon(stroke_width=theme.SECONDARY_TOOL_STROKE))
         self.b_import_gallery.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         theme.style_toolbar_button(self.b_import_gallery)
         self.b_dxf = _text_btn("导出 DXF…", "把当前开孔图导出为 DXF")
@@ -4680,13 +4657,14 @@ class HoleWindow(QWidget):
         self.b_add = QToolButton()
         self.b_add.setText("生成")
         self.b_add.setToolTip("生成孔（在当前面中心）")
+        self.b_add.setProperty("drawingActionTone", "generate")
         _bordered(self.b_add)
         bar2.addWidget(self.b_add)
         bar2.addStretch(1)
         bar2.addWidget(self.b_import)
         bar2.addWidget(self.b_import_gallery)
-        self.b_zoom_in = _tool_btn("plus", "放大")
-        self.b_zoom_out = _tool_btn("minus", "缩小")
+        self.b_zoom_in = _tool_btn("zoom_in", "放大")
+        self.b_zoom_out = _tool_btn("zoom_out", "缩小")
         self.b_fit = _tool_btn("fit", "适应窗口")
         self.chk_dim = QCheckBox("名称")
         self.chk_dim.setChecked(QSettings().value("ui/hole_names_visible", True, type=bool))
@@ -4989,8 +4967,9 @@ class HoleWindow(QWidget):
             if btn.property("holeIcon"):
                 btn.setIcon(_icon(btn.property("holeIcon")))
             if btn.property("holeAlignIcon"):
-                btn.setIcon(drawing_icons.align_icon(btn.property("holeAlignIcon")))
-        self.b_import_gallery.setIcon(theme.gallery_icon())
+                btn.setIcon(drawing_icons.align_icon(
+                    btn.property("holeAlignIcon"), stroke_width=theme.SECONDARY_TOOL_STROKE))
+        self.b_import_gallery.setIcon(theme.gallery_icon(stroke_width=theme.SECONDARY_TOOL_STROKE))
         for index in range(self.cb_dim_snap.count()):
             key = self.cb_dim_snap.itemData(index)
             self.cb_dim_snap.setItemIcon(index, _icon(DIM_SNAP_ICONS.get(key, "dim")))

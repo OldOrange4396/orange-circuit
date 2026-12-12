@@ -1,4 +1,4 @@
-; ============================================================================
+﻿; ============================================================================
 ; OrangeCircuit 在线更新安装包（Inno Setup 6）
 ;
 ; 编译（在仓库根目录执行）：
@@ -91,10 +91,10 @@ Source: "..\设备库网页\logo.png"; DestDir: "{app}\设备库网页"; Flags: 
 
 ; ----------------------------------------------------------------------------
 ; 2. 用户数据：升级时只在文件不存在时放入种子副本；卸载时随程序删除
-;    - 通用设备库.ocdb：用户自己的设备库
+;    - 发行版设备库随软件更新，首次启动时应用会合并到通用设备库
 ;    - 图库：整个文件夹及其内容
 ; ----------------------------------------------------------------------------
-Source: "..\通用设备库.ocdb"; DestDir: "{app}"; Flags: onlyifdoesntexist skipifsourcedoesntexist
+Source: "..\build\release_assets\通用设备库-发行版.ocdb"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\图库\*"; DestDir: "{app}\图库"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist; Excludes: ".gitkeep,图库信息.json"
 Source: "..\release\模板项目.ocdb"; DestDir: "{app}\模板项目"; Flags: onlyifdoesntexist skipifsourcedoesntexist
 

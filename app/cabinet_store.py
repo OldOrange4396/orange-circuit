@@ -867,17 +867,21 @@ class CabinetStore:
             points or [], ensure_ascii=False)
         ds = dims if isinstance(dims, str) else json.dumps(
             dims or [], ensure_ascii=False)
-        cur = self.db.conn.execute(
-            "INSERT INTO cabinet_layout_items(cabinet_id, face, device_id, x, y, "
-            "rotation, z, scale, quantity, single_w, single_h, label, kind, "
-            "length, width, points, dims, part_id, locked, mirror_x, mirror_y, name_style) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (cabinet_id, face, device_id, x, y, rotation, int(z or 0), scale,
-             quantity, single_w, single_h, label, kind, length, width, pts,
-             ds, int(part_id or 0), int(locked or 0), int(mirror_x or 0),
-             int(mirror_y or 0), name_style))
-        self.db._snapshot_project_device_if_needed(device_id)
-        self.db.conn.commit()
+        with self.db.conn:
+            part_id = int(part_id or 0)
+            ref = self.db.project_device_reference(
+                device_id=device_id, connector_id=-part_id if part_id < 0 else None)
+            if part_id < 0:
+                part_id = -ref["connector_id"]
+            cur = self.db.conn.execute(
+                "INSERT INTO cabinet_layout_items(cabinet_id, face, device_id, x, y, "
+                "rotation, z, scale, quantity, single_w, single_h, label, kind, "
+                "length, width, points, dims, part_id, locked, mirror_x, mirror_y, name_style) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cabinet_id, face, ref["device_id"], x, y, rotation, int(z or 0), scale,
+                 quantity, single_w, single_h, label, kind, length, width, pts,
+                 ds, part_id, int(locked or 0), int(mirror_x or 0),
+                 int(mirror_y or 0), name_style))
         return cur.lastrowid
 
     def update_layout_item(self, item_id, **fields):
@@ -889,9 +893,9 @@ class CabinetStore:
             return
         sql = ("UPDATE cabinet_layout_items SET " +
                ", ".join(f"{k}=?" for k in keys) + " WHERE id=?")
-        self.db.conn.execute(sql, [fields[k] for k in keys] + [item_id])
-        self.db._snapshot_project_device_if_needed(fields.get("device_id"))
-        self.db.conn.commit()
+        with self.db.conn:
+            fields = self.db.project_device_reference(**fields)
+            self.db.conn.execute(sql, [fields[k] for k in keys] + [item_id])
 
     def delete_layout_item(self, item_id):
         """删除布局项；孔位图里指向该零件的关联一并解除（两边保持一致）。"""

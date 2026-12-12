@@ -11,7 +11,7 @@ from PySide6.QtCore import (QBuffer, QIODevice, QMarginsF, QMimeData, QPointF, Q
                             QSettings, QSizeF, Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QDrag, QFont, QFontMetricsF, QGuiApplication, QIcon,
                            QImage, QKeySequence, QPageSize, QPainter, QPen,
-                           QPdfWriter, QPixmap, QPolygonF, QTextLayout, QTextOption, QTransform)
+                           QPdfWriter, QPicture, QPixmap, QPolygonF, QTextLayout, QTextOption, QTransform)
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFontComboBox, QFormLayout, QFrame, QGroupBox,
@@ -2242,6 +2242,7 @@ class CabinetLayoutWindow(QWidget):
         toolbar = QHBoxLayout()
         toolbar.addWidget(QLabel("柜体:"))
         self.cb_cab = QComboBox()
+        self.cb_cab.setFont(theme.cabinet_name_font())
         self.cb_cab.setMinimumWidth(180)
         toolbar.addWidget(self.cb_cab)
         toolbar.addWidget(QLabel("面:"))
@@ -3182,12 +3183,7 @@ class CabinetLayoutWindow(QWidget):
             single_w=single_w if is_term else w,
             single_h=single_h if is_term else h,
             label=text, part_id=part_id)
-        rec = {"id": item_id, "cabinet_id": self.current_cabinet_id,
-               "face": self.current_face, "device_id": device_id, "x": nx, "y": ny,
-               "rotation": 0, "scale": 1, "quantity": quantity,
-               "single_w": single_w if is_term else w,
-               "single_h": single_h if is_term else h,
-               "label": text, "kind": "device", "part_id": part_id}
+        rec = self.store.layout_item(self.current_cabinet_id, item_id)
         item = self.canvas.add_item(rec, dev, pm)
         # A6：新放置的对象单独选中，不叠加原有选择
         self.canvas.scene_ref.clearSelection()
@@ -3454,7 +3450,8 @@ class CabinetLayoutWindow(QWidget):
         dlg = CustomHoleDialog(self.store, self,
                                name=self._auto_name("绘制", "draw"),
                                save_template=False,
-                               title="手动绘制（柜内布局）", name_label="零部件名称")
+                               title="手动绘制（柜内布局）", name_label="零部件名称",
+                               outline_target="layout")
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._place_shape("draw", dlg.result_name or self._auto_name("绘制", "draw"),
@@ -3844,8 +3841,7 @@ class CabinetLayoutWindow(QWidget):
                 label=src["label"], kind=kind, length=src["length"],
                 width=src["width"], points=src["points"], dims=src["dims"],
                 part_id=src.get("part_id") or 0, name_style=src.get("name_style") or "")
-            rec = dict(src, id=item_id, cabinet_id=self.current_cabinet_id,
-                       face=self.current_face, x=nx, y=ny)
+            rec = self.store.layout_item(self.current_cabinet_id, item_id)
             pm = (device_layout_pixmap(self.db, dev["id"], self._pm_cache)
                   if kind == "device" else QPixmap())
             self.canvas.add_item(rec, dev or {}, pm)
@@ -3862,110 +3858,68 @@ def _push(text):
 
 def _cmd_icon(kind, color=None):
     """工具栏指令图标：线性风格；颜色跟随主题（深色主题自动换亮色）。"""
+    stroke_width = theme.SECONDARY_TOOL_STROKE
     if kind == "settings":
-        return drawing_icons.settings_icon(color)
-    color = color or theme.tool_icon_color()
-    pm = theme.icon_pixmap(20)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(QColor(color), 1.6)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
+        return drawing_icons.settings_icon(color, stroke_width=stroke_width)
     if kind == "rotate":
-        p.drawArc(QRectF(3, 3, 14, 14), 50 * 16, 260 * 16)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(color)))
-        p.drawPolygon(QPolygonF([QPointF(13.2, 1.4), QPointF(18.2, 5.0),
-                                 QPointF(12.4, 7.6)]))
-    elif kind == "align_h":
-        # B6：与原理图一致：水平参考线穿过三个空心圆
-        p.setPen(QPen(QColor(color), 1.0))
-        p.drawLine(QPointF(1, 10), QPointF(19, 10))
-        p.setPen(QPen(QColor(color), 1.4))
+        return drawing_icons.rotate_icon(color, stroke_width=stroke_width)
+    if kind in ("align_h", "align_v"):
+        return drawing_icons.align_icon(kind[-1], color, stroke_width=stroke_width)
+    if kind == "dim":
+        return drawing_icons.dimension_icon(color, stroke_width=stroke_width)
+    if kind == "text":
+        return drawing_icons.mode_icon("text", color, stroke_width=stroke_width)
+    if kind in ("zoom_in", "zoom_out", "fit"):
+        return drawing_icons.tool_icon(kind, color, stroke_width=stroke_width)
+    color = color or theme.tool_icon_color()
+    def build(stroke):
+        drawing = QPicture()
+        p = theme.ToolbarIconPainter(drawing, stroke)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(color), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for x in (3, 10, 17):
-            p.drawEllipse(QPointF(x, 10), 2.4, 2.4)
-    elif kind == "align_v":
-        p.setPen(QPen(QColor(color), 1.0))
-        p.drawLine(QPointF(10, 1), QPointF(10, 19))
-        p.setPen(QPen(QColor(color), 1.4))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for y in (3, 10, 17):
-            p.drawEllipse(QPointF(10, y), 2.4, 2.4)
-    elif kind == "dim":
-        p.drawLine(4, 5, 4, 15)
-        p.drawLine(16, 5, 16, 15)
-        p.drawLine(4, 10, 16, 10)
-        p.drawLine(4, 10, 7, 8)
-        p.drawLine(4, 10, 7, 12)
-        p.drawLine(16, 10, 13, 8)
-        p.drawLine(16, 10, 13, 12)
-    elif kind == "grid":
-        p.setPen(QPen(QColor(color), 1.0))
-        for v in (4, 10, 16):
-            p.drawLine(v, 3, v, 17)
-            p.drawLine(3, v, 17, v)
-    elif kind == "snap":
-        # 磁吸：网格交点 + 小十字
-        p.setPen(QPen(QColor(color), 1.0))
-        p.drawLine(10, 3, 10, 17)
-        p.drawLine(3, 10, 17, 10)
-        p.setBrush(QBrush(QColor(color)))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(10, 10), 2.2, 2.2)
-    elif kind == "zoom_in":
-        p.drawEllipse(QRectF(3, 3, 11, 11))
-        p.drawLine(13, 13, 17, 17)
-        p.drawLine(6, 8.5, 11, 8.5)
-        p.drawLine(8.5, 6, 8.5, 11)
-    elif kind == "zoom_out":
-        p.drawEllipse(QRectF(3, 3, 11, 11))
-        p.drawLine(13, 13, 17, 17)
-        p.drawLine(6, 8.5, 11, 8.5)
-    elif kind == "fit":
-        p.drawLine(3, 7, 3, 3)
-        p.drawLine(3, 3, 7, 3)
-        p.drawLine(13, 3, 17, 3)
-        p.drawLine(17, 3, 17, 7)
-        p.drawLine(3, 13, 3, 17)
-        p.drawLine(3, 17, 7, 17)
-        p.drawLine(13, 17, 17, 17)
-        p.drawLine(17, 17, 17, 13)
-    elif kind == "text":
-        # A9：文字备注图标（字母 A）
-        p.drawLine(5, 17, 10, 4)
-        p.drawLine(10, 4, 15, 17)
-        p.drawLine(7.2, 12, 12.8, 12)
-    elif kind == "mirror_x":
-        # 兼容旧图标调用（界面已取消镜像功能）
-        pen_dash = QPen(QColor(color), 1.0, Qt.PenStyle.DashLine)
-        p.setPen(pen_dash)
-        p.drawLine(2, 10, 18, 10)
-        p.setPen(QPen(QColor(color), 1.4))
-        p.setBrush(QBrush(QColor(color)))
-        p.drawPolygon(QPolygonF([QPointF(5, 10), QPointF(10, 10), QPointF(7.5, 5)]))
-        p.drawPolygon(QPolygonF([QPointF(10, 10), QPointF(15, 10), QPointF(12.5, 15)]))
-    elif kind == "mirror_y":
-        pen_dash = QPen(QColor(color), 1.0, Qt.PenStyle.DashLine)
-        p.setPen(pen_dash)
-        p.drawLine(10, 2, 10, 18)
-        p.setPen(QPen(QColor(color), 1.4))
-        p.setBrush(QBrush(QColor(color)))
-        p.drawPolygon(QPolygonF([QPointF(10, 5), QPointF(10, 10), QPointF(5, 7.5)]))
-        p.drawPolygon(QPolygonF([QPointF(10, 10), QPointF(10, 15), QPointF(15, 12.5)]))
-    elif kind in ("up", "down"):
-        # A1：上一层 / 下一层图标
-        if kind == "up":
-            p.drawLine(10, 16, 10, 5)
-            p.drawLine(10, 5, 5.5, 9.5)
-            p.drawLine(10, 5, 14.5, 9.5)
-        else:
-            p.drawLine(10, 4, 10, 15)
-            p.drawLine(10, 15, 5.5, 10.5)
-            p.drawLine(10, 15, 14.5, 10.5)
-    p.end()
-    return theme.toolbar_icon(pm)
+        if kind == "grid":
+            p.setPen(QPen(QColor(color), 1.0))
+            for v in (4, 10, 16):
+                p.drawLine(v, 3, v, 17)
+                p.drawLine(3, v, 17, v)
+        elif kind == "snap":
+            # 磁吸：网格交点 + 小十字
+            p.setPen(QPen(QColor(color), 1.0))
+            p.drawLine(10, 3, 10, 17)
+            p.drawLine(3, 10, 17, 10)
+            p.setBrush(QBrush(QColor(color)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(10, 10), 2.2, 2.2)
+        elif kind == "mirror_x":
+            # 兼容旧图标调用（界面已取消镜像功能）
+            pen_dash = QPen(QColor(color), 1.0, Qt.PenStyle.DashLine)
+            p.setPen(pen_dash)
+            p.drawLine(2, 10, 18, 10)
+            p.setPen(QPen(QColor(color), 1.4))
+            p.setBrush(QBrush(QColor(color)))
+            p.drawPolygon(QPolygonF([QPointF(5, 10), QPointF(10, 10), QPointF(7.5, 5)]))
+            p.drawPolygon(QPolygonF([QPointF(10, 10), QPointF(15, 10), QPointF(12.5, 15)]))
+        elif kind == "mirror_y":
+            pen_dash = QPen(QColor(color), 1.0, Qt.PenStyle.DashLine)
+            p.setPen(pen_dash)
+            p.drawLine(10, 2, 10, 18)
+            p.setPen(QPen(QColor(color), 1.4))
+            p.setBrush(QBrush(QColor(color)))
+            p.drawPolygon(QPolygonF([QPointF(10, 5), QPointF(10, 10), QPointF(5, 7.5)]))
+            p.drawPolygon(QPolygonF([QPointF(10, 10), QPointF(10, 15), QPointF(15, 12.5)]))
+        elif kind in ("up", "down"):
+            if kind == "down":
+                p.translate(20, 20)
+                p.rotate(180)
+            p.drawLine(QPointF(10, 16), QPointF(10, 4))
+            p.drawPolyline([QPointF(5.5, 8.5), QPointF(10, 4), QPointF(14.5, 8.5)])
+        p.end()
+        return drawing
+
+    return theme.vector_tool_icon(build, stroke_width=stroke_width)
 
 
 def _icon_push(kind, tip):

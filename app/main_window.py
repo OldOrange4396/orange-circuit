@@ -51,7 +51,7 @@ from .theme import ORDER as THEME_ORDER
 from .theme import normalize as _theme_normalize
 from . import i18n
 from . import APP_VERSION
-from .branch_tree import BranchTree, iter_tree_items
+from .branch_tree import SIDEBAR_INDENT, BranchTree, iter_tree_items
 from .layout_state import remember_header, remember_splitter
 from .text_format import TextFormatButtons, apply_text_format
 from .canvas import (ANNOT_DEFAULT_WIDTH, ANNOT_FONT_FAMILY_KEY, ANNOT_FONT_SIZE_DEFAULT,
@@ -72,6 +72,7 @@ from .db import (Database, FRAME_CHANGE_COLUMNS, FRAME_CHANGE_ROWS, FRAME_CONTEN
 from .schematic_remarks import (CROSS_TABLE_FIELDS, CROSS_TABLE_STYLE_KEY, DeviceRemarkItem,
                                 PART_REMARK, STYLE_KEY, cross_table_style, remark_style, remark_text)
 from .device_dialog import CategoryManagerDialog, DeviceLibraryDialog, NewDeviceDialog
+from .project_device_sync import confirm_called_device_sync
 from .gallery import (configured_gallery_dir, default_gallery_root, reset_gallery,
                       set_gallery_dir, warmup_gallery)
 from .gallery_ui import GalleryDialog
@@ -1617,6 +1618,7 @@ QSplitter::handle:vertical { height: 4px; }
 """
 
 
+_SIDEBAR_TREE_INDENT_KEY = "ui/navigation_and_parts_indent"
 _TREE_HL_ROLE = Qt.ItemDataRole.UserRole + 99
 
 
@@ -2093,7 +2095,7 @@ class SettingsDialog(QDialog):
     ]
 
     def __init__(self, theme_key, shortcuts, find_dim_pct=70, pin_color="#d32f2f",
-                 pin_connected="#2e7d32", icon_margin=10, tree_indent=10,
+                 pin_connected="#2e7d32", icon_margin=10, tree_indent=SIDEBAR_INDENT,
                  welcome_bg="", font_size=10, language="zh",
                  share_url="", share_auto_login=False, db=None, parent=None,
                  start_page=None, gallery_dir="", *, find_object_dim_pct=55,
@@ -2366,9 +2368,9 @@ class SettingsDialog(QDialog):
         self.sp_tree_indent = QSpinBox()
         self.sp_tree_indent.setRange(0, 60)
         self.sp_tree_indent.setSuffix(" px")
-        self.sp_tree_indent.setToolTip("元件列表层级缩进：子节点相对父节点向右缩进的距离")
+        self.sp_tree_indent.setToolTip(i18n.tr("图纸导航与元件列表共用的层级缩进"))
         self.sp_tree_indent.setValue(int(tree_indent))
-        pform.addRow("层级缩进距离:", self.sp_tree_indent)
+        pform.addRow(i18n.tr("导航与元件列表缩进"), self.sp_tree_indent)
         lp.addWidget(box_parts)
         lp.addStretch(1)
 
@@ -3301,6 +3303,7 @@ class WireGlueDesignationDialog(QDialog):
 
     def __init__(self, d1, d2, parent=None):
         super().__init__(parent)
+        self.setProperty("wireParameterFields", True)
         self.setWindowTitle("粘合线束：合并后线号")
         self.setMinimumWidth(420)
         lay = QVBoxLayout(self)
@@ -3340,6 +3343,7 @@ class WireSplitDesignationDialog(QDialog):
 
     def __init__(self, segments, original="", parent=None):
         super().__init__(parent)
+        self.setProperty("wireParameterFields", True)
         self.segments = list(segments or [])
         self.original = str(original or "").strip()
         self.setWindowTitle("中断点：重新设置线号")
@@ -3553,6 +3557,7 @@ class WirePropertiesDialog(QDialog):
                  known_prefixes=None, default_number=1,
                  branch_of="", branch_default="", read_only=False):
         super().__init__(parent)
+        self.setProperty("wireParameterFields", True)
         self.wire = wire
         self.annotate = bool(annotate)
         self.lock_designation = bool(lock_designation)
@@ -3741,7 +3746,7 @@ class WirePropertiesDialog(QDialog):
 
         if self.read_only:
             # 双击线标：框内内容一律不可修改，只保留“关闭”
-            for cls in (QLineEdit, QComboBox, QSpinBox, QToolButton, QPushButton):
+            for cls in (QLineEdit, QComboBox, QSpinBox, QCheckBox, QToolButton, QPushButton):
                 for w in self.findChildren(cls):
                     w.setEnabled(False)
             btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -3899,6 +3904,8 @@ class WirePropertiesDialog(QDialog):
         self.accept()
 
     def _on_no_des_toggled(self, checked):
+        if checked:
+            self.ed_suffix.clear()
         self.ed_suffix.setEnabled(not checked)
         self._update_des_preview()
 
@@ -4002,6 +4009,7 @@ class AutoAnnotateDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setProperty("wireParameterFields", True)
         self.setWindowTitle("自动线号标注")
         self.setMinimumWidth(320)
         form = QFormLayout(self)
@@ -5052,6 +5060,7 @@ class TextNoteDialog(QDialog):
 class WireNavEditDialog(QDialog):
     def __init__(self, designation, width, conflicts, parent=None, *, color=""):
         super().__init__(parent)
+        self.setProperty("wireParameterFields", True)
         self.setWindowTitle(i18n.tr("修改线号、线径和颜色"))
         self.original_designation = designation
         self._conflicts = conflicts
@@ -5110,7 +5119,7 @@ class WireNavEditDialog(QDialog):
 
 
 class WireNavTree(QTreeWidget):
-    """按线号前缀列出已标注线束，双击编辑，右键查找。"""
+    """按线号前缀列出已标注线束，双击查找，右键可修改参数。"""
 
     wire_delete_requested = Signal(list)
     wire_edit_requested = Signal(str)
@@ -5138,11 +5147,13 @@ class WireNavTree(QTreeWidget):
         item = self.itemAt(pos)
         designation = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
         if designation:
-            menu.addAction(i18n.tr("查找"), lambda: self.wire_find_requested.emit(designation))
-        if designation and not self._find_only:
-            entries = self.selectedItems() if item.isSelected() else [item]
-            names = self._entry_designations(entries)
-            menu.addAction(i18n.tr("删除线号…"), lambda: self.wire_delete_requested.emit(names))
+            if self._find_only:
+                menu.addAction(i18n.tr("查找"), lambda: self.wire_find_requested.emit(designation))
+            else:
+                menu.addAction(i18n.tr("修改参数"), lambda: self.wire_edit_requested.emit(designation))
+                entries = self.selectedItems() if item.isSelected() else [item]
+                names = self._entry_designations(entries)
+                menu.addAction(i18n.tr("删除线号…"), lambda: self.wire_delete_requested.emit(names))
         add_expand_collapse_actions(menu, self)
         menu.exec(self.viewport().mapToGlobal(pos))
 
@@ -5279,7 +5290,7 @@ class WireNavTree(QTreeWidget):
             node = QTreeWidgetItem([_label(des)])
             node.setData(0, Qt.ItemDataRole.UserRole, des)
             node.setToolTip(0, i18n.tr("双击查找导线" if self._find_only
-                                      else "双击修改线号、线径和颜色，右键查找导线"))
+                                      else "双击查找导线，右键可修改参数"))
             for child in sorted(children.get(des, []), key=self._sort_key):
                 node.addChild(make_node(child))
             return node
@@ -5309,13 +5320,12 @@ class WireNavTree(QTreeWidget):
         self.verticalScrollBar().setValue(scroll)
 
     def _on_dbl(self, item, col):
-        """双击线号或子线号节点进行查找或编辑。"""
+        """双击线号或子线号节点进行查找。"""
         if item is None:
             return
         des = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(des, str) and des:
-            signal = self.wire_find_requested if self._find_only else self.wire_edit_requested
-            signal.emit(des)
+            self.wire_find_requested.emit(des)
         elif self._find_only and item.childCount():
             item.setExpanded(not item.isExpanded())
 
@@ -5466,9 +5476,7 @@ class PageTree(BranchTree):
                      {"type": "folder", "id": folder["id"], "kind": folder.get("kind"),
                       "cabinet_id": folder.get("cabinet_id")})
         if folder.get("kind") in ("cabinet", "parts_doc"):
-            f = item.font(0)
-            f.setBold(True)
-            item.setFont(0, f)
+            item.setFont(0, theme.cabinet_name_font())
         for p in self.db.list_pages_in(folder["id"]):
             item.addChild(self._page_item(p, target))
         for sub in children.get(folder["id"], []):
@@ -6455,17 +6463,21 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self._welcome_bg = str(QSettings().value("ui/welcome_bg", "") or "")
         # 元件列表显示设置（设置窗口可调）：点位图标左侧距离 / 层级缩进
         self._parts_icon_margin = self._int_setting("ui/parts_icon_margin", 10, 0, 60)
-        self._parts_indent = self._int_setting("ui/parts_indent", 10, 0, 60)
+        self._parts_indent = self._int_setting(
+            _SIDEBAR_TREE_INDENT_KEY, self.page_tree.indentation(), 0, 60)
+        self.page_tree.setIndentation(self._parts_indent)
         # 全局字体大小（设置窗口可调，8-24 pt）
         self._font_size = self._int_setting("ui/font_size", 10, 8, 24)
         self.device_list = _PartsTree()
         self.device_list.setObjectName("schematicPartsTree")
+        self.device_list.use_sidebar_style()
         self.device_list.left_margin = self._parts_icon_margin
         self.device_list.setIndentation(self._parts_indent)
         self.device_list.setHeaderLabels([i18n.tr("名称"), i18n.tr("零部件名称"),
                                          i18n.tr("零部件型号"), i18n.tr("插头型号"),
                                          i18n.tr("元件备注")])
         parts_header = self.device_list.header()
+        parts_header.setObjectName("schematicPartsHeader")
         parts_header.setStretchLastSection(False)
         parts_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         # 只调整显示顺序，让原来保存的列宽继续对应同一列数据。
@@ -6559,6 +6571,8 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self.xref_tree.customContextMenuRequested.connect(self._xref_menu)
 
         self.left_tabs = QTabWidget()
+        self.left_tabs.setObjectName("schematicNavigation")
+        self.left_tabs.tabBar().setDrawBase(False)
         self.left_tabs.addTab(self.page_tree, "图纸导航")
         self.left_tabs.addTab(self.wire_nav_page, "线束导航")
         self.left_tabs.addTab(self.xref_tree, "交叉引用")
@@ -6567,7 +6581,9 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self.left_tabs.tabBar().setExpanding(False)
         self.left_tabs.tabBar().setUsesScrollButtons(True)
         self.left_tabs.currentChanged.connect(self._on_left_tab_changed)
-        # 标签页已显示“图纸导航”标题，隐藏树自带的表头，避免标题重复
+        # 图纸导航使用外层的淡色边框，树本身无需再描一层。
+        self.page_tree.setObjectName("schematicPageTree")
+        self.page_tree.use_sidebar_style()
         self.page_tree.setHeaderHidden(True)
 
         self.left_split = QSplitter(Qt.Orientation.Vertical)
@@ -6579,31 +6595,35 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         left_top.setMinimumWidth(self.PARTS_PANEL_DEFAULT_WIDTH)
         left_bottom = QFrame()
         left_bottom.setObjectName("schematicPartsPanel")
-        left_bottom.setFrameShape(QFrame.Shape.StyledPanel)
         lb = QVBoxLayout(left_bottom)
-        # 标题上下留白对称，保持原有列表样式。
         lb.setContentsMargins(0, 0, 0, 4)
-        head_w = QWidget()
-        head_w.setFixedHeight(21)
-        head = QHBoxLayout(head_w)
-        head.setContentsMargins(8, 0, 8, 0)
-        title = QLabel("元件列表")
-        title.setStyleSheet("font-weight:600;")
-        title.setAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        head.addWidget(title)
-        head.addStretch(1)
-        lb.addWidget(head_w)
+        lb.setSpacing(0)
+        controls = QWidget()
+        controls.setObjectName("schematicPartsControls")
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(6, 3, 6, 3)
+        controls_layout.setSpacing(2)
+        title = QLabel(i18n.tr("元件列表"))
+        title.setProperty("sidebarHeading", True)
+        controls_layout.addWidget(title)
         self.parts_search = QLineEdit()
+        self.parts_search.setProperty("compactSidebar", True)
         self.parts_search.setPlaceholderText("搜索元件、型号或备注")
         self.parts_search.setClearButtonEnabled(True)
         part_tools, self._parts_browse_buttons = self._tree_browse_row(
             self.parts_search, self.device_list, "展开全部元件", "折叠元件列表")
-        lb.addLayout(part_tools)
-        self.parts_placement_filter = QComboBox(left_bottom)
+        part_tools.setContentsMargins(0, 0, 0, 0)
+        controls_layout.addLayout(part_tools)
+        self.parts_placement_filter = QComboBox(controls)
+        self.parts_placement_filter.setProperty("compactSidebar", True)
         self.parts_placement_filter.addItem(i18n.tr("全部元件"), False)
         self.parts_placement_filter.addItem(i18n.tr("未放置"), True)
-        lb.addWidget(self.parts_placement_filter)
+        controls_layout.addWidget(self.parts_placement_filter)
+        lb.addWidget(controls)
+        divider = QWidget()
+        divider.setObjectName("schematicPartsDivider")
+        divider.setFixedHeight(1)
+        lb.addWidget(divider)
         self.parts_no_matches = QLabel("没有匹配的元件")
         self.parts_no_matches.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.parts_no_matches.hide()
@@ -6674,6 +6694,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self.dock_lib.setFeatures(
             QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
         self.lib_panel = LibraryPanel(self.db, self.scene)
+        self.lib_panel.called_devices_synced.connect(self._refresh_called_device_views)
         self.dock_lib.setWidget(self.lib_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_lib)
 
@@ -6732,11 +6753,18 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         row.setSpacing(4)
         row.addWidget(search, 1)
         buttons = {}
-        for kind, tip, slot in (("tree_expand", expand_tip, tree.expandAll),
-                                ("tree_collapse", collapse_tip, tree.collapseAll)):
+        compact = tree is self.device_list
+        prefix = "sidebar" if compact else "tree"
+        if compact:
+            row.setSpacing(2)
+        for kind, tip, slot in ((f"{prefix}_expand", expand_tip, tree.expandAll),
+                                (f"{prefix}_collapse", collapse_tip, tree.collapseAll)):
             button = QToolButton()
             button.setAutoRaise(True)
-            button.setIconSize(QSize(20, 20))
+            side = 16 if compact else 20
+            button.setIconSize(QSize(side, side))
+            if compact:
+                button.setFixedSize(23, 23)
             button.setIcon(self._tool_icon(kind))
             button.setToolTip(i18n.tr(tip))
             button.setAccessibleName(i18n.tr(tip))
@@ -7058,6 +7086,9 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         每次打开 / 新建工程先显示项目封面（图纸导航顶部的「封面」节点）。
         """
         self._start_project_timer()
+        db = self.db
+        if db.called_device_ids():
+            QTimer.singleShot(0, lambda: self._offer_called_device_sync(db))
         pid = self.page_tree.first_page_id()
         if pid is not None:
             self._switch_page(pid)
@@ -7073,6 +7104,16 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self._show_cover()
         self.statusBar().showMessage(
             "工程已打开：在左侧“图纸导航”中右键柜子即可新建页面", 8000)
+
+    def _offer_called_device_sync(self, db):
+        if self.db is db and confirm_called_device_sync(self, db, on_open=True):
+            self._refresh_called_device_views()
+
+    def _refresh_called_device_views(self):
+        self._on_library_changed()
+        for dialog in self.findChildren(DeviceLibraryDialog):
+            if dialog.isVisible() and dialog.db is self.db and dialog is not self.sender():
+                dialog.refresh_list(preserve_expansion=True)
 
     def _set_work_timer_enabled(self, enabled, *, persist=True):
         self._work_timer_enabled = enabled
@@ -7235,6 +7276,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         # 同时挂到主窗口上（WindowShortcut），保证画布/元件列表/对话框关闭后都能触发；
         # 只挂在菜单里时，焦点丢失（如查找框关闭后 focusWidget 为空）快捷键会失效。
         for act in (self.act_undo, self.act_redo):
+            act.setIconVisibleInMenu(False)
             act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             self.addAction(act)
         m_edit.addSeparator()
@@ -7906,22 +7948,25 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
 
     def _divider_icon(self):
         """柜内外分界线图标（20×20）：中间一条横线，线上方 IN、线下方 OUT。"""
-        drawing = QPicture()
-        p = QPainter(drawing)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        col = QColor(theme.tool_icon_color())
-        p.setPen(QPen(col, 1.6))
-        p.drawLine(QPointF(2.5, 10), QPointF(17.5, 10))
-        f = QFont()
-        f.setPixelSize(7)
-        f.setBold(True)
-        p.setFont(f)
-        p.setPen(QColor(theme.icon_accent("#2059a6", "#88baff")))
-        p.drawText(QRectF(0, 0, 20, 9), Qt.AlignmentFlag.AlignCenter, "IN")
-        p.setPen(QColor(theme.icon_accent("#247a38", "#89db9a")))
-        p.drawText(QRectF(0, 11, 20, 9), Qt.AlignmentFlag.AlignCenter, "OUT")
-        p.end()
-        return theme.icon_from_drawing(drawing)
+        def build(stroke):
+            drawing = QPicture()
+            p = theme.ToolbarIconPainter(drawing, stroke)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            col = QColor(theme.tool_icon_color())
+            p.setPen(QPen(col, 1.6))
+            p.drawLine(QPointF(2.5, 10), QPointF(17.5, 10))
+            f = QFont()
+            f.setPixelSize(7)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(theme.icon_accent("#2059a6", "#88baff")))
+            p.drawText(QRectF(0, 0, 20, 9), Qt.AlignmentFlag.AlignCenter, "IN")
+            p.setPen(QColor(theme.icon_accent("#247a38", "#89db9a")))
+            p.drawText(QRectF(0, 11, 20, 9), Qt.AlignmentFlag.AlignCenter, "OUT")
+            p.end()
+            return drawing
+
+        return theme.vector_tool_icon(build)
 
     def _enter_cross_mode(self, mode, from_menu=False):
         """跨接按钮：进入跨接点 / 跨接块模式；再次点击主按钮退出跨接状态。"""
@@ -11645,7 +11690,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
                         target_page_id=None):
         """统一的“同一根线”定位：seeds=[(uid, page_id), ...]。
 
-        线束导航右键查找、查找线号对话框、查找模式点击导线都走这里，
+        线束导航双击查找、查找线号对话框、查找模式点击导线都走这里，
         统一使用 `_wire_component` 的电气/几何连通判定（含跨页跨接、跨接块），
         保证“已标线号后又接上的新线”被算进同一根。
         """
@@ -11746,7 +11791,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         return True
 
     def _find_wire_by_designation(self, des):
-        """线束导航右键查找：按查找模式的连通判定定位整束导线。"""
+        """按查找模式的连通判定定位整束导线。"""
         des = str(des or "").strip()
         if not des:
             return
@@ -11809,6 +11854,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
             self._apply_parts_filter()
             self.device_list.doItemsLayout()
             scrollbar.setValue(offset)
+            self._refresh_library_project_usage()
         finally:
             self.device_list.setUpdatesEnabled(True)
             # 原理图改动（引脚/线号/型号/增删插头）立即同步到已打开的线束图
@@ -11873,9 +11919,9 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
                                      "", " ".join((cab.get("remark") or "").splitlines())])
             citem.setData(0, Qt.ItemDataRole.UserRole, {"type": "cabinet", "id": cab["id"]})
             category_icons.set_item_icon(citem, folder="cabinet")
-            f = citem.font(0)
-            f.setBold(True)
-            citem.setFont(0, f)
+            cabinet_font = theme.cabinet_name_font()
+            citem.setFont(0, cabinet_font)
+            citem.setFont(1, cabinet_font)
             self.device_list.addTopLevelItem(citem)
             # 柜本体插头集中在柜子顶部，插头和点位仍可直接拖入图纸。
             if body and body.get("device_id"):
@@ -11953,9 +11999,9 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
             citem.setData(0, Qt.ItemDataRole.UserRole,
                           {"type": "cabinet", "id": none_id})
             category_icons.set_item_icon(citem, folder=True)
-            f = citem.font(0)
-            f.setBold(True)
-            citem.setFont(0, f)
+            cabinet_font = theme.cabinet_name_font()
+            citem.setFont(0, cabinet_font)
+            citem.setFont(1, cabinet_font)
             self.device_list.addTopLevelItem(citem)
             parent_item = citem
         # 无柜子项目记录缺失（异常数据）时回退为顶层平铺，保证列表可用
@@ -12051,11 +12097,12 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self._parts_indent = indent
         self.device_list.left_margin = margin
         self.device_list.setIndentation(indent)
+        self.page_tree.setIndentation(indent)
         self.device_list.schedule_grid_fit()
         if persist:
             s = QSettings()
             s.setValue("ui/parts_icon_margin", margin)
-            s.setValue("ui/parts_indent", indent)
+            s.setValue(_SIDEBAR_TREE_INDENT_KEY, indent)
 
     def _apply_font_size(self, size, persist=True):
         """应用全局字体大小（8-24 pt）：更新应用默认字体并同步未自定义字体的控件。"""
@@ -12302,8 +12349,8 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         """Restore saved orders, falling back to the current shipped arrangement."""
         defaults = (
             (self.main_toolbar, "ui/toolbar_order_main",
-             "undo redo line repeat_connect cross annotate wire_join sepx3 terminal cabinet_term sepx5 find sepx0 "
-             "ortho divider sepx1 text rect ellipse arrow import_img import_gallery "
+             "line repeat_connect cross annotate sepx3 terminal cabinet_term sepx5 find sepx0 "
+             "wire_join divider sepx2 undo redo sepx1 text rect ellipse arrow import_img import_gallery "
              "sepx4 wire_color wire_width wire_type wire_spacing"),
             (self.main_toolbar_row2, "ui/toolbar_order_main2",
              "rotate mirror_h mirror_v position_lock sepx2 delete zoom_in zoom_out fit sepx0 "
@@ -12317,7 +12364,18 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
             orders[toolbar] = [saved] if isinstance(saved, str) and saved else list(saved or [])
         history = [key for key in ("undo", "redo")
                    if not any(key in order for order in orders.values())]
-        orders[self.main_toolbar][:0] = history
+        if history:
+            order = next((keys for keys in orders.values() if "undo" in keys or "redo" in keys),
+                         orders[self.main_toolbar])
+            if "undo" in order:
+                index = order.index("undo") + 1
+            elif "redo" in order:
+                index = order.index("redo")
+            elif "text" in order:
+                index = order.index("text")
+            else:
+                index = len(order)
+            order[index:index] = history
         if not any("repeat_connect" in order for order in orders.values()):
             for order in orders.values():
                 if "line" in order:
@@ -14769,9 +14827,11 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         self._edit_device_in_library(dlg.created_device_id)
 
     def _edit_device_in_library(self, device_id):
-        """设备库面板双击：直接打开设备库配置并定位该设备。"""
-        dlg = DeviceLibraryDialog(self.db, self, device_id=device_id)
+        """Open the relevant General Library entry when a reference is synced."""
+        target = self.db.called_device_library_target(device_id) or device_id
+        dlg = DeviceLibraryDialog(self.db, self, device_id=target)
         dlg.library_changed.connect(self._on_library_changed)
+        dlg.called_devices_synced.connect(self._refresh_called_device_views)
         dlg.connector_image_changed.connect(self._refresh_harness_connector_images)
         dlg.save_requested.connect(self.action_save_as)
         dlg.show()
@@ -15963,6 +16023,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
 
     def _on_layout_window_closed(self):
         self._layout_win = None
+        self._refresh_library_project_usage()
 
     def _open_hole_panel_window(self):
         """柜位孔图（开孔）独立窗口。"""
@@ -15987,6 +16048,13 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
 
     def _on_hole_window_closed(self):
         self._hole_win = None
+        self._refresh_library_project_usage()
+
+    def _refresh_library_project_usage(self):
+        self.lib_panel.refresh_project_usage()
+        for dialog in self.findChildren(DeviceLibraryDialog):
+            if dialog.isVisible() and dialog.db is self.db:
+                dialog.refresh_project_usage()
 
     def _open_find_window(self):
         """打开查找独立窗口（只保留图纸导航 + 图纸，尺寸小于主窗口）。"""
@@ -16117,9 +16185,10 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
 
     def action_library(self, *, scope=None):
         dlg = DeviceLibraryDialog(self.db, self)
-        if scope in dlg.trees:
-            dlg.lib_tabs.setCurrentWidget(dlg.trees[scope])
+        if scope in dlg.scope_pages:
+            dlg.lib_tabs.setCurrentWidget(dlg.scope_pages[scope])
         dlg.library_changed.connect(self._on_library_changed)
+        dlg.called_devices_synced.connect(self._refresh_called_device_views)
         dlg.connector_image_changed.connect(self._refresh_harness_connector_images)
         dlg.save_requested.connect(self.action_save_as)
         dlg.show()
@@ -16630,8 +16699,6 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         menu.addSeparator()
         menu.addAction(i18n.tr("新增图纸语言…"), self._add_drawing_language)
         menu.addAction(i18n.tr("多语言编辑…"), self._open_drawing_language_editor)
-        menu.addAction(i18n.tr("导出图纸文字表…"), self._export_drawing_languages)
-        menu.addAction(i18n.tr("导入图纸文字表…"), self._import_drawing_languages)
 
     def _open_drawing_language_editor(self):
         if not self._project_is_open():
@@ -16676,10 +16743,11 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
             except ValueError as error:
                 QMessageBox.warning(self, i18n.tr("多语言"), i18n.tr(str(error)))
 
-    def _export_drawing_languages(self):
+    def _export_drawing_languages(self, *, dialog_parent=None, include_all=False):
         if not self._project_is_open():
             return
-        path, _ = QFileDialog.getSaveFileName(self, i18n.tr("导出图纸文字表…"),
+        parent = dialog_parent or self
+        path, _ = QFileDialog.getSaveFileName(parent, i18n.tr("导出图纸文字表…"),
                                               f"{self._project_file_stem()}_多语言设置.xlsx",
                                               "Excel (*.xlsx)")
         if not path:
@@ -16691,32 +16759,44 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
             self._harness_win._save_state()
         try:
             check_export_target(path)
-            count = drawing_languages.for_project(self.db).export_xlsx(path)
+            pages = self.db.list_pages()
+            folders = {folder["id"]: folder for folder in self.db.list_folders()}
+            cabinets = {cabinet["id"]: cabinet["name"] for cabinet in self.db.list_cabinets()}
+            page_cabinets = {
+                page["id"]: cabinets.get(self._page_cabinet_id(page, folders), "") for page in pages
+            }
+            count = drawing_languages.for_project(self.db).export_xlsx(
+                path, pages=pages, page_cabinets=page_cabinets,
+                include_all=include_all)
         except (ImportError, OSError, ValueError) as error:
-            QMessageBox.warning(self, i18n.tr("导出图纸文字表…"), export_error_message(error, path))
+            QMessageBox.warning(parent, i18n.tr("导出图纸文字表…"), export_error_message(error, path))
             return
         self.statusBar().showMessage(i18n.trf("已导出 {n} 条图纸文字", n=count), 4000)
 
-    def _import_drawing_languages(self):
+    def _import_drawing_languages(self, *, dialog_parent=None):
         from zipfile import BadZipFile
 
         if not self._project_is_open():
             return
+        parent = dialog_parent or self
         path, _ = QFileDialog.getOpenFileName(
-            self, i18n.tr("导入图纸文字表…"),
+            parent, i18n.tr("导入图纸文字表…"),
             project_import_location(self.db, "多语言设置.xlsx"), "Excel (*.xlsx)")
         if not path:
             return
         self._save_current_page()
+        languages = drawing_languages.for_project(self.db)
         try:
-            count = drawing_languages.for_project(self.db).import_xlsx(path)
+            count = languages.import_xlsx(path)
         except (BadZipFile, ImportError, OSError, ValueError) as error:
-            QMessageBox.warning(self, i18n.tr("多语言"), i18n.tr(str(error)))
+            QMessageBox.warning(parent, i18n.tr("多语言"), i18n.tr(str(error)))
             return
         self._refresh_drawing_language()
+        self._populate_drawing_language_menu()
         QMessageBox.information(
-            self, i18n.tr("多语言"),
-            i18n.trf("图纸文字表导入成功，共处理 {n} 条原文。", n=count))
+            parent, i18n.tr("多语言"),
+            i18n.trf("已导入 {n} 条译文。当前图纸语言为 {language}。",
+                     n=count, language=languages.active))
 
     def action_settings(self, page=None, *, dialog_parent=None):
         """设置窗口：程序底色、图纸显示、快捷键，确定后立即生效并持久化。"""
@@ -16956,7 +17036,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         category_presentation.reset_cache()
         category_icons.preferences.cache_clear()
         category_icons.custom_icons.cache_clear()
-        self._apply_theme(str(s.value(theme.THEME_KEY, "white")), persist=False)
+        self._apply_theme(theme.load_key(), persist=False)
         try:
             font_size = int(s.value("ui/font_size", 10))
         except (TypeError, ValueError):
@@ -16968,7 +17048,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         i18n.retranslate_all()
         self._load_canvas_settings()
         self._set_parts_view_settings(s.value("ui/parts_icon_margin", 10),
-                                      s.value("ui/parts_indent", 10),
+                                      s.value(_SIDEBAR_TREE_INDENT_KEY, SIDEBAR_INDENT),
                                       persist=False)
         self._set_work_timer_enabled(s.value(work_timer.ENABLED_KEY, True, type=bool),
                                      persist=False)
@@ -17212,6 +17292,7 @@ class MainWindow(QMainWindow, ImageAssetLibrary):
         for dialog in self.findChildren(DeviceLibraryDialog):
             if dialog.isVisible() and dialog.db is self.db:
                 dialog.refresh_if_device_removed()
+                dialog.refresh_called_device_labels()
         if self._layout_win is not None and self._layout_win.db is self.db:
             self._layout_win.refresh_devices(graphics_changed=True)
             self._layout_win.reload()

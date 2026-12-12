@@ -26,14 +26,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget, QLineEdit)
 
-from .db import (CATEGORIES, CATEGORY_NAMES, SYMBOL_VARIANTS,
+from .db import (Database, CATEGORIES, CATEGORY_NAMES, SYMBOL_VARIANTS,
                  has_fixed_terminal_connector, resolve_variant, terminal_pin_label)
 from .docx_preview import WordPreviewJob
-from .branch_tree import BranchTree, iter_tree_items
+from .branch_tree import SIDEBAR_INDENT, BranchTree, iter_tree_items
 from .canvas import compute_pin_layout, default_pin_template
 from .cabinet_3d import Cabinet3DView, draw_scene
 from .gallery import record_import, record_import_bytes, type_of_name
 from .gallery_ui import pick_gallery_files
+from .project_device_sync import confirm_called_device_sync, make_device_library_pages
 from .project_filenames import project_filename, project_import_location
 from .import_progress import ImportProgress, LayoutLoadProgress, run_import
 from .preview_render import PreviewRender
@@ -49,7 +50,8 @@ LAYOUT_ATT_PREFIX = "__cabinet_layout__"
 STP_MESH_PREFIX = "__stp_mesh__"
 # 手动绘制的布局轮廓（向量几何，用于下次「手动绘制」继续编辑）
 LAYOUT_GEOM_PREFIX = "__layout_geom__"
-_INTERNAL_ATTACHMENT_PREFIXES = (LAYOUT_ATT_PREFIX, STP_MESH_PREFIX, LAYOUT_GEOM_PREFIX)
+_INTERNAL_ATTACHMENT_PREFIXES = (LAYOUT_ATT_PREFIX, STP_MESH_PREFIX, LAYOUT_GEOM_PREFIX,
+                                 Database.GALLERY_LAYOUT_PREFIX, Database.GALLERY_CONNECTOR_PREFIX)
 # 布局图来源：图片（可改尺寸）/ DXF / STP（尺寸以文件为准）
 LAYOUT_SRC_DXF = "__dxf__"
 LAYOUT_SRC_STP = "__stp__"
@@ -903,7 +905,7 @@ def device_type_catalog(db):
 
 
 def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_empty,
-                         category=None):
+                         category=None, keep_empty_fixed=True):
     """按元件类型分组添加设备节点到 root（None = 树顶层），返回命中的设备节点。
 
     子类型可多层嵌套；无子类型的设备直接挂父类型。
@@ -920,7 +922,8 @@ def _fill_category_nodes(tree, root, devices, select_id, bold, catalog, *, show_
         if category is not None and key != category:
             continue
         devs = groups.get(key, [])
-        if not devs and (not show_empty or key not in catalog) and not category_presentation.fixed_category(key):
+        if (not devs and (not show_empty or key not in catalog)
+                and not (keep_empty_fixed and category_presentation.fixed_category(key))):
             continue
         if category is not None:
             node = tree.invisibleRootItem()
@@ -1032,12 +1035,33 @@ def _delete_category(parent, db, key, path, *, prepare=None):
     return True
 
 
+def mark_synced_conflicts(tree, conflicts):
+    if not conflicts:
+        return
+    color = QColor("#cf5365" if theme.is_dark(theme.current()) else "#8b2635")
+    for item in iter_tree_items(tree):
+        did = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(did, int) and did in conflicts:
+            item.setForeground(0, QBrush(color))
+            item.setToolTip(0, i18n.tr("从项目同步的同名零部件"))
+
+
+def make_device_usage_filter():
+    combo = QComboBox()
+    combo.addItem(i18n.tr("全部零部件"))
+    combo.addItem(i18n.tr("已应用在项目中"), True)
+    combo.addItem(i18n.tr("未应用在项目中"), False)
+    combo.setAccessibleName(i18n.tr("项目应用状态筛选"))
+    return combo
+
+
 def fill_device_tree(tree, devices, select_id=None, scope=None, *, expand=False, catalog=None,
-                     category=None):
+                     category=None, hide_empty=False):
     """填充设备树。
 
     scope=None：通用设备库 / 项目设备库 两个根节点（兼容旧布局）；
     scope='global'/'project'：只显示指定库，按类型直接分组。
+    scope='called'：显示传入的项目调用零部件，省略空分类。
     category 指定时：合并两库中该类型的内容，直接显示其子类型和设备。
     select_id 命中时选中该设备并展开它所在的路径。
     """
@@ -1061,11 +1085,12 @@ def fill_device_tree(tree, devices, select_id=None, scope=None, *, expand=False,
                 parent = parent.parent()
             tree.setCurrentItem(item)
 
-    if category is not None or scope in ("global", "project"):
-        scoped = (devices if category is not None
-                  else [d for d in devices if d.get("scope", "project") == scope])
+    if category is not None or scope in ("global", "project", "called"):
+        scoped = (devices if category is not None or scope == "called" else
+                  [d for d in devices if d.get("scope", "project") == scope])
         reveal(_fill_category_nodes(tree, None, scoped, select_id, bold, catalog,
-                                    show_empty=scope == "global", category=category))
+                                    show_empty=scope == "global" and not hide_empty,
+                                    category=category, keep_empty_fixed=scope != "called" and not hide_empty))
         if expand:
             tree.expandAll()
         return
@@ -1788,6 +1813,7 @@ class DeviceLibraryDialog(QDialog):
     _stp_preview_scenes = OrderedDict()
 
     library_changed = Signal()
+    called_devices_synced = Signal()
     connector_image_changed = Signal()
 
     def __init__(self, db, parent=None, *, device_id=None):
@@ -1805,18 +1831,30 @@ class DeviceLibraryDialog(QDialog):
         lv = QVBoxLayout(left)
         self.search = QLineEdit()
         self.search.setPlaceholderText(i18n.tr("搜索名称 / 物料型号"))
+        self.usage_filter = make_device_usage_filter()
+        self._filtered_used_device_ids = set()
         self.lib_tabs = QTabWidget()
+        self.lib_tabs.setObjectName("deviceLibrarySidebar")
         self.trees = {}
         self.labels = {"global": "通用设备库", "project": "项目设备库"}
-        for scope, label in (("global", "通用设备库"), ("project", "项目设备库")):
-            t = BranchTree()
-            t.setHeaderHidden(True)
-            t.installEventFilter(self)
-            t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            t.customContextMenuRequested.connect(lambda pos, tree=t: self._device_tree_menu(tree, pos))
-            t.itemSelectionChanged.connect(self._on_select_device)
-            self.lib_tabs.addTab(t, i18n.tr(label))
-            self.trees[scope] = t
+        for scope in ("global", "project", "called"):
+            tree = BranchTree()
+            tree.setHeaderHidden(True)
+            tree.use_sidebar_style(compact_device_leaves=True)
+            tree.setIndentation(SIDEBAR_INDENT)
+            tree.installEventFilter(self)
+            tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            tree.customContextMenuRequested.connect(
+                lambda pos, tree=tree: self._device_tree_menu(tree, pos))
+            tree.itemSelectionChanged.connect(self._on_select_device)
+            self.trees[scope] = tree
+        self.scope_pages, self.called_panel = make_device_library_pages(
+            self.trees, self._sync_called_devices, "devlib/project_called_split")
+        project_page = self.scope_pages["project"]
+        project_page.setStretchFactor(0, 1)
+        project_page.setStretchFactor(1, 1)
+        for scope in ("global", "project"):
+            self.lib_tabs.addTab(self.scope_pages[scope], i18n.tr(self.labels[scope]))
         self.tree = self.trees["project"]
         btns = QHBoxLayout()
         self.b_new, self.b_new_tree_subcat, self.b_copy, self.b_del, self.b_rename = (
@@ -1837,9 +1875,13 @@ class DeviceLibraryDialog(QDialog):
             button.setAccessibleName(i18n.tr(label))
             btns.addWidget(button)
         lv.addWidget(self.search)
+        options = QHBoxLayout()
+        options.setSpacing(4)
+        options.addWidget(self.usage_filter, 1)
         manage_types = QPushButton(i18n.tr("类型管理…"))
         manage_types.clicked.connect(self._open_category_manager)
-        lv.addWidget(manage_types)
+        options.addWidget(manage_types)
+        lv.addLayout(options)
         lv.addWidget(self.lib_tabs, 1)
         lv.addLayout(btns)
 
@@ -2170,10 +2212,17 @@ class DeviceLibraryDialog(QDialog):
         self._layout_tab = w5
         self.tab_pins_index = 1
         self._detail_tabs = tabs
+        self._detail_page = QWidget()
+        detail_layout = QVBoxLayout(self._detail_page)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        self.called_lock_label = QLabel(i18n.tr("此零部件为只读。同步到本机通用设备库后即可编辑。"))
+        self.called_lock_label.setWordWrap(True)
+        detail_layout.addWidget(self.called_lock_label)
+        detail_layout.addWidget(tabs, 1)
         self._detail_stack = QStackedWidget()
         self._empty_detail = QWidget()
         self._detail_stack.addWidget(self._empty_detail)
-        self._detail_stack.addWidget(tabs)
+        self._detail_stack.addWidget(self._detail_page)
 
         self.split = QSplitter()
         self.split.addWidget(left)
@@ -2194,6 +2243,8 @@ class DeviceLibraryDialog(QDialog):
 
         # 信号
         self.search.textChanged.connect(lambda *_: self.refresh_list())
+        self.usage_filter.currentIndexChanged.connect(
+            lambda *_: self.refresh_list(preserve_expansion=True))
         self.b_new.clicked.connect(self._new_device)
         self.b_new_tree_subcat.clicked.connect(self._new_tree_subcategory)
         self.b_copy.clicked.connect(self._copy_device)
@@ -2271,6 +2322,7 @@ class DeviceLibraryDialog(QDialog):
         # 切换到另一台设备后，焦点还在设备树。符号页打开时仍可直接粘贴。
         if (event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                 and watched in self.trees.values()
+                and self.tree is not self.trees["called"]
                 and event.matches(QKeySequence.StandardKey.Paste)
                 and self._detail_tabs.currentWidget() is self._symbol_tab
                 and SymbolEditorDialog.has_graphics_clipboard()):
@@ -2317,16 +2369,41 @@ class DeviceLibraryDialog(QDialog):
             self.current_id = None
             self.refresh_list(preserve_expansion=True)
 
+    def refresh_project_usage(self):
+        if (self.usage_filter.currentData() is not None
+                and self.db.used_project_device_ids() != self._filtered_used_device_ids):
+            self.refresh_list(preserve_expansion=True)
+
+    def refresh_called_device_labels(self):
+        called = self.db.called_device_ids()
+        usage = self.usage_filter.currentData()
+        current = self._called_label_state(
+            d for d in self.db.list_devices(self.search.text(), scope="project", summary=True)
+            if d["id"] in called and (usage is None
+                                     or (d["id"] in self._filtered_used_device_ids) == usage))
+        if current == self._called_labels:
+            return
+        self._refresh_device_trees(self.current_id, preserve_expansion=True)
+        if self.current_id in called:
+            self._load_detail()
+
+    @staticmethod
+    def _called_label_state(devices):
+        return {d["id"]: (d["name"], d["part_number"]) for d in devices}
+
     # ---------- 列表 ----------
     def _on_tab_changed(self, index):
-        tree = self.lib_tabs.widget(index)
-        if not isinstance(tree, QTreeWidget) or self._loading:
+        page = self.lib_tabs.widget(index)
+        if page is None or self._loading:
             return
+        tree = self.trees["global"] if page is self.scope_pages["global"] else next(
+            (self.trees[scope] for scope in ("project", "called")
+             if self._selected_tree_data(self.trees[scope]) is not None), self.trees["project"])
         did = self._selected_tree_data(tree)
         did = did if isinstance(did, int) else None
         if did != self.current_id and not self._prepare_device_switch():
             with QSignalBlocker(self.lib_tabs):
-                self.lib_tabs.setCurrentWidget(self.tree)
+                self.lib_tabs.setCurrentWidget(self._tab_for_tree(self.tree))
             return
         self.tree = tree
         self._sync_device_actions()
@@ -2356,32 +2433,62 @@ class DeviceLibraryDialog(QDialog):
         else:
             self._load_detail()
 
+    def _tab_for_tree(self, tree):
+        return self.scope_pages["global" if tree is self.trees["global"] else "project"]
+
+    def _sync_called_devices(self):
+        if not self._prepare_device_switch():
+            return
+        if confirm_called_device_sync(self, self.db):
+            self.refresh_list(preserve_expansion=True)
+            self.called_devices_synced.emit()
+
     def _refresh_device_trees(self, cur, *, preserve_expansion=False):
-        """重建两棵设备树并定位当前设备，保留右侧详情。"""
+        """重建设备树并定位当前设备，保留右侧详情。"""
         self._loading = True
         query = self.search.text().strip()
         catalog = device_type_catalog(self.db) if not query else None
-        devices = self.db.list_devices(query)
+        called = self.db.called_device_ids()
+        conflicts = self.db.synced_conflict_ids()
+        groups = {scope: [] for scope in self.trees}
+        usage = self.usage_filter.currentData()
+        filter_usage = usage is not None
+        self._filtered_used_device_ids = self.db.used_project_device_ids() if filter_usage else set()
+        for device in self.db.list_devices(query):
+            if filter_usage and (device["id"] in self._filtered_used_device_ids) != usage:
+                continue
+            scope = "called" if device["id"] in called else device.get("scope", "project")
+            groups[scope].append(device)
+        self._called_labels = self._called_label_state(groups["called"])
         for scope, tree in self.trees.items():
             if preserve_expansion:
                 expanded = {key for item, key in self._device_folders(tree) if item.isExpanded()}
-            scoped = [d for d in devices if d.get("scope", "project") == scope]
+            scoped = groups[scope]
             fill_device_tree(tree, scoped, cur, scope=scope,
-                             expand=bool(query) and not preserve_expansion, catalog=catalog)
+                             expand=bool(query) and not preserve_expansion,
+                             catalog=None if scope == "called" else catalog,
+                             hide_empty=filter_usage)
             if preserve_expansion:
                 for item, key in self._device_folders(tree):
                     item.setExpanded(key in expanded)
-            self.lib_tabs.setTabText(
-                self.lib_tabs.indexOf(tree),
-                i18n.trf("{label}（{n}）",
-                         label=i18n.tr(self.labels[scope]), n=len(scoped)))
+            if scope == "called":
+                self.called_panel.set_sync_available(bool(called))
+                for item in iter_tree_items(tree):
+                    did = item.data(0, Qt.ItemDataRole.UserRole)
+                    if isinstance(did, int) and self.db.called_device_is_read_only(did):
+                        item.setToolTip(0, i18n.tr("尚未同步，零部件定义为只读"))
+                continue
+            if scope == "global":
+                mark_synced_conflicts(tree, conflicts)
+            self.lib_tabs.setTabText(self.lib_tabs.indexOf(self.scope_pages[scope]),
+                i18n.trf("{label}（{n}）", label=i18n.tr(self.labels[scope]), n=len(scoped)))
         if isinstance(cur, int):
-            self.tree = self.trees[self.db.device_scope(cur)]
-            self.lib_tabs.setCurrentWidget(self.tree)
-        else:
-            self.tree = self.lib_tabs.currentWidget()
-            if not isinstance(self.tree, QTreeWidget):
-                self.tree = self.trees["project"]
+            self.tree = self.trees["called" if cur in called else self.db.device_scope(cur)]
+            self.lib_tabs.setCurrentWidget(self._tab_for_tree(self.tree))
+        elif self.lib_tabs.currentWidget() is self.scope_pages["global"]:
+            self.tree = self.trees["global"]
+        elif self.tree is self.trees["global"]:
+            self.tree = self.trees["project"]
         self._loading = False
         self._sync_device_actions()
 
@@ -2398,9 +2505,20 @@ class DeviceLibraryDialog(QDialog):
         tree = self.sender()
         if not isinstance(tree, QTreeWidget):
             tree = self.tree
-        if tree is not self.tree:
+        if self._tab_for_tree(tree) is not self.lib_tabs.currentWidget():
             return
-        did = self._selected_tree_data()
+        did = self._selected_tree_data(tree)
+        if tree is not self.tree:
+            if isinstance(did, int) and did != self.current_id and not self._prepare_device_switch():
+                with QSignalBlocker(tree):
+                    tree.clearSelection()
+                return
+            with QSignalBlocker(self.tree):
+                self.tree.clearSelection()
+            self.tree = tree
+            if isinstance(did, int):
+                self.current_id = did
+                self._load_detail()
         if isinstance(did, int) and did != self.current_id:
             if self._prepare_device_switch():
                 self.current_id = did
@@ -2423,8 +2541,6 @@ class DeviceLibraryDialog(QDialog):
         return selected[0].data(0, Qt.ItemDataRole.UserRole) if selected else None
 
     def _device_tree_menu(self, tree, pos):
-        if tree is not self.tree:
-            return
         item = tree.itemAt(pos)
         if item is None:
             return
@@ -2436,14 +2552,22 @@ class DeviceLibraryDialog(QDialog):
         if not item.isSelected():
             return  # 切换设备时取消了未保存修改提示
         menu = QMenu(self)
+        edit = None
+        if tree is self.trees["called"] and isinstance(data, int):
+            edit_target = self.db.called_device_library_target(data)
+            edit = menu.addAction(i18n.tr("修改零部件…"))
+            edit.setEnabled(edit_target is not None)
+            menu.addSeparator()
         actions = {}
         for button, _, label in self._library_icons:
             action = menu.addAction(i18n.tr(label))
             action.setEnabled(button.isEnabled())
             actions[action] = button
-        selected = actions.get(menu.exec(tree.viewport().mapToGlobal(pos)))
-        if selected is not None:
-            selected.click()
+        selected = menu.exec(tree.viewport().mapToGlobal(pos))
+        if edit is not None and selected is edit:
+            self.open_device(edit_target)
+        elif selected in actions:
+            actions[selected].click()
 
     def _sync_device_actions(self):
         data = self._selected_tree_data()
@@ -2457,6 +2581,11 @@ class DeviceLibraryDialog(QDialog):
         self.b_del.setEnabled(is_device or (is_category and not category_presentation.category_deletion_protected(
             data["category"], data.get("subcategory"))))
         self.b_rename.setEnabled(editable)
+        if self.tree is self.trees["called"]:
+            self.b_new.setEnabled(False)
+            self.b_new_tree_subcat.setEnabled(False)
+            self.b_del.setEnabled(False)
+            self.b_rename.setEnabled(False)
 
     def _selected_category(self):
         data = self._selected_tree_data()
@@ -2471,7 +2600,7 @@ class DeviceLibraryDialog(QDialog):
         self.refresh_list()
         tree = self.trees[scope]
         with QSignalBlocker(self.lib_tabs):
-            self.lib_tabs.setCurrentWidget(tree)
+            self.lib_tabs.setCurrentWidget(self._tab_for_tree(tree))
         self.tree = tree
         for item in iter_tree_items(tree):
             data = item.data(0, Qt.ItemDataRole.UserRole)
@@ -2486,6 +2615,8 @@ class DeviceLibraryDialog(QDialog):
         self._sync_device_actions()
 
     def _rename_device(self):
+        if self.tree is self.trees["called"]:
+            return
         folder = self._selected_category()
         if folder:
             scope = "global" if self.tree is self.trees["global"] else "project"
@@ -2525,6 +2656,7 @@ class DeviceLibraryDialog(QDialog):
         category_icons.refresh_combo(self.cb_cat)
 
     def apply_ui_theme(self, _key=None):
+        self.called_panel.refresh_icon()
         self._refresh_category_icons()
         for button, icon, _label in self._attachment_icons + self._library_icons:
             button.setIcon(drawing_icons.tool_icon(icon))
@@ -2643,7 +2775,15 @@ class DeviceLibraryDialog(QDialog):
         self._loading = False
         self._invalidate_layout_preview(layout_image=layout_image, device=dev)
         self._reload_symbol_table()
-        self._detail_stack.setCurrentWidget(self._detail_tabs)
+        locked = self.tree is self.trees["called"]
+        if locked:
+            self.called_lock_label.setText(i18n.tr(
+                "请在通用设备库中修改此零部件。" if self.db.called_device_library_target(self.current_id)
+                else "此零部件为只读。同步到本机通用设备库后即可编辑。"))
+        self.called_lock_label.setVisible(locked)
+        for index in range(self._detail_tabs.count()):
+            self._detail_tabs.widget(index).setEnabled(not locked)
+        self._detail_stack.setCurrentWidget(self._detail_page)
 
     def _load_connectors(self, dev=None, *, selected_id=None):
         was_loading = self._loading
@@ -2863,6 +3003,7 @@ class DeviceLibraryDialog(QDialog):
                 QMessageBox.warning(self, title, str(exc))
                 return
             self.db.set_connector_image(cid, data)
+            self._set_connector_gallery_source(cid, path, data)
             self.connector_image_changed.emit()
             self._refresh_conn_img(image)
 
@@ -2907,12 +3048,13 @@ class DeviceLibraryDialog(QDialog):
         def load():
             image = _render_dxf_preview(path)
             png = _encode_png(image) if not image.isNull() else None
-            if png:
-                record_import(path, "设备库 · 插头图示 DXF")
-            return image, png
+            original = Path(path).read_bytes() if png else None
+            if original:
+                record_import_bytes(os.path.basename(path), original, "设备库 · 插头图示 DXF")
+            return image, png, original
 
         try:
-            image, png = run_import(self, "导入 DXF", "正在生成插头 DXF 图示…", load)
+            image, png, original = run_import(self, "导入 DXF", "正在生成插头 DXF 图示…", load)
         except Exception as exc:
             QMessageBox.warning(self, i18n.tr("导入 DXF"), str(exc))
             return
@@ -2922,6 +3064,7 @@ class DeviceLibraryDialog(QDialog):
                 i18n.tr("无法读取该 DXF，文件中没有可用的线条。"))
             return
         self.db.set_connector_image(cid, png)
+        self._set_connector_gallery_source(cid, path, original)
         self.connector_image_changed.emit()
         self._refresh_conn_img(image)
 
@@ -2952,11 +3095,16 @@ class DeviceLibraryDialog(QDialog):
         self._refresh_conn_img()
         return True
 
+    def _set_connector_gallery_source(self, cid, path=None, data=None):
+        prefix = f"{Database.GALLERY_CONNECTOR_PREFIX}{cid}__"
+        self.db.set_device_gallery_source(self.current_id, prefix, os.path.basename(path) if path else "", data)
+
     def _clear_conn_img(self):
         cid = self._current_conn_id()
         if cid is None:
             return
         self.db.set_connector_image(cid, None)
+        self._set_connector_gallery_source(cid)
         self.connector_image_changed.emit()
         self._refresh_conn_img()
 
@@ -3062,6 +3210,8 @@ class DeviceLibraryDialog(QDialog):
         self.library_changed.emit()
 
     def _del_device(self):
+        if self.tree is self.trees["called"]:
+            return
         folder = self._selected_category()
         if folder:
             scope = "global" if self.tree is self.trees["global"] else "project"
@@ -3076,24 +3226,36 @@ class DeviceLibraryDialog(QDialog):
             return
         if self.current_id is None or self._selected_tree_data() != self.current_id:
             return
+        device_id = self.current_id
+        try:
+            self.db.check_devices_deletable([device_id])
+        except (ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, i18n.tr("删除设备"), str(exc))
+            return
         r = QMessageBox.question(
             self, i18n.tr("删除设备"),
             i18n.tr("确定删除该设备？其插头、引脚、附件将一并删除。"))
         if r != QMessageBox.StandardButton.Yes:
             return
-        self.db.delete_device(self.current_id)
+        try:
+            self.db.delete_device(device_id)
+        except (ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, i18n.tr("删除设备"), str(exc))
+            return
         self.current_id = None
         self.refresh_list(preserve_expansion=True)
         self.library_changed.emit()
 
     # ---------- 基本信息自动保存 ----------
     def _schedule_autosave(self, *_):
-        if self._loading or self.current_id is None:
+        if (self._loading or self.current_id is None
+                or self.tree is self.trees["called"]):
             return
         self._save_timer.start()
 
     def _autosave_now(self, *_):
-        if self._loading or self.current_id is None:
+        if (self._loading or self.current_id is None
+                or self.db.called_device_is_read_only(self.current_id)):
             return
         self._save_timer.stop()
         self._flush_autosave()
@@ -3104,14 +3266,16 @@ class DeviceLibraryDialog(QDialog):
             self._load_connectors()
 
     def _on_name_finished(self):
-        if self._loading or self.current_id is None:
+        if (self._loading or self.current_id is None
+                or self.db.called_device_is_read_only(self.current_id)):
             return
         self._save_timer.stop()
         self._flush_autosave(interactive=True)
 
     def _flush_autosave(self, interactive=False, *, preserve_draft=False):
         """把基本信息写入设备库；跨库同名时提醒并要求修改。"""
-        if self._loading or self.current_id is None:
+        if (self._loading or self.current_id is None
+                or self.tree is self.trees["called"]):
             return
         name = self.ed_name.text().strip() or "未命名设备"
         scope = self.db.device_scope(self.current_id)
@@ -4378,6 +4542,7 @@ class DeviceLibraryDialog(QDialog):
         return scene, interactive if interactive is not scene else None
 
     def _clear_layout_att(self):
+        self.db.set_device_gallery_source(self.current_id, Database.GALLERY_LAYOUT_PREFIX)
         aid = self._layout_att_id()
         if aid is not None:
             self.db.delete_attachment(aid)
@@ -4508,7 +4673,8 @@ class DeviceLibraryDialog(QDialog):
         return bytes(buf.data())
 
     def _store_layout(self, source, file_name, polys, width, height,
-                      depth, *, mesh_bytes=b"", geom=None, layout_png=None, layout_image=None):
+                      depth, *, mesh_bytes=b"", geom=None, layout_png=None, layout_image=None,
+                      gallery_source=None):
         """保存布局图（PNG）+ 尺寸 + 深度；STP 另存网格附件。
 
         geom 为手动绘制的向量几何（轮廓 + 标注），下次「手动绘制」继续编辑。
@@ -4540,6 +4706,10 @@ class DeviceLibraryDialog(QDialog):
             self.current_id,
             LAYOUT_ATT_PREFIX + source + os.path.basename(file_name or "layout.png"),
             png)
+        if gallery_source:
+            gallery_name = os.path.splitext(file_name)[0] + ".stp" if source == LAYOUT_SRC_STP else file_name
+            self.db.set_device_gallery_source(self.current_id, Database.GALLERY_LAYOUT_PREFIX,
+                                              gallery_name, gallery_source)
         if mesh_bytes:
             self.db.add_attachment(self.current_id, STP_MESH_PREFIX + "mesh.json",
                                    mesh_bytes)
@@ -4582,7 +4752,7 @@ class DeviceLibraryDialog(QDialog):
         dlg = CustomHoleDialog(None, self, name=dev.get("name") or "柜内布局",
                                points=points, dims=dims,
                                save_template=False, title=i18n.tr("手动绘制柜内布局图"),
-                               name_label="零部件名称")
+                               name_label="零部件名称", outline_target="3d")
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         pts = [list(p) for p in dlg.result_points]
@@ -4611,15 +4781,16 @@ class DeviceLibraryDialog(QDialog):
             QMessageBox.warning(self, i18n.tr("导入 DXF"),
                                 i18n.tr("该 DXF 里没有可用的闭合轮廓。"))
             return
-        width, height, png = prepared
+        width, height, png, original = prepared
         depth = self.sp_layout_d.value() or max(5.0, min(width, height) * 0.2)
         self._store_layout(LAYOUT_SRC_DXF, os.path.basename(path), [],
-                           width, height, depth, layout_png=png)
+                           width, height, depth, layout_png=png, gallery_source=original)
 
     @staticmethod
     def _prepare_layout_dxf(path):
         from .hole_panel import dxf_to_holes
-        holes = dxf_to_holes(Path(path).read_text(encoding="utf-8", errors="ignore"))
+        original = Path(path).read_bytes()
+        holes = dxf_to_holes(original.decode("utf-8", errors="ignore"))
         polys = []
         for hole in holes:
             kind = hole.get("kind")
@@ -4642,8 +4813,8 @@ class DeviceLibraryDialog(QDialog):
         polys = [[(px - minx, py - miny) for px, py in poly] for poly in polys]
         width = max(xs) - minx
         height = max(ys) - miny
-        record_import(path, "柜内布局图 · 导入 DXF")
-        return width, height, DeviceLibraryDialog._layout_png_bytes(polys, width, height)
+        record_import_bytes(os.path.basename(path), original, "柜内布局图 · 导入 DXF")
+        return width, height, DeviceLibraryDialog._layout_png_bytes(polys, width, height), original
 
     def _import_layout_stp(self, path=None):
         """C2：导入 STP——先预览并选底面，再按其方向投影（尺寸不可修改）。"""
@@ -4710,7 +4881,8 @@ class DeviceLibraryDialog(QDialog):
                 return
             self._cache_layout_preview(key, *preview)
             if not self._store_layout(LAYOUT_SRC_STP, os.path.basename(path), [], width, height,
-                                      depth, mesh_bytes=mesh_bytes, layout_png=png, layout_image=image):
+                                      depth, mesh_bytes=mesh_bytes, layout_png=png, layout_image=image,
+                                      gallery_source=step_data):
                 return
             name = os.path.splitext(os.path.basename(path))[0] + ".stp"
             source = "柜内布局图 · 精简外形" if simplified else "柜内布局图 · 详细外形"

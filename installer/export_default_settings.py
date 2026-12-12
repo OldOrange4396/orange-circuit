@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.config_backup import _encode_value, settings_snapshot  # noqa: E402
+from app.theme import DEFAULT_THEME, THEME_KEY  # noqa: E402
 from PySide6.QtCore import QSettings  # noqa: E402
 
 
@@ -36,6 +37,8 @@ def main() -> int:
     items = payload.setdefault("items", {})
     for key in EXCLUDED_KEYS:
         items.pop(key, None)
+    # Fresh installs use the release theme regardless of the build user's choice.
+    items[THEME_KEY] = _encode_value(DEFAULT_THEME)
     payload["version"] = 2
 
     stores = {}

@@ -37,7 +37,7 @@ from .export_target import check_export_target, export_error_message
 from .layout_state import remember_splitter
 from .harness_graphics import HarnessGraphics, SHAPE_MODES
 from .image_asset_library import IMAGE_ASSET_MIME, ImageAssetLibrary
-from .branch_tree import iter_tree_items, refresh_status_red
+from .branch_tree import SIDEBAR_INDENT, iter_tree_items, refresh_status_red
 from . import drawing_icons, drawing_languages
 from . import canvas_background, category_icons, harness_config, theme, work_timer
 from . import i18n
@@ -602,6 +602,7 @@ class _HarnessTree(QTreeWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setHeaderHidden(True)
+        self.setIndentation(SIDEBAR_INDENT)
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1776,7 +1777,8 @@ class _CardTable(_DragBlock):
     def _elide_title(self):
         """标题过长时中间省略，完整文本进 tooltip。"""
         fm = self.title_label.fontMetrics()
-        title = drawing_languages.display(self.parentWidget(), "harness", self._title)
+        title = drawing_languages.display(self.parentWidget(), "harness", self._title,
+                                          connector_title=True)
         self.title_label.setText(
             fm.elidedText(title, Qt.TextElideMode.ElideMiddle,
                           max(10, self.title_label.width())))
@@ -9080,7 +9082,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self._drawing_asset_buttons = {}
         for kind, title in (("rect", "矩形"), ("ellipse", "椭圆"), ("arrow", "箭头")):
             button = QToolButton()
-            button.setIcon(drawing_icons.mode_icon(kind))
+            button.setIcon(drawing_icons.mode_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE))
             button.setToolTip(i18n.tr(title))
             button.setAccessibleName(i18n.tr(title))
             button.setCheckable(True)
@@ -9114,7 +9116,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 ("hdist", "水平均分：固定两端表格，按横向位置等距排列"),
                 ("vdist", "垂直均分：固定两端表格，按纵向位置等距排列")):
             button = QToolButton()
-            button.setIcon(drawing_icons.align_icon(kind))
+            button.setIcon(drawing_icons.align_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE))
             button.setToolTip(i18n.tr(tip))
             button.setEnabled(False)
             button.clicked.connect(lambda _checked=False, k=kind: self._arrange_tables(k))
@@ -9134,7 +9136,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.sp_frame_w.setKeyboardTracking(False)
         self.sp_frame_w.setSingleStep(10)
         self.sp_frame_w.setSuffix(" mm")
-        self.sp_frame_w.setFixedWidth(82)
+        self.sp_frame_w.setMinimumWidth(112)
         self.sp_frame_w.setToolTip("当前线束图纸宽度：修改后立即生效，并按每张图纸分别保存")
         self.sp_frame_h = QDoubleSpinBox()
         self.sp_frame_h.setRange(50.0, FRAME_MAX / harness_config.PX_PER_MM)
@@ -9142,7 +9144,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.sp_frame_h.setKeyboardTracking(False)
         self.sp_frame_h.setSingleStep(10)
         self.sp_frame_h.setSuffix(" mm")
-        self.sp_frame_h.setFixedWidth(82)
+        self.sp_frame_h.setMinimumWidth(112)
         self.sp_frame_h.setToolTip("当前线束图纸高度：修改后立即生效，并按每张图纸分别保存")
         drawing_bar.addWidget(self.sp_frame_w)
         drawing_bar.addWidget(QLabel("×"))
@@ -9278,22 +9280,25 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         parts = QWidget()
         parts_layout = QVBoxLayout(parts)
         parts_layout.setContentsMargins(0, 0, 0, 0)
+        parts_layout.setSpacing(2)
         self.tree = _HarnessTree(parts)
         part_tools = QGridLayout()
-        part_tools.setSpacing(4)
+        part_tools.setSpacing(2)
         part_tools.setColumnStretch(0, 1)
         self.connector_search = QLineEdit(parts)
+        self.connector_search.setProperty("compactSidebar", True)
         self.connector_search.setPlaceholderText(i18n.tr("搜索元件、型号或备注"))
         self.connector_search.setClearButtonEnabled(True)
         self.connector_search.textChanged.connect(self.tree.filter_parts)
         part_tools.addWidget(self.connector_search, 0, 0)
         self._parts_browse_buttons = {}
         for column, (kind, tip, slot) in enumerate((
-                ("tree_expand", "展开全部元件", self.tree.expandAll),
-                ("tree_collapse", "折叠元件列表", self.tree.collapseAll)), start=1):
+                ("sidebar_expand", "展开全部元件", self.tree.expandAll),
+                ("sidebar_collapse", "折叠元件列表", self.tree.collapseAll)), start=1):
             button = QToolButton(parts)
             button.setAutoRaise(True)
-            button.setIconSize(QSize(20, 20))
+            button.setIconSize(QSize(16, 16))
+            button.setFixedSize(23, 23)
             button.setIcon(drawing_icons.tool_icon(kind))
             button.setToolTip(i18n.tr(tip))
             button.setAccessibleName(i18n.tr(tip))
@@ -9302,11 +9307,12 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             self._parts_browse_buttons[kind] = button
         parts_layout.addLayout(part_tools)
         self.connector_placement_filter = QComboBox(parts)
+        self.connector_placement_filter.setProperty("compactSidebar", True)
         self.connector_placement_filter.addItem(i18n.tr("全部元件"), False)
         self.connector_placement_filter.addItem(i18n.tr("未放置"), True)
         self.connector_placement_filter.currentIndexChanged.connect(
             lambda _: self.tree.set_unplaced_only(bool(self.connector_placement_filter.currentData())))
-        part_tools.addWidget(self.connector_placement_filter, 1, 0)
+        part_tools.addWidget(self.connector_placement_filter, 1, 0, 1, 3)
         # 双击左侧插头：定位到它所在的线束图纸并选中高亮（必要时跨图切换）
         self.tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
         parts_layout.addWidget(self.tree, 1)
@@ -11070,6 +11076,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         if not no_cabinet:
             for cab in self.db.list_cabinets():
                 root = QTreeWidgetItem(self.tree, [cab["name"]])
+                root.setFont(0, theme.cabinet_name_font())
                 root.setData(0, self.tree.KEY_ROLE, f"cabinet:{cab['id']}")
                 category_icons.set_item_icon(root, folder="cabinet")
                 plugs = QTreeWidgetItem(root, [i18n.tr("柜子插头")])
@@ -12428,9 +12435,9 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.btn_draw.setIcon(self._cable_icon())
         self.btn_polyline.setIcon(self._cable_icon(continuous=True))
         for kind, button in self._table_arrange_buttons.items():
-            button.setIcon(drawing_icons.align_icon(kind))
+            button.setIcon(drawing_icons.align_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE))
         for kind, button in self._shape_buttons.items():
-            button.setIcon(drawing_icons.mode_icon(kind))
+            button.setIcon(drawing_icons.mode_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE))
         for button, kind in self._asset_icon_buttons:
             button.setIcon(self._asset_icon(kind))
         for kind, button in self._drawing_asset_buttons.items():
@@ -12455,116 +12462,14 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.canvas.update()
         self.view.viewport().update()
 
+    def _asset_icon(self, kind):
+        return drawing_icons.tool_icon(kind, stroke_width=theme.SECONDARY_TOOL_STROKE)
+
     def _tool_icon(self, kind):
-        """按原理图同尺寸生成线束操作图标。"""
-        if kind == "settings":
-            return drawing_icons.settings_icon()
-        pm = theme.icon_pixmap(20)
-        p = QPainter(pm)
-        p.scale(20.0 / 24.0, 20.0 / 24.0)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        col = theme.tool_icon_color()
-        pen = QPen(QColor(col), 1.8)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        if kind == "select":
-            path = QPainterPath(QPointF(7.0, 4.0))
-            path.lineTo(7.0, 19.0)
-            path.lineTo(11.0, 15.0)
-            path.lineTo(14.0, 21.0)
-            path.lineTo(16.5, 19.5)
-            path.lineTo(13.5, 14.0)
-            path.lineTo(18.0, 13.5)
-            path.closeSubpath()
-            p.setBrush(QColor(col))
-            p.drawPath(path)
-        elif kind == "ortho":
-            # 23：正交模式图标 = 正相交的“十”字（横竖两条线）
-            p.drawLine(QPointF(5, 12), QPointF(19, 12))
-            p.drawLine(QPointF(12, 5), QPointF(12, 19))
-        elif kind == "note":
-            p.drawRoundedRect(QRectF(3, 4, 18, 13), 3, 3)
-            p.drawLine(QPointF(7, 17), QPointF(7, 21))
-            p.drawLine(QPointF(7, 21), QPointF(12, 17))
-            p.drawText(QRectF(3, 4, 18, 13), Qt.AlignmentFlag.AlignCenter, "A")
-        elif kind == "conn_note":
-            # 连接点 + 标注：实心点 + 右上角文字气泡
-            p.setBrush(QColor(col))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(QPointF(7.0, 17.0), 3.0, 3.0)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(11, 3, 11, 9), 2, 2)
-            p.drawText(QRectF(11, 3, 11, 9), Qt.AlignmentFlag.AlignCenter, "A")
-        elif kind == "split":
-            # 29：与原理图「中断点」图标一致——一条横线 + 线中点一个叉（×）
-            ip = QPen(QColor(col), 2.0)
-            ip.setCapStyle(Qt.PenCapStyle.RoundCap)
-            ip.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(ip)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawLine(QPointF(3.4, 12.0), QPointF(20.6, 12.0))
-            p.drawLine(QPointF(8.4, 8.4), QPointF(15.6, 15.6))
-            p.drawLine(QPointF(15.6, 8.4), QPointF(8.4, 15.6))
-        elif kind == "merge":
-            # 29：与原理图「粘合线束」图标一致——一条横线 + 线中点一个实心圆点
-            ip = QPen(QColor(col), 2.0)
-            ip.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(ip)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawLine(QPointF(3.0, 12.0), QPointF(21.0, 12.0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(col))
-            p.drawEllipse(QPointF(12.0, 12.0), 3.6, 3.6)
-        elif kind == "text":
-            # 29：图纸文字工具 —— 一个大的「A」
-            tf = QFont("Microsoft YaHei")
-            tf.setPointSizeF(13.0)
-            tf.setBold(True)
-            p.setFont(tf)
-            p.drawText(QRectF(0, 1, 24, 22), Qt.AlignmentFlag.AlignCenter, "A")
-        elif kind == "delete":
-            p.drawLine(QPointF(5, 7), QPointF(19, 7))
-            p.drawRect(QRectF(7, 7, 10, 13))
-            p.drawLine(QPointF(9, 4), QPointF(15, 4))
-            p.drawLine(QPointF(10, 10), QPointF(10, 17))
-            p.drawLine(QPointF(14, 10), QPointF(14, 17))
-        elif kind == "fit":
-            for x1, y1, x2, y2 in ((3, 3, 8, 3), (3, 3, 3, 8),
-                                   (21, 3, 16, 3), (21, 3, 21, 8),
-                                   (3, 21, 8, 21), (3, 21, 3, 16),
-                                   (21, 21, 16, 21), (21, 21, 21, 16)):
-                p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-            p.drawRect(QRectF(8, 8, 8, 8))
-        p.end()
-        return theme.toolbar_icon(pm)
+        return drawing_icons.harness_icon(kind)
 
     def _cable_icon(self, *, continuous=False):
-        """电缆绘制图标：折线和端点。"""
-        pm = theme.icon_pixmap(20)
-        p = QPainter(pm)
-        p.scale(20.0 / 24.0, 20.0 / 24.0)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cable_col = theme.wire_tool_color()
-        pen = QPen(QColor(cable_col), 2.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        path = QPainterPath(QPointF(4.0, 18.0))
-        path.lineTo(9.0, 18.0 if continuous else 7.0)
-        path.lineTo(15.0, 5.0 if continuous else 17.0)
-        path.lineTo(20.0, 5.0)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(cable_col))
-        for pt in (QPointF(4.0, 18.0), QPointF(20.0, 5.0)):
-            p.drawEllipse(pt, 2.2, 2.2)
-        p.end()
-        return theme.toolbar_icon(pm)
-
+        return drawing_icons.harness_icon("polyline" if continuous else "cable")
 
     def _harness_using_connector(self, part_id, connector_id):
         """同一插头只允许出现在一张线束图里：返回已使用它的图名（无则 None）。"""

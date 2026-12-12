@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 
 from .device_dialog import (CategoryManagerDialog, NewDeviceDialog, _delete_category,
                             _prompt_new_subcategory, _rename_category, device_type_catalog,
-                            fill_device_tree)
-from .branch_tree import BranchTree, iter_tree_items
+                            fill_device_tree, make_device_usage_filter, mark_synced_conflicts)
+from .branch_tree import SIDEBAR_INDENT, BranchTree, iter_tree_items
 from .layout_state import remember_splitter
+from .project_device_sync import confirm_called_device_sync, make_device_library_pages
 from . import category_icons, category_presentation, drawing_icons, i18n
 
 
@@ -89,6 +90,7 @@ class LibraryPanel(QWidget):
     edit_requested = Signal(int)     # 双击/新建后：打开设备库配置
     open_library_requested = Signal(str)
     library_changed = Signal()       # 设备库内容变化（新增/复制/删除）
+    called_devices_synced = Signal()
 
     def __init__(self, db, scene, parent=None):
         super().__init__(parent)
@@ -98,20 +100,25 @@ class LibraryPanel(QWidget):
         self._browse_expanded = None
         self._tools = {}
         v = QVBoxLayout(self)
-        v.setContentsMargins(4, 4, 4, 4)
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
+        v.setContentsMargins(4, 3, 4, 4)
+        v.setSpacing(2)
+        heading = QWidget()
+        heading.setObjectName("deviceLibraryHeading")
+        top = QHBoxLayout(heading)
+        top.setContentsMargins(5, 0, 2, 0)
+        top.setSpacing(2)
         lbl_lib = QLabel(i18n.tr("设备库"))
-        lbl_lib.setStyleSheet("font-weight:600;")
+        lbl_lib.setProperty("sidebarHeading", True)
         top.addWidget(lbl_lib)
         top.addStretch(1)
         for kind, tip, slot in (
-                ("tree_expand", "展开全部设备分类", lambda: self._active_tree().expandAll()),
-                ("tree_collapse", "折叠全部设备分类", lambda: self._active_tree().collapseAll()),
+                ("sidebar_expand", "展开全部设备分类", lambda: self._expand_library_trees(True)),
+                ("sidebar_collapse", "折叠全部设备分类", lambda: self._expand_library_trees(False)),
                 ("fit", "显示或隐藏图纸缩略图", self._toggle_thumbnail)):
             button = QToolButton()
             button.setAutoRaise(True)
-            button.setIconSize(QSize(20, 20) if kind.startswith("tree_") else QSize(16, 16))
+            button.setIconSize(QSize(16, 16))
+            button.setFixedSize(23, 23)
             button.setToolTip(i18n.tr(tip))
             button.setAccessibleName(i18n.tr(tip))
             button.clicked.connect(slot)
@@ -119,21 +126,31 @@ class LibraryPanel(QWidget):
             top.addWidget(button)
         self._tools["fit"].setCheckable(True)
         self.refresh_icons()
-        v.addLayout(top)
+        v.addWidget(heading)
         self.search = QLineEdit()
+        self.search.setProperty("compactSidebar", True)
         self.search.setPlaceholderText(i18n.tr("搜索名称、型号或类型"))
         self.search.setClearButtonEnabled(True)
         self.category_filter = QComboBox()
+        self.category_filter.setProperty("compactSidebar", True)
         self.category_filter.setAccessibleName(i18n.tr("设备类型筛选"))
         self.category_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.category_filter.setMinimumContentsLength(5)
+        self.usage_filter = make_device_usage_filter()
+        self.usage_filter.setProperty("compactSidebar", True)
+        self._filtered_used_device_ids = set()
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("deviceLibrarySidebar")
+        self.tabs.setProperty("compactSidebar", True)
+        self.tabs.tabBar().setDrawBase(False)
         self.tabs.tabBar().setExpanding(False)
         self.tabs.tabBar().setUsesScrollButtons(True)
         self.trees = {}
-        for scope, label in (("global", "通用设备库"), ("project", "项目设备库")):
+        for scope in ("global", "project", "called"):
             tree = BranchTree()
             tree.setHeaderHidden(True)
+            tree.use_sidebar_style(compact_device_leaves=True)
+            tree.setIndentation(SIDEBAR_INDENT)
             tree.setUniformRowHeights(True)
             # 支持按住 Ctrl / Shift 多选，便于一次删除多个设备
             tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -142,9 +159,12 @@ class LibraryPanel(QWidget):
             tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             tree.customContextMenuRequested.connect(
                 lambda pos, t=tree, s=scope: self._tree_menu(pos, t, s))
-            self.tabs.addTab(tree, i18n.tr(label))
             self.trees[scope] = tree
         self.labels = {"global": "通用设备库", "project": "项目设备库"}
+        self.scope_pages, self.called_panel = make_device_library_pages(
+            self.trees, self._sync_called_devices, "ui/library_project_called_split")
+        for scope, page in self.scope_pages.items():
+            self.tabs.addTab(page, i18n.tr(self.labels[scope]))
         self.thumbnail = _DrawingThumbnail(scene, self)
         self.preview_split = QSplitter(Qt.Orientation.Vertical, self)
         self.preview_split.setProperty("schematicGrip", True)
@@ -159,6 +179,7 @@ class LibraryPanel(QWidget):
         filters.addWidget(self.search, 1)
         filters.addWidget(self.category_filter)
         v.addLayout(filters)
+        v.addWidget(self.usage_filter)
         v.addWidget(self.preview_split, 1)
         self.restore_view_settings()
 
@@ -168,10 +189,13 @@ class LibraryPanel(QWidget):
         self._filter_timer.timeout.connect(self._apply_filters)
         self.search.textChanged.connect(lambda *_: self._filter_timer.start())
         self.category_filter.currentIndexChanged.connect(self._apply_filters)
+        self.usage_filter.currentIndexChanged.connect(self._apply_filters)
         self.tabs.currentChanged.connect(self._on_scope_changed)
         self.refresh()
 
     def refresh_icons(self):
+        if hasattr(self, "called_panel"):
+            self.called_panel.refresh_icon()
         for kind, button in self._tools.items():
             button.setIcon(drawing_icons.tool_icon(kind))
         self._refresh_category_icons()
@@ -201,20 +225,33 @@ class LibraryPanel(QWidget):
         self._browse_expanded = None
         self.refresh()
 
-    def _active_tree(self):
-        tree = self.tabs.currentWidget()
-        return tree if isinstance(tree, QTreeWidget) else self.trees["project"]
+    def _expand_library_trees(self, expand):
+        scopes = ("global",) if self.tabs.currentWidget() is self.scope_pages["global"] else ("project", "called")
+        for scope in scopes:
+            tree = self.trees[scope]
+            (tree.expandAll if expand else tree.collapseAll)()
+
+    def _sync_called_devices(self):
+        if confirm_called_device_sync(self, self.db):
+            self.called_devices_synced.emit()
 
     def refresh(self):
         self._devices = self.db.list_devices(summary=True)
+        self._synced_conflicts = self.db.synced_conflict_ids()
+        self._called_ids = self.db.called_device_ids()
         self._catalog = device_type_catalog(self.db)
         self._categories = {key: label for key, (label, _paths) in self._catalog.items()}
         self._on_scope_changed()
 
+    def refresh_project_usage(self):
+        if (self.usage_filter.currentData() is not None
+                and self.db.used_project_device_ids() != self._filtered_used_device_ids):
+            self._apply_filters()
+
     def _on_scope_changed(self, *_):
         category = self.category_filter.currentData()
         categories = self._categories
-        if self._active_tree() is self.trees["project"]:
+        if self.tabs.currentWidget() is self.scope_pages["project"]:
             project_types = {device["category"] for device in self._devices
                              if device.get("scope", "project") == "project"}
             categories = {key: label for key, label in categories.items() if key in project_types}
@@ -237,7 +274,10 @@ class LibraryPanel(QWidget):
         self._filter_timer.stop()
         keywords = self.search.text().casefold().split()
         category = self.category_filter.currentData()
-        filtering = bool(keywords or category)
+        usage = self.usage_filter.currentData()
+        filter_usage = usage is not None
+        self._filtered_used_device_ids = self.db.used_project_device_ids() if filter_usage else set()
+        filtering = bool(keywords or category or filter_usage)
         expanded = {scope: {key for item, key in self._category_items(tree) if item.isExpanded()}
                     for scope, tree in self.trees.items()}
         if self._browse_expanded is None and filtering:
@@ -248,6 +288,8 @@ class LibraryPanel(QWidget):
         catalog = {key: entry for key, entry in self._catalog.items()
                    if not keywords and (not category or category == key)}
         for device in self._devices:
+            if filter_usage and (device["id"] in self._filtered_used_device_ids) != usage:
+                continue
             key = device["category"]
             if category and category != key:
                 continue
@@ -262,20 +304,28 @@ class LibraryPanel(QWidget):
             if all(word in haystack for word in keywords):
                 devices.append(device)
         for scope, tree in self.trees.items():
-            scoped = [d for d in devices if d.get("scope", "project") == scope]
+            scoped = [d for d in devices if ("called" if d["id"] in self._called_ids
+                       else d.get("scope", "project")) == scope]
             current = tree.currentItem()
             cur = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
-            fill_device_tree(tree, scoped, cur, scope=scope, expand=bool(keywords), catalog=catalog)
+            fill_device_tree(tree, scoped, cur, scope=scope,
+                             expand=bool(keywords), catalog=None if scope == "called" else catalog,
+                             hide_empty=filter_usage)
+            if scope == "global":
+                mark_synced_conflicts(tree, self._synced_conflicts)
             if not keywords:
                 for item, key in self._category_items(tree):
                     item.setExpanded(key in expanded[scope])
-            if filtering and not scoped and (scope == "project" or not catalog):
+            if filtering and not scoped and (filter_usage or scope == "project" or not catalog):
                 empty = QTreeWidgetItem([i18n.tr("没有匹配的设备")])
                 empty.setFlags(Qt.ItemFlag.NoItemFlags)
                 tree.addTopLevelItem(empty)
             # 页签显示“库名（设备数）”：模板走 trf，切换语言后重建即可双语来回
+            if scope == "called":
+                self.called_panel.set_sync_available(bool(self._called_ids))
+                continue
             self.tabs.setTabText(
-                self.tabs.indexOf(tree),
+                self.tabs.indexOf(self.scope_pages[scope]),
                 i18n.trf("{label}（{n}）", label=i18n.tr(self.labels[scope]),
                          n=len(scoped)))
 
@@ -285,6 +335,9 @@ class LibraryPanel(QWidget):
             self.edit_requested.emit(did)
 
     def _tree_menu(self, pos, tree, scope):
+        called_tree = scope == "called"
+        if called_tree:
+            scope = "project"
         item = tree.itemAt(pos)
         data = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         # 右键点在已多选的设备上时，按整个多选批量处理；否则只处理右键的那一台
@@ -294,6 +347,11 @@ class LibraryPanel(QWidget):
             [data] if isinstance(data, int) else [])
         menu = QMenu(self)
         act_open_library = menu.addAction(i18n.tr("打开设备库管理…"))
+        act_edit = None
+        if called_tree and isinstance(data, int):
+            edit_target = self.db.called_device_library_target(data)
+            act_edit = menu.addAction(i18n.tr("修改零部件…"))
+            act_edit.setEnabled(edit_target is not None)
         act_copy = act_del = act_copy_lib = None
         act_manage_types = None
         is_category = isinstance(data, dict) and data.get("type") == "category"
@@ -311,17 +369,23 @@ class LibraryPanel(QWidget):
             if not ready:
                 text = i18n.trf("复制到{lib}（目标库不可用）", lib=i18n.tr(other_label))
             act_copy_lib = menu.addAction(text)
-            act_copy_lib.setEnabled(ready)
+            called = self.db.called_device_ids() if other_scope == "global" else set()
+            requires_sync = bool(called.intersection(targets))
+            act_copy_lib.setEnabled(ready and not requires_sync)
+            if requires_sync:
+                act_copy_lib.setToolTip(i18n.tr("请在「通用库调用零部件」中使用同步按钮。"))
             if not ready:
                 act_copy_lib.setToolTip(i18n.tr("目标设备库不存在、未初始化或只读。"))
             act_del = menu.addAction(
                 i18n.trf("删除所选设备（{n} 个）", n=len(targets))
                 if len(targets) > 1 else i18n.tr("删除设备"))
+            act_del.setEnabled(not called_tree)
             menu.addSeparator()
         act_new = menu.addAction(i18n.tr("新建零部件") if is_category else
                                  i18n.trf("{lib}：新增设备…", lib=i18n.tr(lib_label)))
+        act_new.setEnabled(not called_tree)
         type_actions = {}
-        if is_category:
+        if is_category and not called_tree:
             category = data["category"]
             path = data.get("subcategory") or ""
             fixed = category_presentation.fixed_category(category, path)
@@ -345,7 +409,9 @@ class LibraryPanel(QWidget):
         chosen = menu.exec(tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen is act_open_library:
+        if chosen is act_edit:
+            self.edit_requested.emit(edit_target)
+        elif chosen is act_open_library:
             if isinstance(data, int):
                 self.edit_requested.emit(data)
             else:
@@ -420,6 +486,11 @@ class LibraryPanel(QWidget):
         ids = [d for d in (device_ids or []) if isinstance(d, int)]
         if not ids:
             return
+        try:
+            self.db.check_devices_deletable(ids)
+        except (ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, i18n.tr("删除设备"), str(exc))
+            return
         tip = (i18n.trf("确定要删除所选 {n} 个设备吗？此操作不可恢复。", n=len(ids))
                if len(ids) > 1 else i18n.tr("确定要删除该设备吗？此操作不可恢复。"))
         reply = QMessageBox.question(self, i18n.tr("删除设备"), tip,
@@ -428,8 +499,11 @@ class LibraryPanel(QWidget):
                                      QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
-        for did in ids:
-            self.db.delete_device(did)
+        try:
+            self.db.delete_devices(ids)
+        except (ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, i18n.tr("删除设备"), str(exc))
+            return
         self.refresh()
         self.library_changed.emit()
 
@@ -505,7 +579,7 @@ class LibraryPanel(QWidget):
         # 刷新并选中目标库的新项
         if stats["new_ids"]:
             with QSignalBlocker(self.tabs):
-                self.tabs.setCurrentWidget(self.trees[target_scope])
+                self.tabs.setCurrentWidget(self.scope_pages[target_scope])
         self.refresh()
         if stats["new_ids"]:
             self._select_device(target_scope, stats["new_ids"][-1])

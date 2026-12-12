@@ -3,6 +3,7 @@
 层次：设备库(纯设备) → 柜子(顶层组织，亦为可复用零部件) → 项目零部件(柜内/柜外) → 页面元素
 """
 import base64
+import hashlib
 import json
 import math
 import os
@@ -12,9 +13,23 @@ import sqlite3
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from . import category_presentation, i18n
+
+
+class _CalledDeviceSyncEntry(NamedTuple):
+    device_id: int
+    revision: str
+    project_name: str
+    new_name: str
+    target: int | None
+    part_number: str = ""
+
+    @property
+    def requires_confirmation(self):
+        return self.project_name != self.new_name
 
 
 def single_pin_instance(element):
@@ -229,6 +244,13 @@ CREATE TABLE IF NOT EXISTS settings(
 CREATE TABLE IF NOT EXISTS project_device_snapshots(
     device_id INTEGER PRIMARY KEY,
     data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_device_origins(
+    global_id INTEGER NOT NULL,
+    identity TEXT NOT NULL,
+    device_id INTEGER NOT NULL,
+    ids TEXT NOT NULL,
+    PRIMARY KEY(global_id, identity)
 );
 CREATE TABLE IF NOT EXISTS connectors(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -495,13 +517,22 @@ _ALL_CONNECTORS_SQL = ("(SELECT * FROM main.connectors "
                        "UNION ALL SELECT * FROM glib.connectors)")
 
 
-def global_library_path():
-    """通用设备库文件路径（源码运行：与程序同目录）。
+_RELEASE_LIBRARY_NAME = "通用设备库-发行版.ocdb"
 
-    PyInstaller 单文件打包后程序目录是临时解包目录，写进去的改动用完即丢，
-    因此打包运行时改用 exe 同目录的库文件；首次启动从内置副本复制一份过去。
-    若 exe 所在目录不可写，则退回内置副本（只读使用，改动不持久化）。
-    """
+
+def _release_library_path():
+    if not getattr(sys, "frozen", False) or os.environ.get("LAOJU_GLOBAL_LIB"):
+        return None
+    roots = (os.path.dirname(sys.executable), getattr(sys, "_MEIPASS", ""))
+    candidates = [os.path.join(roots[0], _RELEASE_LIBRARY_NAME)]
+    if roots[1]:
+        candidates.extend(os.path.join(roots[1], name)
+                          for name in (_RELEASE_LIBRARY_NAME, "通用设备库.ocdb"))
+    return next((path for path in candidates if os.path.isfile(path)), None)
+
+
+def global_library_path():
+    """Keep the writable device library beside the executable or source tree."""
     name = "通用设备库.ocdb"
     override = os.environ.get("LAOJU_GLOBAL_LIB")
     if override:
@@ -510,13 +541,6 @@ def global_library_path():
     if getattr(sys, "frozen", False):
         base = os.path.dirname(os.path.abspath(sys.executable))
         target = os.path.join(base, name)
-        if not os.path.exists(target):
-            bundled = os.path.join(getattr(sys, "_MEIPASS", root), name)
-            if os.path.isfile(bundled):
-                try:
-                    shutil.copyfile(bundled, target)
-                except OSError:
-                    return bundled
         return target
     return os.path.join(root, name)
 
@@ -651,11 +675,14 @@ class Database:
 
     def __init__(self, path=None):
         self.path = path
+        self._locked_called_devices = set()
         self.conn = sqlite3.connect(path or ":memory:")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self._ensure_columns()
         self._attach_global()
+        self.conn.create_function("called_device_locked", 1, self.called_device_is_read_only)
+        self.snapshot_project_devices(only_missing=True)
         self._restore_project_devices()
         self._load_custom_categories()
         self._migrate_cabinets()
@@ -664,6 +691,9 @@ class Database:
         # 注：零部件必须归属真实柜子记录；旧工程遗留的无归属零部件在此归档
         self.migrate_orphan_parts()
         self.snapshot_project_devices(only_missing=True)
+        self._restore_project_devices()
+        self._identify_legacy_called_devices()
+        self._initialize_called_device_access()
 
     # ---------- 设备类型（含用户自定义） ----------
     CUSTOM_CATEGORY_KEY = "categories/custom"
@@ -1097,11 +1127,26 @@ class Database:
             filename TEXT NOT NULL,
             data BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS glib.project_device_sync(
+            project_key TEXT NOT NULL,
+            device_id INTEGER NOT NULL,
+            global_id INTEGER NOT NULL,
+            revision TEXT NOT NULL,
+            project_name TEXT,
+            PRIMARY KEY(project_key, device_id)
+        );
+        CREATE TABLE IF NOT EXISTS glib.device_sync_conflicts(
+            device_id INTEGER PRIMARY KEY,
+            original_name TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS glib.settings(
             key TEXT PRIMARY KEY,
             value TEXT
         );
         """)
+        if "project_name" not in {r["name"] for r in self.conn.execute(
+                "PRAGMA glib.table_info(project_device_sync)")}:
+            self.conn.execute("ALTER TABLE glib.project_device_sync ADD COLUMN project_name TEXT")
         # 旧通用库迁移：connectors 增加线束端型号列、插头序号列
         gcols = [r["name"] for r in self.conn.execute("PRAGMA glib.table_info(connectors)")]
         if "model_wire" not in gcols:
@@ -1142,7 +1187,10 @@ class Database:
                 "INSERT OR IGNORE INTO glib.sqlite_sequence(name, seq) VALUES(?, ?)",
                 (tbl, _GLOBAL_BASE - 1))
         self.conn.commit()
-        if first:
+        release_library = _release_library_path()
+        if release_library and os.path.abspath(release_library) != os.path.abspath(gpath):
+            self._merge_release_library(release_library)
+        elif first and not release_library:
             try:
                 self.seed_sample_devices(scope="global")
             except Exception:
@@ -1304,6 +1352,7 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.path = path
         self._attach_global()   # 重连后重新挂载通用设备库
+        self._initialize_called_device_access()
 
     def _project_device_ids(self):
         queries = ["SELECT device_id FROM project_parts"]
@@ -1312,30 +1361,51 @@ class Database:
         return {row[0] for row in self.conn.execute(" UNION ".join(queries))
                 if self._is_global(row[0])}
 
-    def _global_device_rows(self, device_id, with_assets):
-        device = self.conn.execute("SELECT * FROM glib.devices WHERE id=?",
+    def used_project_device_ids(self):
+        """Return device IDs used by this project, including linked General Library entries."""
+        queries = [
+            "SELECT device_id FROM main.project_parts",
+            f"SELECT c.device_id FROM main.project_parts p JOIN {_ALL_CONNECTORS_SQL} c "
+            "ON c.id=p.connector_id",
+        ]
+        layout = self._columns("cabinet_layout_items")
+        if layout:
+            queries.append("SELECT device_id FROM main.cabinet_layout_items")
+        for table, columns in (("cabinet_holes", self._columns("cabinet_holes")),
+                               ("cabinet_layout_items", layout)):
+            if "part_id" in columns:
+                queries.append(
+                    f"SELECT c.device_id FROM main.{table} t JOIN {_ALL_CONNECTORS_SQL} c "
+                    "ON c.id=-t.part_id WHERE t.part_id<0")
+        used = " UNION ".join(queries)
+        key = self.get_setting(self.CALLED_PROJECT_KEY)
+        return {row[0] for row in self.conn.execute(
+            f"WITH used(device_id) AS ({used}) SELECT device_id FROM used WHERE device_id>0 "
+            "UNION SELECT s.global_id FROM used "
+            "JOIN glib.project_device_sync s ON s.device_id=used.device_id AND s.project_key=? "
+            "JOIN glib.devices d ON d.id=s.global_id", (key,))}
+
+    def _device_library_rows(self, device_id, schema):
+        device = self.conn.execute(f"SELECT * FROM {schema}.devices WHERE id=?",
                                    (device_id,)).fetchone()
         if device is None:
             return None
         args = (device_id,)
-        connector_columns = "*" if with_assets else "id, device_id, plug_no, model"
         connectors = self.conn.execute(
-            f"SELECT {connector_columns} FROM glib.connectors WHERE device_id=? ORDER BY id",
+            f"SELECT * FROM {schema}.connectors WHERE device_id=? ORDER BY id",
             args)
         pins = self.conn.execute(
-            "SELECT * FROM glib.pins WHERE connector_id IN "
-            "(SELECT id FROM glib.connectors WHERE device_id=?) ORDER BY id", args)
-        rows = {"devices": [dict(device)], "connectors": list(map(dict, connectors)),
-                "pins": list(map(dict, pins))}
-        if with_assets:
-            rows["attachments"] = list(map(dict, self.conn.execute(
-                "SELECT * FROM glib.attachments WHERE device_id=? ORDER BY id", args)))
-        return rows
+            f"SELECT * FROM {schema}.pins WHERE connector_id IN "
+            f"(SELECT id FROM {schema}.connectors WHERE device_id=?) ORDER BY id", args)
+        attachments = self.conn.execute(
+            f"SELECT * FROM {schema}.attachments WHERE device_id=? ORDER BY id", args)
+        return {"devices": [dict(device)], "connectors": list(map(dict, connectors)),
+                "pins": list(map(dict, pins)), "attachments": list(map(dict, attachments))}
 
     def _snapshot_project_device(self, device_id):
         if not self._is_global(device_id):
             return
-        rows = self._global_device_rows(device_id, with_assets=True)
+        rows = self._device_library_rows(device_id, "glib")
         if rows is None:
             return
         category = rows["devices"][0]["category"]
@@ -1360,6 +1430,8 @@ class Database:
             ids.difference_update(row[0] for row in self.conn.execute(
                 "SELECT device_id FROM project_device_snapshots"))
         with self.conn:
+            if not only_missing:
+                self._refresh_called_device_names()
             for device_id in sorted(ids):
                 self._snapshot_project_device(device_id)
 
@@ -1369,24 +1441,9 @@ class Database:
                 (device_id,)).fetchone():
             self._snapshot_project_device(device_id)
 
-    @staticmethod
-    def _same_device_binding(saved, current):
-        if current is None:
-            return False
-        old, new = saved["devices"][0], current["devices"][0]
-        if any(old.get(k) != new.get(k) for k in ("name", "part_number", "category")):
-            return False
-        for table, fields in (("connectors", ("id", "plug_no", "model")),
-                              ("pins", ("id", "connector_id", "number"))):
-            old_keys = {tuple(row[k] for k in fields) for row in saved[table]}
-            new_keys = {tuple(row[k] for k in fields) for row in current[table]}
-            if not old_keys <= new_keys:
-                return False
-        return True
-
-    def _insert_snapshot_rows(self, table, rows, parent_ids=None):
+    def _insert_snapshot_rows(self, table, rows, parent_ids=None, *, schema="main", connectors=None):
         new_ids = {}
-        columns = self._columns(table)
+        columns = {r["name"] for r in self.conn.execute(f"PRAGMA {schema}.table_info({table})")}
         for saved in rows:
             row = {key: (base64.b64decode(value["base64"])
                          if isinstance(value, dict) else value)
@@ -1394,8 +1451,10 @@ class Database:
             if parent_ids:
                 field, mapping = parent_ids
                 row[field] = mapping[row[field]]
+            if table == "attachments" and connectors is not None:
+                row["filename"] = self._remap_gallery_filename(row["filename"], connectors)
             cur = self.conn.execute(
-                f"INSERT INTO main.{table}({', '.join(row)}) "
+                f"INSERT INTO {schema}.{table}({', '.join(row)}) "
                 f"VALUES({', '.join('?' for _ in row)})", tuple(row.values()))
             new_ids[saved["id"]] = cur.lastrowid
         return new_ids
@@ -1450,7 +1509,7 @@ class Database:
                         and isinstance(item, dict):
                     table = "pins" if key == "pin_symbols" else "connectors"
                     item = {remap_id(k, table): visit(v) for k, v in item.items()}
-                elif key == "pin_remarks" and isinstance(item, dict):
+                elif key in ("pin_remarks", "schematic_remarks") and isinstance(item, dict):
                     updated = {}
                     for k, remark in item.items():
                         connector, sep, pin = k.partition(":")
@@ -1479,12 +1538,531 @@ class Database:
             point.update(pin_id=pin_id, label=label)
         return symbol
 
+    def _embed_device_rows(self, rows, *, library_key=None):
+        device = rows["devices"][0]
+        global_id = device["id"]
+        identity = self._called_origin_identity(device, library_key)
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        previous = self.conn.execute(
+            "SELECT o.ids, o.device_id, d.name FROM project_device_origins o "
+            "JOIN devices d ON d.id=o.device_id "
+            "WHERE o.global_id=? AND o.identity=?", (global_id, identity)).fetchone()
+        if previous and (not library_key or (previous["name"] == device["name"]
+                and self.called_device_library_target(previous["device_id"]) in (None, global_id))):
+            return {table: {int(old): new for old, new in values.items()}
+                    for table, values in json.loads(previous["ids"]).items()}
+        ids = self._find_existing_project_device(rows)
+        if ids is None:
+            devices = self._insert_snapshot_rows("devices", rows["devices"])
+            connectors = self._insert_snapshot_rows(
+                "connectors", rows["connectors"], ("device_id", devices))
+            pins = self._insert_snapshot_rows("pins", rows["pins"], ("connector_id", connectors))
+            attachments = self._insert_snapshot_rows(
+                "attachments", rows["attachments"], ("device_id", devices), connectors=connectors)
+            ids = dict(devices=devices, connectors=connectors, pins=pins, attachments=attachments)
+            self._restore_device_json_refs(ids, definitions_only=True)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO project_device_origins(global_id, identity, device_id, ids) "
+            "VALUES(?,?,?,?)", (global_id, identity, ids["devices"][global_id], json.dumps(ids)))
+        if rows.get("category_label"):
+            categories = self._read_custom_categories()
+            if device["category"] not in categories:
+                categories[device["category"]] = rows["category_label"]
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
+                    (self.CUSTOM_CATEGORY_KEY, json.dumps(categories, ensure_ascii=False)))
+        return ids
+
+    def _find_existing_project_device(self, rows, schema="main"):
+        """Compare complete device definitions after normalizing library-specific IDs."""
+        source = rows["devices"][0]
+        candidates = self.conn.execute(
+            f"SELECT id FROM {schema}.devices WHERE name=? AND category=? "
+            "AND part_number=? ORDER BY id", (source["name"], source["category"], source["part_number"]))
+        for candidate in candidates:
+            current = self._device_library_rows(candidate["id"], schema)
+            if any(len(rows[table]) != len(current[table]) for table in _GLOBAL_SEQ_TABLES):
+                continue
+            ids = {table: {old["id"]: new["id"] for old, new in zip(rows[table], current[table])}
+                   for table in _GLOBAL_SEQ_TABLES}
+            def matches(old, new):
+                for field, value in old.items():
+                    if field == "id" or field not in new:
+                        continue
+                    if isinstance(value, dict):
+                        value = base64.b64decode(value["base64"])
+                    actual = new[field]
+                    if field in ("symbol", "connector_symbols") and value != actual:
+                        try:
+                            decoded = {field: json.loads(value or "null")}
+                            value = self._remap_snapshot_refs(decoded, ids)[field]
+                            actual = json.loads(actual or "null")
+                        except (TypeError, ValueError):
+                            return False
+                    elif field == "filename":
+                        value = self._remap_gallery_filename(value, ids["connectors"])
+                    elif field == "device_id":
+                        value = ids["devices"].get(value, value)
+                    elif field == "connector_id":
+                        value = ids["connectors"].get(value, value)
+                    if value != actual:
+                        return False
+                return True
+
+            if all(matches(old, new) for table in _GLOBAL_SEQ_TABLES
+                   for old, new in zip(rows[table], current[table])):
+                return ids
+        return None
+
+    def project_device_reference(self, **fields):
+        """Resolve a selected library device to its persistent project copy."""
+        device_id = fields.get("device_id")
+        if not self._is_global(device_id):
+            return fields
+        rows = self._device_library_rows(device_id, "glib")
+        if rows is None:
+            raise ValueError(i18n.tr("源设备不存在，可能已被删除。"))
+        rows["category_label"] = self._read_global_custom_categories().get(rows["devices"][0]["category"])
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        self._refresh_called_device_names(device_id)
+        ids = self._embed_device_rows(rows, library_key=self._called_library_key())
+        local_id = ids["devices"][device_id]
+        if self.library_ready("global") and not self._called_device_receipt(local_id):
+            local = self._device_library_rows(local_id, "main")
+            match = self._find_existing_project_device(local, "glib")
+            if match:
+                self._accept_called_device(local_id, match["devices"][local_id], local)
+                self._locked_called_devices.discard(local_id)
+        return self._remap_snapshot_refs(fields, ids)
+
+    GALLERY_LAYOUT_PREFIX = "__device_gallery_layout__"
+    GALLERY_CONNECTOR_PREFIX = "__device_gallery_connector__"
+    CALLED_PROJECT_KEY = "library/called_project_key"
+
+    @classmethod
+    def _remap_gallery_filename(cls, name, connectors):
+        if name.startswith(cls.GALLERY_CONNECTOR_PREFIX):
+            connector, sep, filename = name[len(cls.GALLERY_CONNECTOR_PREFIX):].partition("__")
+            if sep and connector.isdecimal() and int(connector) in connectors:
+                return f"{cls.GALLERY_CONNECTOR_PREFIX}{connectors[int(connector)]}__{filename}"
+        return name
+
+    def _called_library_key(self):
+        key = "library/installation_key"
+        row = self.conn.execute("SELECT value FROM glib.settings WHERE key=?", (key,)).fetchone()
+        if row:
+            return row["value"]
+        if not self.library_ready("global"):
+            return "readonly:" + hashlib.sha256(os.fsencode(global_library_path())).hexdigest()
+        value = uuid4().hex
+        self.conn.execute("INSERT INTO glib.settings(key,value) VALUES(?,?)", (key, value))
+        return value
+
+    @staticmethod
+    def _called_origin_identity(device, library_key):
+        fields = [device.get(key) for key in ("category", "name", "part_number")]
+        return json.dumps([library_key, *fields] if library_key else fields)
+
+    def _identify_legacy_called_devices(self):
+        """Recover provenance for referenced older copies that exactly match this library."""
+        if not self.library_ready("global"):
+            return
+        queries = ["SELECT device_id FROM project_parts WHERE device_id IS NOT NULL"]
+        if self._columns("cabinet_layout_items"):
+            queries.append("SELECT device_id FROM cabinet_layout_items WHERE device_id IS NOT NULL")
+        candidates = {row[0] for row in self.conn.execute(" UNION ".join(queries))
+                      if not self._is_global(row[0])} - self.called_device_ids()
+        if not candidates or not self.conn.execute("SELECT 1 FROM glib.devices LIMIT 1").fetchone():
+            return
+        for device_id in sorted(candidates):
+            rows = self._device_library_rows(device_id, "main")
+            if not rows:
+                continue
+            match = self._find_existing_project_device(rows, "glib")
+            if not match:
+                continue
+            global_id = match["devices"][device_id]
+            global_device = self._device_library_rows(global_id, "glib")["devices"][0]
+            refs = {table: {new: old for old, new in ids.items()} for table, ids in match.items()}
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                identity = self._called_origin_identity(global_device, self._called_library_key())
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO project_device_origins(global_id,identity,device_id,ids) "
+                    "VALUES(?,?,?,?)", (global_id, identity, device_id, json.dumps(refs)))
+                self._accept_called_device(device_id, global_id, rows)
+
+    def called_device_ids(self):
+        return {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT device_id FROM project_device_origins JOIN devices "
+            "ON devices.id=project_device_origins.device_id")}
+
+    def called_device_is_read_only(self, device_id):
+        return device_id in self._locked_called_devices
+
+    def synced_conflict_ids(self):
+        return {r[0] for r in self.conn.execute(
+            "SELECT c.device_id FROM glib.device_sync_conflicts c JOIN glib.devices d ON d.id=c.device_id")}
+
+    @staticmethod
+    def _called_revision(rows):
+        def encode(value):
+            if isinstance(value, bytes):
+                return {"sha256": hashlib.sha256(value).hexdigest()}
+            raise TypeError(type(value).__name__)
+        return hashlib.sha256(json.dumps(rows, sort_keys=True, default=encode).encode()).hexdigest()
+
+    def _called_device_receipt(self, device_id):
+        key = self.get_setting(self.CALLED_PROJECT_KEY)
+        if not key:
+            return None
+        return self.conn.execute(
+            "SELECT s.global_id,s.revision,s.project_name "
+            "FROM glib.project_device_sync s "
+            "JOIN glib.devices g ON g.id=s.global_id WHERE s.project_key=? AND s.device_id=?",
+            (key, device_id)).fetchone()
+
+    def called_device_library_target(self, device_id):
+        """Return the synchronized editable device, including conflict copies."""
+        receipt = self._called_device_receipt(device_id)
+        return receipt["global_id"] if receipt else None
+
+    def _called_project_name_changed(self, receipt, rows):
+        name = rows["devices"][0]["name"]
+        if receipt["project_name"] is not None:
+            return receipt["project_name"] != name
+        return receipt["revision"] != self._called_revision(rows)
+
+    @staticmethod
+    def _release_archive_name_matches(name, original):
+        return re.fullmatch(re.escape(original) + r"（本机旧版[0-9]*）", name) is not None
+
+    def _recover_release_archived_references(self):
+        """Repair archive names copied into a project by older library updates."""
+        installation = self.conn.execute(
+            "SELECT value FROM glib.settings WHERE key='library/installation_key'").fetchone()
+        if not installation:
+            return
+        origins = self.conn.execute(
+            "SELECT o.device_id, o.identity, d.name, d.part_number, g.name AS archive_name "
+            "FROM main.project_device_origins o "
+            "JOIN main.devices d ON d.id=o.device_id "
+            "JOIN glib.devices g ON g.id=o.global_id AND g.part_number=d.part_number "
+            "WHERE g.name GLOB '*（本机旧版*）' ORDER BY o.device_id"
+        ).fetchall()
+        for origin in origins:
+            try:
+                key, _, original, part_number = json.loads(origin["identity"])
+            except (ValueError, TypeError):
+                continue
+            archived = origin["archive_name"]
+            name = origin["name"]
+            if (key != installation["value"] or not isinstance(original, str)
+                    or part_number != origin["part_number"]
+                    or not self._release_archive_name_matches(archived, original)):
+                continue
+            if name not in (original, archived):
+                duplicate = self.conn.execute(
+                    "SELECT 1 FROM glib.device_sync_conflicts c JOIN glib.devices g "
+                    "ON g.id=c.device_id WHERE c.original_name=? AND g.name=? AND g.part_number=?",
+                    (archived, name, part_number)).fetchone()
+                if not duplicate:
+                    continue
+            device_id = origin["device_id"]
+            rows = self._device_library_rows(device_id, "main")
+            device = rows["devices"][0]
+            device["name"] = original
+            connectors = rows["connectors"]
+            renamed_connector = None
+            if device["category"] == "terminal" and len(connectors) == 1:
+                connector = connectors[0]
+                if (connector["model"] == connector["plug_no"]
+                        and connector["model"] in (name, archived)
+                        and connector["model"] != original):
+                    connector["model"] = connector["plug_no"] = original
+                    renamed_connector = connector["id"]
+            match = self._find_existing_project_device(rows, "glib")
+            if not match:
+                continue
+            if renamed_connector is not None:
+                self.conn.execute("UPDATE main.connectors SET model=?, plug_no=? WHERE id=?",
+                                  (original, original, renamed_connector))
+            if name != original:
+                self.conn.execute("UPDATE main.devices SET name=? WHERE id=?", (original, device_id))
+            self._accept_called_device(device_id, match["devices"][device_id], rows)
+
+    def _refresh_called_device_names(self, global_id=None, *, previous_name=None):
+        """更新工程内的可移植副本名称，保留图纸引用的本地 ID。"""
+        key = self.get_setting(self.CALLED_PROJECT_KEY)
+        if not key:
+            return
+        sql = (
+            "SELECT d.id AS device_id, d.name AS embedded_name, g.id AS global_id, "
+            "g.name AS local_name, s.project_name, s.revision, g.category='terminal' AND EXISTS ("
+            "  SELECT 1 FROM glib.connectors c WHERE c.device_id=g.id "
+            "  AND c.model=g.name AND c.plug_no=g.name"
+            ") AS fixed_terminal FROM glib.project_device_sync s "
+            "JOIN main.devices d ON d.id=s.device_id "
+            "JOIN glib.devices g ON g.id=s.global_id "
+            "WHERE s.project_key=? AND (d.name<>g.name OR s.project_name IS NOT d.name)"
+        )
+        args = (key,)
+        if global_id is not None:
+            sql += " AND s.global_id=?"
+            args += (global_id,)
+        for receipt in self.conn.execute(sql, args).fetchall():
+            device_id, source_id = receipt["device_id"], receipt["global_id"]
+            embedded_name, name = receipt["embedded_name"], receipt["local_name"]
+            if embedded_name == name:
+                self.conn.execute(
+                    "UPDATE glib.project_device_sync SET project_name=? "
+                    "WHERE project_key=? AND device_id=?", (name, key, device_id))
+                continue
+            if previous_name is None and self._release_archive_name_matches(name, embedded_name):
+                continue
+            rows = self._device_library_rows(device_id, "main")
+            legacy_local_rename = receipt["project_name"] is None and embedded_name == previous_name
+            if not legacy_local_rename and self._called_project_name_changed(receipt, rows):
+                continue
+            if receipt["fixed_terminal"]:
+                self._rename_fixed_terminal_connector("main", device_id, name, global_id=source_id)
+            self.conn.execute("UPDATE main.devices SET name=? WHERE id=?", (name, device_id))
+            self._accept_called_device(device_id, source_id)
+
+    def _accept_called_device(self, device_id, global_id, rows=None):
+        key = self.get_setting(self.CALLED_PROJECT_KEY)
+        if not key:
+            key = uuid4().hex
+            self.conn.execute("INSERT INTO main.settings(key,value) VALUES(?,?)",
+                              (self.CALLED_PROJECT_KEY, key))
+        rows = rows or self._device_library_rows(device_id, "main")
+        self.conn.execute(
+            "INSERT OR REPLACE INTO glib.project_device_sync "
+            "(project_key, device_id, global_id, revision, project_name) VALUES(?,?,?,?,?)",
+            (key, device_id, global_id, self._called_revision(rows), rows["devices"][0]["name"]))
+
+    def _initialize_called_device_access(self):
+        if self.library_ready("global"):
+            with self.conn:
+                self._recover_release_archived_references()
+        locked = self.called_device_ids()
+        for device_id in sorted(locked):
+            if self._called_device_receipt(device_id):
+                continue
+            rows = self._device_library_rows(device_id, "main")
+            match = self._find_existing_project_device(rows, "glib")
+            if match and self.library_ready("global"):
+                with self.conn:
+                    self._accept_called_device(device_id, match["devices"][device_id], rows)
+        self._locked_called_devices = {did for did in locked if not self._called_device_receipt(did)}
+        with self.conn:
+            self._refresh_called_device_names()
+        self.conn.create_function("called_device_locked", 1, self.called_device_is_read_only)
+        for table, device in (
+                ("devices", "{row}.id"),
+                ("connectors", "{row}.device_id"),
+                ("pins", "(SELECT device_id FROM main.connectors WHERE id={row}.connector_id)"),
+                ("attachments", "{row}.device_id")):
+            for action, refs in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")),
+                                 ("DELETE", ("OLD",))):
+                condition = " OR ".join(f"called_device_locked({device.format(row=row)})"
+                                        for row in refs)
+                self.conn.execute(
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS protect_called_{table}_{action} "
+                    f"BEFORE {action} ON main.{table} WHEN {condition} "
+                    "BEGIN SELECT RAISE(ABORT, '通用库调用零部件尚未同步，定义为只读'); END")
+
+    def called_device_sync_plan(self):
+        """Plan portable device links and flag matching name/model pairs with different definitions."""
+        called = self.called_device_ids()
+        if not called:
+            return []
+        plan = []
+        used_pairs = {tuple(row) for row in self.conn.execute(
+            "SELECT name, part_number FROM glib.devices")}
+        for device_id in sorted(called):
+            receipt = self._called_device_receipt(device_id)
+            rows = self._device_library_rows(device_id, "main")
+            revision = self._called_revision(rows)
+            device = rows["devices"][0]
+            name, part_number = device["name"], device["part_number"]
+            if receipt and receipt["revision"] == revision:
+                continue
+            match = self._find_existing_project_device(rows, "glib")
+            target = match["devices"][device_id] if match else None
+            new_name = name
+            if target is None:
+                number = 1
+                while (new_name, part_number) in used_pairs:
+                    new_name = f"{name}-重复" if number == 1 else f"{name}-重复{number}"
+                    number += 1
+                used_pairs.add((new_name, part_number))
+            plan.append(_CalledDeviceSyncEntry(
+                device_id, revision, name, new_name, target, part_number))
+        return plan
+
+    def sync_called_devices(self, plan, gallery_store):
+        """Sync approved definitions without changing any drawing or device references."""
+        if not plan:
+            return
+        if not self.library_ready("global"):
+            raise ValueError(i18n.tr("目标设备库不可用（文件不存在或只读）。"))
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            current = {entry.device_id: entry for entry in self.called_device_sync_plan()}
+            if any(current.get(entry.device_id) != entry for entry in plan):
+                raise ValueError(i18n.tr("零部件或通用设备库已变化，请重新检查后同步。"))
+            custom = self._read_global_custom_categories()
+            project_custom = self._read_custom_categories()
+            for entry in plan:
+                device_id, target = entry.device_id, entry.target
+                name, new_name = entry.project_name, entry.new_name
+                rows = self._device_library_rows(device_id, "main")
+                if target is None:
+                    self._sync_called_gallery(rows, gallery_store)
+                    target = self._copy_definition_to_global(rows, new_name)
+                    category = rows["devices"][0]["category"]
+                    if category in project_custom:
+                        custom.setdefault(category, project_custom[category])
+                if name != new_name:
+                    self.conn.execute("INSERT OR REPLACE INTO glib.device_sync_conflicts VALUES(?,?)",
+                                      (target, name))
+                self._accept_called_device(device_id, target, rows)
+            self.conn.execute("INSERT OR REPLACE INTO glib.settings(key,value) VALUES(?,?)",
+                (self.CUSTOM_CATEGORY_KEY, json.dumps(custom, ensure_ascii=False)))
+        self._locked_called_devices.difference_update(entry.device_id for entry in plan)
+        with self.conn:
+            self._refresh_called_device_names()
+
+    def _copy_definition_to_global(self, rows, name):
+        device = rows["devices"][0]
+        devices = self._insert_snapshot_rows("devices", [device], schema="glib")
+        connectors = self._insert_snapshot_rows("connectors", rows["connectors"],
+                                               ("device_id", devices), schema="glib")
+        pins = self._insert_snapshot_rows("pins", rows["pins"],
+                                         ("connector_id", connectors), schema="glib")
+        attachments = self._insert_snapshot_rows("attachments", rows["attachments"],
+            ("device_id", devices), schema="glib", connectors=connectors)
+        self._restore_device_json_refs(
+            dict(devices=devices, connectors=connectors, pins=pins, attachments=attachments),
+            definitions_only=True, schema="glib")
+        device_id = devices[device["id"]]
+        if device["name"] != name:
+            self._rename_fixed_terminal_connector("glib", device_id, name)
+            self.conn.execute("UPDATE glib.devices SET name=? WHERE id=?", (name, device_id))
+        return device_id
+
+    def _merge_release_library(self, path):
+        """Install new definitions alongside local data, keeping old device IDs valid."""
+        with open(path, "rb") as package:
+            signature = hashlib.file_digest(package, "sha256").hexdigest()
+        key = "library/release_signature"
+        previous = self.conn.execute("SELECT value FROM glib.settings WHERE key=?", (key,)).fetchone()
+        if previous and previous["value"] == signature:
+            return
+        self.conn.execute("ATTACH DATABASE ? AS release_lib", (path,))
+        try:
+            with self.conn:
+                # Claim the writable destination before inspecting its devices.
+                self.conn.execute("INSERT OR IGNORE INTO glib.settings(key,value) VALUES(?, '')", (key,))
+                prior = self.conn.execute("SELECT value FROM glib.settings WHERE key=?", (key,)).fetchone()
+                if prior["value"] == signature:
+                    return
+                pending = {}
+                matched = set()
+                for record in self.conn.execute("SELECT id,name FROM release_lib.devices ORDER BY id"):
+                    device_id, name = record["id"], record["name"]
+                    rows = self._device_library_rows(device_id, "release_lib")
+                    exact = self._find_existing_project_device(rows, "glib")
+                    if exact:
+                        matched.add(exact["devices"][device_id])
+                    else:
+                        pending.setdefault(name, []).append(device_id)
+                names = {r[0] for r in self.conn.execute("SELECT name FROM glib.devices")}
+                names.update(pending)
+                for name, device_ids in pending.items():
+                    collisions = self.conn.execute(
+                        "SELECT id FROM glib.devices WHERE name=? ORDER BY id", (name,)).fetchall()
+                    for entry in collisions:
+                        if entry["id"] in matched:
+                            continue
+                        counter = 1
+                        while True:
+                            suffix = "本机旧版" if counter == 1 else f"本机旧版{counter}"
+                            archived = f"{name}（{suffix}）"
+                            if archived not in names:
+                                break
+                            counter += 1
+                        self.conn.execute("UPDATE glib.devices SET name=? WHERE id=?",
+                                          (archived, entry["id"]))
+                        names.add(archived)
+                    for device_id in device_ids:
+                        rows = self._device_library_rows(device_id, "release_lib")
+                        self._copy_definition_to_global(rows, name)
+                row = self.conn.execute("SELECT value FROM release_lib.settings WHERE key=?",
+                                        (self.CUSTOM_CATEGORY_KEY,)).fetchone()
+                if row:
+                    custom = json.loads(row["value"] or "{}")
+                    custom.update(self._read_global_custom_categories())
+                    self.conn.execute("INSERT OR REPLACE INTO glib.settings VALUES(?,?)",
+                                      (self.CUSTOM_CATEGORY_KEY, json.dumps(custom, ensure_ascii=False)))
+                self.conn.execute("UPDATE glib.settings SET value=? WHERE key=?", (signature, key))
+        finally:
+            self.conn.execute("DETACH DATABASE release_lib")
+
+    def _sync_called_gallery(self, rows, gallery_store):
+        from .gallery import is_gallery_file
+        for name, data in self._called_gallery_assets(rows):
+            if is_gallery_file(name):
+                gallery_store.add_bytes(name, data, source=i18n.tr("项目调用零部件同步"))
+
+    def _called_gallery_assets(self, rows):
+        from .gallery import type_of_name
+
+        device = rows["devices"][0]
+        connector_sources = set()
+        has_layout_source = any(a["filename"].startswith(self.GALLERY_LAYOUT_PREFIX)
+                                for a in rows["attachments"])
+        for asset in rows["attachments"]:
+            name = asset["filename"]
+            if name.startswith(self.GALLERY_LAYOUT_PREFIX):
+                name = name[len(self.GALLERY_LAYOUT_PREFIX):]
+            elif name.startswith(self.GALLERY_CONNECTOR_PREFIX):
+                connector, sep, name = name[len(self.GALLERY_CONNECTOR_PREFIX):].partition("__")
+                if not sep or not connector.isdecimal():
+                    continue
+                connector_sources.add(int(connector))
+            elif name.startswith("__cabinet_layout__"):
+                if has_layout_source:
+                    continue
+                name = name[len("__cabinet_layout__"):]
+                for prefix in ("__dxf__", "__stp__", "__manual__"):
+                    if name.startswith(prefix):
+                        name = name[len(prefix):].rsplit(".", 1)[0] + ".png"
+                        break
+            elif type_of_name(name) not in ("image", "dxf", "stp"):
+                continue
+            if asset["data"]:
+                yield name, asset["data"]
+        for connector in rows["connectors"]:
+            data = connector.get("image")
+            if not data or connector["id"] in connector_sources:
+                continue
+            extension = (".jpg" if data.startswith(b"\xff\xd8") else
+                         ".bmp" if data.startswith(b"BM") else
+                         ".gif" if data.startswith(b"GIF8") else ".png")
+            label = connector.get("plug_no") or connector.get("model") or str(connector["id"])
+            yield f'{device["name"]}-{label}{extension}', data
+
+
     def _restore_project_devices(self):
-        """本地通用库无法解析原引用时，复制设备到项目库并迁移引用。"""
+        """将工程保存的设备定义纳入项目设备库，并重新绑定工程引用。"""
         referenced = self._project_device_ids()
+        if not referenced:
+            return
         ids = {table: {} for table in _GLOBAL_SEQ_TABLES}
-        categories = self._read_custom_categories()
-        restored_categories = dict(categories)
         with self.conn:
             for device_id in sorted(referenced):
                 snapshot = self.conn.execute(
@@ -1493,30 +2071,12 @@ class Database:
                 if snapshot is None:
                     continue
                 rows = json.loads(snapshot["data"])
-                if self._same_device_binding(
-                        rows, self._global_device_rows(device_id, with_assets=False)):
-                    continue
-                devices = self._insert_snapshot_rows("devices", rows["devices"])
-                connectors = self._insert_snapshot_rows(
-                    "connectors", rows["connectors"], ("device_id", devices))
-                pins = self._insert_snapshot_rows(
-                    "pins", rows["pins"], ("connector_id", connectors))
-                attachments = self._insert_snapshot_rows(
-                    "attachments", rows["attachments"], ("device_id", devices))
-                if rows.get("category_label"):
-                    restored_categories.setdefault(rows["devices"][0]["category"],
-                                                   rows["category_label"])
-                for table, mapping in (("devices", devices), ("connectors", connectors),
-                                       ("pins", pins), ("attachments", attachments)):
+                for table, mapping in self._embed_device_rows(rows).items():
                     ids[table].update(mapping)
                 self.conn.execute(
                     "DELETE FROM project_device_snapshots WHERE device_id=?", (device_id,))
             if not ids["devices"]:
                 return
-            if restored_categories != categories:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
-                    (self.CUSTOM_CATEGORY_KEY, json.dumps(restored_categories, ensure_ascii=False)))
             for old, new in ids["devices"].items():
                 self.conn.execute("UPDATE project_parts SET device_id=? WHERE device_id=?",
                                   (new, old))
@@ -1532,7 +2092,7 @@ class Database:
                             f"UPDATE {table} SET part_id=? WHERE part_id=?", (-new, -old))
             self._restore_device_json_refs(ids)
 
-    def _restore_device_json_refs(self, ids):
+    def _restore_device_json_refs(self, ids, *, definitions_only=False, schema="main"):
         def update_json(table, key, row_id, field, raw, keyed=False):
             try:
                 original = json.loads(raw)
@@ -1543,18 +2103,20 @@ class Database:
             except (TypeError, ValueError):
                 return
             if updated != original:
-                self.conn.execute(f"UPDATE {table} SET {field}=? WHERE {key}=?",
+                self.conn.execute(f"UPDATE {schema}.{table} SET {field}=? WHERE {key}=?",
                                   (json.dumps(updated, ensure_ascii=False), row_id))
 
         for table, fields in (("devices", ("symbol", "connector_symbols")),
                               ("connectors", ("symbol",))):
             for row_id in ids[table].values():
                 row = self.conn.execute(
-                    f"SELECT {', '.join(fields)} FROM main.{table} WHERE id=?",
+                    f"SELECT {', '.join(fields)} FROM {schema}.{table} WHERE id=?",
                     (row_id,)).fetchone()
                 for field in fields:
                     update_json(table, "id", row_id, field, row[field],
                                 keyed=field == "connector_symbols")
+        if definitions_only:
+            return
         for table in ("pages", "page_archives"):
             for row in self.conn.execute(f"SELECT id, elements, wires FROM {table}").fetchall():
                 for field in ("elements", "wires"):
@@ -1723,6 +2285,11 @@ class Database:
         """
         if self.cabinet_name_exists(name):
             return None
+        if device_id:
+            with self.conn:
+                ref = self.project_device_reference(
+                    device_id=device_id, pin_remarks=decode_point_remarks(pin_remarks))
+            device_id, pin_remarks = ref["device_id"], ref["pin_remarks"]
         n = self.conn.execute("SELECT COUNT(*) c FROM cabinets").fetchone()["c"]
         cur = self.conn.execute(
             "INSERT INTO cabinets(name, code, remark, attrs, symbol, sort_order) VALUES(?,?,?,?,?,?)",
@@ -1782,7 +2349,7 @@ class Database:
                 refs = self.conn.execute(
                     "SELECT COUNT(*) c FROM project_parts WHERE kind='cabinet' AND device_id=?",
                     (did,)).fetchone()["c"]
-                if (refs <= 1 and not self._is_global(did)
+                if (refs <= 1 and not self._is_global(did) and did not in self.called_device_ids()
                         and dev.get("name") != cab["name"]):
                     self.update_device(did, name=cab["name"])
                 return did
@@ -1790,11 +2357,12 @@ class Database:
         # 由用户在柜子属性里从零件库选择柜子（不再凭空生成设备库内容）。
         for dev in self.list_devices(""):
             if dev.get("category") == "cabinet" and dev.get("name") == cab["name"]:
-                self.conn.execute(
-                    "UPDATE project_parts SET device_id=? WHERE id=?",
-                    (dev["id"], part_row["id"]))
-                self.conn.commit()
-                return dev["id"]
+                with self.conn:
+                    selected = self.project_device_reference(device_id=dev["id"])["device_id"]
+                    self.conn.execute(
+                        "UPDATE project_parts SET device_id=? WHERE id=?",
+                        (selected, part_row["id"]))
+                return selected
         return None
 
     def _ensure_cabinet_assets(self, cabinet_id):
@@ -1829,6 +2397,12 @@ class Database:
 
     def update_cabinet(self, cabinet_id, name=None, code=None, remark=None, attrs=None,
                        symbol=None, device_id=None, pin_remarks=None, text_color=None):
+        if device_id:
+            with self.conn:
+                ref = self.project_device_reference(
+                    device_id=device_id,
+                    pin_remarks=None if pin_remarks is None else decode_point_remarks(pin_remarks))
+            device_id, pin_remarks = ref["device_id"], ref["pin_remarks"]
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -1854,7 +2428,8 @@ class Database:
                 "AND link_cabinet_id=?", (name, cabinet_id, cabinet_id))
             # 仅同步本柜独占的柜体设备名，避免误改多个柜子共享的设备库型号
             self.conn.execute(
-                "UPDATE devices SET name=? WHERE category='cabinet' AND name!=? AND id IN ("
+                "UPDATE devices SET name=? WHERE category='cabinet' AND name!=? "
+                "AND id NOT IN (SELECT device_id FROM project_device_origins) AND id IN ("
                 "SELECT device_id FROM project_parts WHERE kind='cabinet' "
                 "AND cabinet_id=? AND link_cabinet_id=?) AND id IN ("
                 "SELECT device_id FROM project_parts WHERE kind='cabinet' "
@@ -2057,7 +2632,8 @@ class Database:
 
     def create_project_part(self, name, cabinet_id=None, mounting="cabinet", device_id=None,
                             kind="device", link_cabinet_id=None, remark="", connector_id=None,
-                            part_folder_id=None, quantity=None, pin_remarks=None, text_color=""):
+                            part_folder_id=None, quantity=None, pin_remarks=None, text_color="",
+                            *, _defer_device_import=False):
         name = str(name or "").strip()
         # 柜子引用柜子：被引用的柜子本身已有一条同名“柜本体”零部件，
         # 这里允许引用条目沿用柜名，不按普通零部件做重名拦截。
@@ -2069,15 +2645,18 @@ class Database:
         n = self.conn.execute(
             "SELECT COUNT(*) c FROM project_parts WHERE cabinet_id IS ? AND mounting IS ?",
             (cabinet_id, mounting)).fetchone()["c"]
-        cur = self.conn.execute(
-            "INSERT INTO project_parts(name, kind, device_id, cabinet_id, link_cabinet_id, "
-            "mounting, remark, sort_order, connector_id, part_folder_id, quantity, pin_remarks, "
-            "text_color) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (name, kind, device_id, cabinet_id, link_cabinet_id, mounting, remark, n,
-             connector_id, part_folder_id, quantity,
-             json.dumps(decode_point_remarks(pin_remarks), ensure_ascii=False), text_color or ""))
-        self._snapshot_project_device_if_needed(device_id)
-        self.conn.commit()
+        with self.conn:
+            ref = dict(device_id=device_id, connector_id=connector_id,
+                       pin_remarks=decode_point_remarks(pin_remarks))
+            if not _defer_device_import:
+                ref = self.project_device_reference(**ref)
+            cur = self.conn.execute(
+                "INSERT INTO project_parts(name, kind, device_id, cabinet_id, link_cabinet_id, "
+                "mounting, remark, sort_order, connector_id, part_folder_id, quantity, pin_remarks, "
+                "text_color) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, kind, ref["device_id"], cabinet_id, link_cabinet_id, mounting, remark, n,
+                 ref["connector_id"], part_folder_id, quantity,
+                 json.dumps(ref["pin_remarks"], ensure_ascii=False), text_color or ""))
         return cur.lastrowid
 
     def update_project_part(self, part_id, **fields):
@@ -2095,14 +2674,15 @@ class Database:
                                           name=new_name))
             fields["name"] = new_name
         if "pin_remarks" in fields:
-            fields["pin_remarks"] = json.dumps(decode_point_remarks(fields["pin_remarks"]),
-                                               ensure_ascii=False)
+            fields["pin_remarks"] = decode_point_remarks(fields["pin_remarks"])
         if "text_color" in fields:
             fields["text_color"] = fields["text_color"] or ""
         sql = "UPDATE project_parts SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
-        self.conn.execute(sql, [fields[k] for k in keys] + [part_id])
-        self._snapshot_project_device_if_needed(fields.get("device_id"))
-        self.conn.commit()
+        with self.conn:
+            fields = self.project_device_reference(**fields)
+            if "pin_remarks" in fields:
+                fields["pin_remarks"] = json.dumps(fields["pin_remarks"], ensure_ascii=False)
+            self.conn.execute(sql, [fields[k] for k in keys] + [part_id])
 
     def _purge_cabinet_part_refs(self, part_id=None):
         """清理指定元件的柜内放置与孔位关联，或清理旧工程里的孤立引用。"""
@@ -2245,7 +2825,7 @@ class Database:
                         part_name = f"{base_name} {suffix}"
                         suffix += 1
                     e["part_id"] = self.create_project_part(
-                        part_name, first, mount, device_id=dev["id"])
+                        part_name, first, mount, device_id=dev["id"], _defer_device_import=True)
                     changed = True
             if changed:
                 self.conn.execute("UPDATE pages SET elements=? WHERE id=?",
@@ -2484,19 +3064,38 @@ class Database:
                                            "layout_d", "layout_rot")]
         if not keys:
             return
-        if "name" in keys:
-            name = fields["name"]
-            self.conn.execute(
-                f"UPDATE {p}.connectors SET model=?, plug_no=? WHERE device_id=? "
-                f"AND EXISTS (SELECT 1 FROM {p}.devices d WHERE d.id=? AND d.category='terminal' "
-                f"AND d.name={p}.connectors.model AND d.name={p}.connectors.plug_no) "
-                f"AND (SELECT COUNT(*) FROM {p}.connectors WHERE device_id=?)=1",
-                (name, name, device_id, device_id, device_id))
         sql = f"UPDATE {p}.devices SET " + ", ".join(f"{k}=?" for k in keys) + " WHERE id=?"
         with self.conn:
+            previous_name = None
+            if "name" in keys:
+                if p == "glib":
+                    previous = self.conn.execute("SELECT name FROM glib.devices WHERE id=?",
+                                                 (device_id,)).fetchone()
+                    previous_name = previous["name"] if previous else None
+                self._rename_fixed_terminal_connector(p, device_id, fields["name"])
             if p == "glib" and "category" in keys:
                 self._persist_global_category(fields["category"])
             self.conn.execute(sql, [fields[k] for k in keys] + [device_id])
+            if p == "glib" and "name" in keys:
+                self._refresh_called_device_names(device_id, previous_name=previous_name)
+
+    def _rename_fixed_terminal_connector(self, schema, device_id, name, *, global_id=None):
+        previous_names = "SELECT d.name"
+        args = (name, name, device_id, device_id)
+        if schema == "glib":
+            previous_names += (
+                " UNION ALL SELECT original_name FROM glib.device_sync_conflicts "
+                "WHERE device_id=d.id")
+        elif global_id is not None:
+            previous_names += " UNION ALL SELECT original_name FROM glib.device_sync_conflicts WHERE device_id=?"
+            args += (global_id,)
+        self.conn.execute(
+            f"UPDATE {schema}.connectors SET model=?, plug_no=? WHERE device_id=? "
+            f"AND EXISTS (SELECT 1 FROM {schema}.devices d WHERE d.id=? AND d.category='terminal' "
+            f"AND {schema}.connectors.model={schema}.connectors.plug_no "
+            f"AND {schema}.connectors.model IN ({previous_names})) "
+            f"AND (SELECT COUNT(*) FROM {schema}.connectors WHERE device_id=?)=1",
+            (*args, device_id))
 
     def update_device_symbol(self, device_id, symbol):
         """symbol 为 dict；传 None 表示恢复自动布局。"""
@@ -2506,6 +3105,34 @@ class Database:
         self.conn.commit()
 
     def delete_device(self, device_id):
+        self.delete_devices([device_id])
+
+    def check_devices_deletable(self, device_ids):
+        used = self.used_project_device_ids().intersection(device_ids)
+        if used:
+            names = []
+            for device_id in sorted(used):
+                schema = "glib" if self._is_global(device_id) else "main"
+                row = self.conn.execute(f"SELECT name FROM {schema}.devices WHERE id=?",
+                                        (device_id,)).fetchone()
+                names.append(row["name"] if row else str(device_id))
+            raise ValueError(i18n.trf("零部件「{names}」已应用在当前项目，无法删除。",
+                                      names="、".join(names)))
+        if any(self.called_device_is_read_only(device_id) for device_id in device_ids):
+            raise ValueError(i18n.tr("通用库调用零部件尚未同步，定义为只读"))
+
+    def delete_devices(self, device_ids):
+        ids = list(dict.fromkeys(device_ids))
+        if not ids:
+            return
+        with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self.check_devices_deletable(ids)
+            for device_id in ids:
+                self._delete_unused_device(device_id)
+
+    def _delete_unused_device(self, device_id):
         p = "glib" if self._is_global(device_id) else "main"
         for c in self.conn.execute(f"SELECT id FROM {p}.connectors WHERE device_id=?", (device_id,)):
             self._clear_cabinet_connector_refs(c["id"])
@@ -2513,7 +3140,6 @@ class Database:
         self.conn.execute(f"DELETE FROM {p}.connectors WHERE device_id=?", (device_id,))
         self.conn.execute(f"DELETE FROM {p}.attachments WHERE device_id=?", (device_id,))
         self.conn.execute(f"DELETE FROM {p}.devices WHERE id=?", (device_id,))
-        self.conn.commit()
 
     def device_scope(self, device_id):
         """设备所属库：'global' 通用设备库 / 'project' 项目设备库。"""
@@ -2524,14 +3150,8 @@ class Database:
 
         通用设备库与项目设备库等效，同名会导致选型时无法区分，必须修改一个。
         """
-        name = (name or "").strip()
-        if not name:
-            return None
-        p = "main" if scope == "global" else "glib"
-        row = self.conn.execute(
-            f"SELECT id, name FROM {p}.devices WHERE name=? AND id<>? LIMIT 1",
-            (name, exclude_id if exclude_id is not None else -1)).fetchone()
-        return dict(row) if row else None
+        return self.device_name_in_scope(
+            name, "project" if scope == "global" else "global", exclude_id)
 
     def copy_device(self, device_id, name=None):
         full = self.get_device_full(device_id)
@@ -2547,8 +3167,10 @@ class Database:
         if not name:
             return None
         p = "glib" if scope == "global" else "main"
+        owned = (" AND NOT EXISTS (SELECT 1 FROM main.project_device_origins o "
+                 "WHERE o.device_id=d.id)" if p == "main" else "")
         row = self.conn.execute(
-            f"SELECT id, name FROM {p}.devices WHERE name=? AND id<>? LIMIT 1",
+            f"SELECT id, name FROM {p}.devices d WHERE name=? AND id<>?{owned} LIMIT 1",
             (name, exclude_id if exclude_id is not None else -1)).fetchone()
         return dict(row) if row else None
 
@@ -2685,7 +3307,7 @@ class Database:
                         pin.get("description") or "", pin.get("definition") or "",
                         pin.get("remark") or "")
             for aid, fn, blob in attachments:
-                refs["attachments"][aid] = self.add_attachment(new_id, fn, blob)
+                refs["attachments"][aid] = self.add_attachment(new_id, self._remap_gallery_filename(fn, refs["connectors"]), blob)
             for cid, symbol in connector_symbols.items():
                 self.set_connector_symbol(cid, self._remap_snapshot_refs(symbol, refs))
             if isinstance(full.get("symbol"), dict):
@@ -2818,6 +3440,7 @@ class Database:
             except Exception:
                 continue
         stats = {"added": 0, "replaced": 0, "skipped": 0, "failed": 0}
+        used_ids = self.used_project_device_ids() if conflict == "overwrite" else set()
         for item in payload.get("devices") or []:
             if not isinstance(item, dict):
                 continue
@@ -2828,7 +3451,8 @@ class Database:
             scope = "global" if item.get("scope") == "global" else "project"
             existed = self._device_by_name(name)
             if existed is not None:
-                if conflict == "skip":
+                if conflict == "skip" or (conflict == "overwrite" and (
+                        existed["id"] in used_ids or self.called_device_is_read_only(existed["id"]))):
                     stats["skipped"] += 1
                     continue
                 if conflict == "overwrite":
@@ -2901,7 +3525,8 @@ class Database:
                         blob = base64.b64decode(a.get("data_b64") or "")
                     except Exception:
                         blob = b""
-                    self.add_attachment(did, str(a["filename"]), blob)
+                    self.add_attachment(did, self._remap_gallery_filename(
+                        str(a["filename"]), refs["connectors"]), blob)
                 stats["added"] += 1
             except Exception:
                 stats["failed"] += 1
@@ -3088,10 +3713,20 @@ class Database:
 
     def delete_connector(self, connector_id):
         p = "glib" if self._is_global(connector_id) else "main"
-        self._clear_cabinet_connector_refs(connector_id)
-        self.conn.execute(f"DELETE FROM {p}.pins WHERE connector_id=?", (connector_id,))
-        self.conn.execute(f"DELETE FROM {p}.connectors WHERE id=?", (connector_id,))
-        self.conn.commit()
+        connector = self.conn.execute(
+            f"SELECT device_id FROM {p}.connectors WHERE id=?", (connector_id,)).fetchone()
+        if connector is None:
+            return
+        device_id = connector["device_id"]
+        if self.called_device_is_read_only(device_id):
+            raise ValueError(i18n.tr("通用库调用零部件尚未同步，定义为只读"))
+        with self.conn:
+            self._clear_cabinet_connector_refs(connector_id)
+            self.conn.execute(f"DELETE FROM {p}.pins WHERE connector_id=?", (connector_id,))
+            self.conn.execute(f"DELETE FROM {p}.connectors WHERE id=?", (connector_id,))
+            self.conn.execute(
+                f"DELETE FROM {p}.attachments WHERE device_id=? AND instr(filename,?)=1",
+                (device_id, f"{self.GALLERY_CONNECTOR_PREFIX}{connector_id}__"))
 
     # ---------- 引脚 ----------
     def get_connector_pins(self, device_id, connector_id):
@@ -3167,6 +3802,17 @@ class Database:
         self.conn.commit()
 
     # ---------- 附件 ----------
+    def set_device_gallery_source(self, device_id, prefix, filename="", data=None):
+        schema = "glib" if self._is_global(device_id) else "main"
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM {schema}.attachments WHERE device_id=? AND instr(filename,?)=1",
+                (device_id, prefix))
+            if data:
+                self.conn.execute(
+                    f"INSERT INTO {schema}.attachments(device_id,filename,data) VALUES(?,?,?)",
+                    (device_id, prefix + filename, data))
+
     def add_attachment(self, device_id, filename, blob):
         p = "glib" if self._is_global(device_id) else "main"
         cur = self.conn.execute(

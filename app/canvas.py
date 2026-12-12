@@ -361,20 +361,24 @@ class _FindGrayEffect(QGraphicsEffect):
 
 
 class _DeviceTextPainter:
-    def __init__(self, painter, text_transform=None, text_color=None, text_filter=None):
+    def __init__(self, painter, text_transform=None, text_color=None, text_filter=None,
+                 raw_text=None):
         self.painter = painter
         self.text_transform = (painter.worldTransform().inverted()[0] * text_transform
                                if text_transform is not None else None)
         self.text_color = text_color
         self.text_filter = text_filter
+        self.raw_text = raw_text
 
     def __getattr__(self, name):
         return getattr(self.painter, name)
 
-    def drawText(self, *args, translate_text=True):
+    def drawText(self, *args, translate_text=True, capture_raw=True):
         painter = self.painter
         if translate_text and self.text_filter is not None:
             args = (*args[:-1], self.text_filter(args[-1]))
+        elif capture_raw and self.raw_text is not None:
+            self.raw_text(args[-1])
         painter.save()
         try:
             if self.text_transform is not None:
@@ -390,13 +394,16 @@ def _draw_symbol_centered_text(painter, point, text, *, translate=True):
     if isinstance(painter, _DeviceTextPainter):
         if translate and painter.text_filter is not None:
             text = painter.text_filter(text)
+        elif not translate and painter.raw_text is not None:
+            painter.raw_text(text)
         draw_centered_text(painter, point, text,
-                           draw_text=lambda pos, line: painter.drawText(pos, line, translate_text=False))
+                           draw_text=lambda pos, line: painter.drawText(
+                               pos, line, translate_text=False, capture_raw=False))
     else:
         draw_centered_text(painter, point, text)
 
 
-def device_drawing_texts(db, elements):
+def device_drawing_texts(db, elements, untranslated=None):
     """Collect rendered symbol labels after resolving pins and placeholders."""
     scene = SchematicScene(db=db)
     records = {}
@@ -418,7 +425,11 @@ def device_drawing_texts(db, elements):
     try:
         for item in reversed(scene.items()):
             if isinstance(item, DeviceItem):
-                item._paint_base(_DeviceTextPainter(painter, text_filter=collect_text), None)
+                item._paint_base(_DeviceTextPainter(painter, text_filter=collect_text,
+                                                   raw_text=untranslated), None)
+                if untranslated is not None:
+                    for key in remark_offsets(item.element):
+                        untranslated(remark_text(item.part, item.device, key))
     finally:
         painter.end()
     return rows
