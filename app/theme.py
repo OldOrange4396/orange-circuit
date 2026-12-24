@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QToolButton, QVBoxLayout, QWidget
 
 THEME_KEY = "ui/theme"
 DEFAULT_THEME = "lightgray"
+WIRE_LABEL_BLUE = "#1565c0"
 _SLATE_BACKGROUND = "#454f61"
 _SLATE_PAPER = "#212830"
 
@@ -275,7 +276,7 @@ QComboBox[compactSidebar="true"] {{ padding: 1px 16px 1px 5px; }}
 QTabWidget[compactSidebar="true"] QTabBar::tab {{ padding: 3px 6px; }}
 QTreeWidget#schematicPartsTree::item {{ border-radius: 0; }}
 /* Match the viewport to the rows so fractional scaling cannot expose the panel behind them. */
-QWidget#branchTreeViewport {{ background: {input}; }}
+QWidget#branchTreeViewport, QTreeWidget > QWidget, QListWidget > QWidget {{ background: {input}; }}
 QSpinBox:disabled, QDoubleSpinBox:disabled {{
     color: {disabled_fg}; background: {disabled_bg}; border-color: {border};
 }}
@@ -289,7 +290,7 @@ QComboBox::down-arrow, QToolButton::menu-arrow {{ image: url("{dropdown_arrow}")
                                                   width: 6px; height: 6px; }}
 QToolButton::menu-button {{ width: 12px; border: none; margin: 5px 0;
                             border-left: 1px solid {border}; }}
-QTreeWidget::item, QListWidget::item {{ padding: 3px 2px; border-radius: 4px; }}
+QTreeWidget::item, QListWidget::item {{ padding: 3px 2px; border: none; border-radius: 0px; }}
 QTreeWidget::item:selected, QListWidget::item:selected {{
     background: {sel_bg}; color: {sel_fg};
 }}
@@ -332,6 +333,7 @@ QTableWidget#drawingLanguageTable QHeaderView::section:last,
 QTableWidget#drawingLanguageTable QHeaderView::section:only-one {{ border-right: none; }}
 QTabBar::tab {{ background: transparent; color: {sub}; padding: 6px 8px;
                margin-right: 2px; border: 1px solid transparent; border-radius: 6px; }}
+QTabBar::tear {{ width: 0px; border: none; image: none; }}
 QTabBar::tab:selected {{ background: {tab_sel}; color: {accent}; border: 1px solid {border}; }}
 QTabBar#symbolConnectorTabs::tab {{ background: {header}; border: 1px solid {border}; }}
 QTabBar#symbolConnectorTabs::tab:selected {{ background: {input}; color: {accent}; }}
@@ -544,22 +546,32 @@ def style_toolbar_button(button, *, active=False, split=False):
     icon_only = not text_beside and (not button.icon().isNull() or not button.text())
     split = split or button.popupMode() == QToolButton.ToolButtonPopupMode.MenuButtonPopup
     button.setIconSize(QSize(TOOL_ICON_SIZE, TOOL_ICON_SIZE))
+    arrow_w = getattr(button, "ARROW_W", TOOL_BUTTON_ARROW_WIDTH)
     if split:
-        button.setFixedSize(TOOL_BUTTON_WIDTH + getattr(button, "ARROW_W", TOOL_BUTTON_ARROW_WIDTH),
-                            TOOL_BUTTON_HEIGHT)
+        button.setFixedSize(TOOL_BUTTON_WIDTH + arrow_w, TOOL_BUTTON_HEIGHT)
     elif icon_only:
         button.setFixedSize(TOOL_BUTTON_WIDTH, TOOL_BUTTON_HEIGHT)
     else:
         button.setFixedHeight(TOOL_BUTTON_HEIGHT)
     button.setAutoRaise(False)
     button.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
-    padding = "0 5px" if text_beside or not (icon_only or split) else "0"
+    if split and not text_beside:
+        padding = f"0 {arrow_w}px 0 0"
+    elif text_beside or not (icon_only or split):
+        padding = "0 5px"
+    else:
+        padding = "0"
     foreground = "color:#303947;" if key == "lightgray" and active else ""
     css = (
         f"QToolButton{{padding:{padding};border:1px solid {border};border-radius:6px;"
         f"background:{bg};{foreground}}}QToolButton:hover{{background:{hover};}}"
         f"QToolButton:checked{{background:{checked_bg};border-color:{checked_border};}}"
         "QToolButton::menu-indicator{image:none;}")
+    if split:
+        css += (
+            f"QToolButton::menu-button{{subcontrol-origin:border;subcontrol-position:top right;"
+            f"width:{arrow_w}px;border:none;border-top-right-radius:6px;border-bottom-right-radius:6px;}}"
+        )
     if tone := button.property("drawingActionTone"):
         css += drawing_action_qss("QToolButton", tone)
     button.setStyleSheet(css)
@@ -902,6 +914,11 @@ def refresh_open_windows(key=None):
     if app is None:
         return
     for w in app.topLevelWidgets():
+        try:
+            if not w.isVisible():
+                continue
+        except RuntimeError:
+            continue
         fn = getattr(w, "apply_ui_theme", None)
         if callable(fn):
             try:

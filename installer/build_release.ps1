@@ -62,13 +62,6 @@ Get-ChildItem -LiteralPath $Release -File | Where-Object {
     Remove-Item -LiteralPath $_.FullName -Force
 }
 
-# The archive is a portable backup of the current gallery. The installer also
-# installs the actual gallery tree so existing installations are not replaced.
-if (Test-Path -LiteralPath $GalleryZip) {
-    Remove-Item -LiteralPath $GalleryZip -Force
-}
-Compress-Archive -Path (Join-Path $Gallery "*") -DestinationPath $GalleryZip -CompressionLevel Optimal
-
 & $Python -B $ExportDefaults $DefaultSettings
 if ($LASTEXITCODE -ne 0) {
     throw "Default settings export failed with exit code $LASTEXITCODE"
@@ -97,10 +90,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Distribute the same consistent SQLite snapshot that the executable embeds.
-$BundledLibrary = Join-Path $ReleaseAssets "通用设备库-发行版.ocdb"
+$BundledLibrary = Join-Path $ReleaseAssets "library\通用设备库-发行版.ocdb"
 Copy-Item -LiteralPath $BundledLibrary -Destination $DeviceCopy -Force
 
-& $ISCC "/DMyAppVersion=$Version" "/DMyAppExe=$StandaloneExe" $Iss
+& $Python -B (Join-Path $PSScriptRoot "package_gallery.py") $ISCC $Version $StandaloneExe $Iss $GalleryZip
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup failed with exit code $LASTEXITCODE"
 }
@@ -109,6 +102,9 @@ if (-not (Test-Path -LiteralPath $Setup)) {
 }
 
 $SetupItem = Get-Item -LiteralPath $Setup
+if ($SetupItem.VersionInfo.ProductVersion.Trim() -ne $Version) {
+    throw "Installer version does not match APP_VERSION $Version"
+}
 $SetupHash = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash.ToLowerInvariant()
 $VersionData = [ordered]@{
     version = $Version
@@ -119,7 +115,13 @@ $VersionData = [ordered]@{
     sha256 = $SetupHash
     force = $false
 }
-$VersionData | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $VersionJson -Encoding utf8
+$JsonText = ($VersionData | ConvertTo-Json -Depth 4) + [Environment]::NewLine
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText($VersionJson, $JsonText, $Utf8NoBom)
+$WebsiteUpdates = Join-Path $Root "设备库网页\updates"
+if (Test-Path -LiteralPath $WebsiteUpdates -PathType Container) {
+    Copy-Item -LiteralPath $VersionJson -Destination (Join-Path $WebsiteUpdates "version.json") -Force
+}
 
 $ChecksumLines = foreach ($file in @($Setup, $GalleryZip, $DeviceCopy, $TemplateProject, $Guide, $VersionJson)) {
     $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()

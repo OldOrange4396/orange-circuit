@@ -1,7 +1,7 @@
 """界面多语言（中文 / English）：运行时翻译控件文案，原文保留可随时还原。"""
 from importlib import import_module
 
-from PySide6.QtCore import QEvent, QObject, QSettings, Qt
+from PySide6.QtCore import QEvent, QLibraryInfo, QObject, QSettings, Qt, QTranslator
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox,
                                QDialogButtonBox, QGroupBox, QLabel, QLineEdit,
@@ -70,6 +70,26 @@ def set_lang(code) -> None:
     """设置当前语言：只有 "en" 视为英文，其它一律中文。"""
     global _LANG
     _LANG = LANG_EN if str(code or "").strip().lower() == "en" else LANG_ZH
+    _sync_qt_language()
+
+
+def _sync_qt_language():
+    """原生输入框的右键菜单由 Qt 创建，跟随软件语言切换。"""
+    app = QApplication.instance()
+    if app is None:
+        return
+    translator = getattr(app, "_orange_qt_zh", None)
+    if _LANG == LANG_ZH and translator is None:
+        translator = QTranslator(app)
+        if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+            app._orange_qt_zh = translator
+            app.installTranslator(translator)
+        else:
+            translator.deleteLater()
+    elif _LANG != LANG_ZH and translator is not None:
+        app.removeTranslator(translator)
+        app._orange_qt_zh = None
+        translator.deleteLater()
 
 
 def load_lang() -> str:
@@ -465,6 +485,7 @@ def install(app) -> None:
     global _FILTER
     if app is None or _FILTER is not None:
         return
+    _sync_qt_language()
     try:
         _FILTER = _LangFilter(app)
         app.installEventFilter(_FILTER)

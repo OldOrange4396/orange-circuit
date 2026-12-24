@@ -4,6 +4,8 @@ import uuid
 
 
 def clone_wires(entries, dx, dy, create_net, *, element_ids=()):
+    from .canvas import clear_wire_designation
+
     entry_ids = {entry["wire"].get("uid") for entry in entries if entry.get("wire")}
     valid = [entry for entry in entries if len(entry.get("points") or []) >= 2
              or (entry.get("points") and (wire := entry.get("wire") or {}).get("aux_base")
@@ -19,6 +21,7 @@ def clone_wires(entries, dx, dy, create_net, *, element_ids=()):
         return [round(float(value[0])+dx, 1), round(float(value[1])+dy, 1)]
     for entry,original_uid in sources:
         data = deepcopy(entry.get("wire") or entry.get("props") or {})
+        clear_wire_designation(data, restore_parent=False)
         data["uid"] = uid_map[original_uid]
         net_key = data.get("net_id")
         if net_key is None:net_key = ("unassigned",original_uid)
@@ -50,8 +53,8 @@ def clone_wires(entries, dx, dy, create_net, *, element_ids=()):
         else:
             data.pop("aux_base",None)
             data.pop("aux_connect",None)
-        for key in ("annot_marks","break_marks"):
-            if isinstance(data.get(key),list):data[key] = [point(p) for p in data[key]]
+        if isinstance(data.get("break_marks"), list):
+            data["break_marks"] = [point(p) for p in data["break_marks"]]
         if data.get("cross_ref_pos"):data["cross_ref_pos"] = point(data["cross_ref_pos"])
         result.append(data)
     return result

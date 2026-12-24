@@ -23,20 +23,21 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QSlider, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
                                QStyleOptionButton, QStylePainter, QTableWidget, QTableWidgetItem,
-                               QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+                               QTabWidget, QTextBrowser, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget, QLineEdit)
 
 from .db import (Database, CATEGORIES, CATEGORY_NAMES, SYMBOL_VARIANTS,
                  has_fixed_terminal_connector, resolve_variant, terminal_pin_label)
-from .docx_preview import WordPreviewJob
+from .docx_preview import DocxViewerDialog, WordPreviewJob, render_docx_html
 from .branch_tree import SIDEBAR_INDENT, BranchTree, iter_tree_items
 from .canvas import compute_pin_layout, default_pin_template
 from .cabinet_3d import Cabinet3DView, draw_scene
-from .gallery import record_import, record_import_bytes, type_of_name
+from .gallery import gallery, record_import, record_import_bytes, type_of_name
+from .screen_capture import make_capture_button, run_screen_capture, style_capture_button
 from .gallery_ui import pick_gallery_files
 from .project_device_sync import confirm_called_device_sync, make_device_library_pages
 from .project_filenames import project_filename, project_import_location
-from .import_progress import ImportProgress, LayoutLoadProgress, run_import
+from .import_progress import ExportProgress, ImportProgress, LayoutLoadProgress, run_import
 from .preview_render import PreviewRender
 from .export_target import check_export_target, export_error_message
 from .layout_state import remember_header, remember_splitter
@@ -56,7 +57,7 @@ _INTERNAL_ATTACHMENT_PREFIXES = (LAYOUT_ATT_PREFIX, STP_MESH_PREFIX, LAYOUT_GEOM
 LAYOUT_SRC_DXF = "__dxf__"
 LAYOUT_SRC_STP = "__stp__"
 LAYOUT_SRC_MANUAL = "__manual__"
-# 单个附件上限（与 shared_library.MAX_ATTACHMENT_MB、服务端 max_attachment_mb 默认值一致）
+# 本地手绘轮廓的保存限制，与在线上传无关。
 ATTACHMENT_LIMIT_MB = 5
 GZIP_MAGIC = b"\x1f\x8b"
 
@@ -72,7 +73,7 @@ def _gzip_if_smaller(data):
     """文本类附件（STP 网格 / 手绘轮廓 JSON）用 gzip 存；压不小就原样返回。"""
     raw = bytes(data or b"")
     try:
-        packed = gzip.compress(raw, 9)
+        packed = gzip.compress(raw, 6, mtime=0)
     except (OSError, TypeError):
         return raw
     return packed if len(packed) < len(raw) else raw
@@ -1321,7 +1322,7 @@ class CategoryManagerDialog(QDialog):
 class NewDeviceDialog(QDialog):
     """新建零部件（设备库）：点击“添加至设备库”后才真正入库。
 
-    通用设备库与项目设备库等效，可在此选择归属；两个库中不允许出现同名设备。
+    项目设备库和通用设备库独立命名。
     """
 
     def __init__(self, db, parent=None, category="other", *, subcategory="", scope=None):
@@ -1360,6 +1361,10 @@ class NewDeviceDialog(QDialog):
         self.ed_part.setPlaceholderText(i18n.tr("物料型号（可选）"))
         # 保存到哪个设备库：用标签页直接选择，选择会被记住。
         self.scope_tabs = QTabWidget()
+        self.scope_tabs.tabBar().setDrawBase(False)
+        self.scope_tabs.tabBar().setUsesScrollButtons(False)
+        self.scope_tabs.tabBar().setExpanding(True)
+        self.scope_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         for key, title, hint in (
                 ("global", "通用设备库", "跨项目共享"),
                 ("project", "项目设备库", "仅当前工程")):
@@ -1387,10 +1392,6 @@ class NewDeviceDialog(QDialog):
         form.addRow(i18n.tr("保存到:"), self.scope_tabs)
         form.addRow(self.lbl_term_hint)
         form.addRow(i18n.tr("备注:"), self.ed_remark)
-        self.lbl_warn = QLabel("")
-        theme.set_text_tone(self.lbl_warn, "error")
-        self.lbl_warn.setWordWrap(True)
-        form.addRow(self.lbl_warn)
         body.addWidget(left, 1)
         outer.addLayout(body)
 
@@ -1414,7 +1415,6 @@ class NewDeviceDialog(QDialog):
         self.cb_variant.activated.connect(self._on_variant_activated)
         # 用户改下拉即记住；accept/添加时再写一次保底
         self.scope_tabs.currentChanged.connect(self._on_scope_changed)
-        self.ed_name.textChanged.connect(self._check_name)
         self._sync_pairs(subcategory=subcategory)
 
     def _scope(self):
@@ -1423,9 +1423,8 @@ class NewDeviceDialog(QDialog):
         return str(page.property("device_scope") if page is not None else "global")
 
     def _on_scope_changed(self, *_):
-        """切换来源库即记住选择，下次新建沿用；同时重查跨库重名。"""
+        """切换来源库即记住选择，下次新建沿用。"""
         remember_device_scope(self._scope())
-        self._check_name()
 
     def _on_variant_activated(self, *_):
         """用户手动选择过符号变体，之后切换类型不再覆盖它。"""
@@ -1457,31 +1456,11 @@ class NewDeviceDialog(QDialog):
         _populate_subcategory_combo(self.cb_subcat, self.db, cat, path)
         self.types_changed.emit()
 
-    def _conflict(self):
-        return self.db.other_library_device(self.ed_name.text(), self._scope())
-
-    def _check_name(self, *_):
-        other = self._conflict()
-        if other is None:
-            self.lbl_warn.setText("")
-            return
-        other_lib = "项目设备库" if self._scope() == "global" else "通用设备库"
-        self.lbl_warn.setText(i18n.trf(
-            "名称与{lib}中的“{name}”重复，请修改一个名称后再添加。",
-            lib=i18n.tr(other_lib), name=other['name']))
-
     def _on_add(self):
         name = self.ed_name.text().strip()
         if not name:
             QMessageBox.warning(self, i18n.tr("名称不能为空"),
                                 i18n.tr("请填写零部件名称。"))
-            return
-        self._check_name()
-        if self._conflict() is not None:
-            QMessageBox.warning(
-                self, i18n.tr("名称重复"),
-                i18n.tr("该名称已存在于另一个设备库中。通用设备库与项目设备库等效，"
-                        "请修改一个名称后再添加。"))
             return
         scope = self._scope()
         remember_device_scope(scope)
@@ -1570,6 +1549,10 @@ class _AttachmentPreview(QWidget):
         self.text.setReadOnly(True)
         self.text.viewport().installEventFilter(self)
         self.stack.addWidget(self.text)
+        self.rich = QTextBrowser()
+        self.rich.setOpenExternalLinks(False)
+        self.rich.viewport().installEventFilter(self)
+        self.stack.addWidget(self.rich)
         layout.addWidget(self.stack, 1)
         self.pdf = None
         self._docx_data = None
@@ -1654,10 +1637,22 @@ class _AttachmentPreview(QWidget):
             return
         if pdf_data and self._show_pdf(pdf_data):
             return
+        # 第 4 级兜底：无 Word/WPS/LibreOffice 或转换失败时，直接用内置纯 Python 解析器预览 DOCX
+        banner = i18n.tr({
+            "timeout": "文档转换超时，已使用内置阅读器预览。双击附件可打开原文档。",
+            "unavailable": "未找到可用的文档转换器，已使用内置阅读器预览。双击附件可打开原文档。",
+        }.get(error, "文档转换失败，已使用内置阅读器预览。双击附件可打开原文档。"))
+        html = render_docx_html(self._docx_data, banner=banner)
+        if html:
+            self._kind = "rich"
+            self.rich.setHtml(html)
+            self.zoom.setEnabled(False)
+            self.stack.setCurrentWidget(self.rich)
+            return
         message = {
-            "unavailable": "此电脑需要安装 Microsoft Word 才能预览 DOCX。",
-            "timeout": "Word 生成预览超时。双击附件可打开。",
-        }.get(error, "Word 无法生成此文档的预览。双击附件可打开。")
+            "unavailable": "未找到可用的文档转换器，内置阅读器也无法解析此文档。双击附件可打开。",
+            "timeout": "文档预览超时。双击附件可打开。",
+        }.get(error, "无法生成此文档的预览。双击附件可打开。")
         self.image.set_text(i18n.tr(message))
 
     def _show_text_preview(self):
@@ -1835,6 +1830,11 @@ class DeviceLibraryDialog(QDialog):
         self._filtered_used_device_ids = set()
         self.lib_tabs = QTabWidget()
         self.lib_tabs.setObjectName("deviceLibrarySidebar")
+        _lib_bar = self.lib_tabs.tabBar()
+        _lib_bar.setDrawBase(False)
+        _lib_bar.setUsesScrollButtons(False)
+        _lib_bar.setExpanding(True)
+        _lib_bar.setElideMode(Qt.TextElideMode.ElideRight)
         self.trees = {}
         self.labels = {"global": "通用设备库", "project": "项目设备库"}
         for scope in ("global", "project", "called"):
@@ -1914,10 +1914,6 @@ class DeviceLibraryDialog(QDialog):
         form.addRow(i18n.tr("名称:"), self.ed_name)
         form.addRow(i18n.tr("物料型号:"), self.ed_part)
         form.addRow(i18n.tr("备注:"), self.ed_remark)
-        self.lbl_warn = QLabel("")
-        theme.set_text_tone(self.lbl_warn, "error")
-        self.lbl_warn.setWordWrap(True)
-        form.addRow(self.lbl_warn)
         hint = QLabel(i18n.tr("修改后自动保存（无需手动点击保存）"))
         hint.setStyleSheet("color:palette(mid);")
         form.addRow(hint)
@@ -1964,9 +1960,15 @@ class DeviceLibraryDialog(QDialog):
         self.b_conn_img_gallery.setToolTip(i18n.tr("从本地图库选择线束端插头图示"))
         self.b_conn_img_dxf = QPushButton(i18n.tr("导入 DXF…"))
         self.b_conn_img_dxf.setToolTip(i18n.tr("把 DXF 图示导入到当前选中的插头"))
+        self.b_conn_img_capture = make_capture_button(
+            self, self._capture_conn_img,
+            tooltip="框选屏幕区域，直接作为当前插头的线束端图示",
+            icon_only=False, icon_size=16,
+        )
         self.b_conn_img_clear = QPushButton(i18n.tr("清除图片"))
         ibtns.addWidget(self.b_conn_img_gallery)
         ibtns.addWidget(self.b_conn_img)
+        ibtns.addWidget(self.b_conn_img_capture)
         ibtns.addWidget(self.b_conn_img_dxf)
         ibtns.addWidget(self.b_conn_img_clear)
         ibtns.addStretch(1)
@@ -2031,7 +2033,7 @@ class DeviceLibraryDialog(QDialog):
         self.b_del_pin.setToolTip(i18n.tr("可按住 Ctrl / Shift 多选引脚后一次删除"))
         self.b_exp_pins = QPushButton(i18n.tr("导出引脚表格…"))
         self.b_exp_pins.setToolTip(i18n.tr(
-            "把当前插头 / 端子序号的引脚导出为 Excel 或 CSV（针脚号、"
+            "把当前插头 / 端子序号的引脚导出为 Excel 或 CSV（引脚序号、"
             "引脚类型、引脚定义、备注、排序位置），便于批量编辑"))
         self.b_imp_pins = QPushButton(i18n.tr("导入引脚表格…"))
         self.b_imp_pins.setToolTip(i18n.tr(
@@ -2080,6 +2082,12 @@ class DeviceLibraryDialog(QDialog):
             (self.b_rename_att, "rename", "重命名附件"),
             (self.b_del_att, "delete", "删除"),
         )
+        self.b_capture_att = make_capture_button(
+            self, self._capture_att,
+            tooltip="框选屏幕区域，直接作为当前器件的附件图片保存",
+            icon_only=True, icon_size=20, fixed_size=(34, 34),
+        )
+        abtns.addWidget(self.b_capture_att)
         for button, icon, label in self._attachment_icons:
             button.setIcon(drawing_icons.tool_icon(icon))
             button.setIconSize(QSize(20, 20))
@@ -2087,6 +2095,7 @@ class DeviceLibraryDialog(QDialog):
             button.setToolTip(i18n.tr(label))
             button.setAccessibleName(i18n.tr(label))
             abtns.addWidget(button)
+        self._style_attachment_buttons()
         abtns.addStretch(1)
         v3.addWidget(QLabel(i18n.tr("将文件拖到下方列表即可添加附件。")))
         v3.addWidget(self.att_list, 1)
@@ -2117,8 +2126,14 @@ class DeviceLibraryDialog(QDialog):
         self.b_layout_gallery.setIcon(theme.gallery_icon())
         self.b_layout_gallery.setToolTip(i18n.tr(
             "从本地图库选择图片 / DXF / STP，走与本地导入完全相同的处理链路"))
+        self.b_layout_capture = make_capture_button(
+            self, self._capture_layout_img,
+            tooltip="框选屏幕区域，直接作为当前器件的柜内布局图",
+            icon_only=False, icon_size=16,
+        )
         self.b_layout_clear = QPushButton(i18n.tr("清除"))
         lbtns.addWidget(self.b_layout_img)
+        lbtns.addWidget(self.b_layout_capture)
         lbtns.addWidget(self.b_layout_draw)
         lbtns.addWidget(self.b_layout_dxf)
         lbtns.addWidget(self.b_layout_stp)
@@ -2299,7 +2314,6 @@ class DeviceLibraryDialog(QDialog):
         self.b_close.clicked.connect(self._close)
 
         # 基本信息自动保存（停止输入后写库，切换设备时立即写库）
-        self._last_name = ""
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
@@ -2553,6 +2567,10 @@ class DeviceLibraryDialog(QDialog):
             return  # 切换设备时取消了未保存修改提示
         menu = QMenu(self)
         edit = None
+        eplan = None
+        if isinstance(data, dict) and tree is not self.trees["called"]:
+            eplan = menu.addAction(i18n.tr("导入 EPLAN 设备…"))
+            menu.addSeparator()
         if tree is self.trees["called"] and isinstance(data, int):
             edit_target = self.db.called_device_library_target(data)
             edit = menu.addAction(i18n.tr("修改零部件…"))
@@ -2564,7 +2582,14 @@ class DeviceLibraryDialog(QDialog):
             action.setEnabled(button.isEnabled())
             actions[action] = button
         selected = menu.exec(tree.viewport().mapToGlobal(pos))
-        if edit is not None and selected is edit:
+        if eplan is not None and selected is eplan:
+            from .eplan_dialog import import_eplan
+            scope = "global" if tree is self.trees["global"] else "project"
+            first = import_eplan(self, scope, data["category"], data.get("subcategory") or "")
+            if first is not None:
+                self.refresh_list(first, preserve_expansion=True)
+                self.library_changed.emit()
+        elif edit is not None and selected is edit:
             self.open_device(edit_target)
         elif selected in actions:
             actions[selected].click()
@@ -2655,13 +2680,32 @@ class DeviceLibraryDialog(QDialog):
             category_icons.refresh_tree(tree)
         category_icons.refresh_combo(self.cb_cat)
 
+    def _style_attachment_buttons(self):
+        """统一附件栏图标按钮的边框/背景/悬停态，与截图按钮保持一致。"""
+        colors = theme.palette(theme.current())
+        bg = colors.get("btn_bg", "#eef1f5")
+        border = colors.get("border", "#c8cfd8")
+        hover = colors.get("btn_hover", "#e2ecf8")
+        pressed = colors.get("btn_pressed") or hover
+        css = (
+            f"QToolButton{{padding:0;border:1px solid {border};border-radius:4px;background:{bg};}}"
+            f"QToolButton:hover{{background:{hover};}}"
+            f"QToolButton:pressed{{background:{pressed};}}"
+            f"QToolButton:disabled{{opacity:0.45;}}"
+        )
+        for button, _icon, _label in self._attachment_icons:
+            button.setStyleSheet(css)
+
     def apply_ui_theme(self, _key=None):
         self.called_panel.refresh_icon()
         self._refresh_category_icons()
         for button, icon, _label in self._attachment_icons + self._library_icons:
             button.setIcon(drawing_icons.tool_icon(icon))
+        self._style_attachment_buttons()
         for button in (self.b_conn_img_gallery, self.b_layout_gallery):
             button.setIcon(theme.gallery_icon())
+        for button in (self.b_conn_img_capture, self.b_capture_att, self.b_layout_capture):
+            style_capture_button(button)
         for button in (self.b_conn_up, self.b_conn_down, self.b_pin_up, self.b_pin_down):
             theme.style_toolbar_button(button)
         if self._symbol_editor is not None:
@@ -2673,7 +2717,6 @@ class DeviceLibraryDialog(QDialog):
         self._save_timer.stop()
         self._detail_stack.setCurrentWidget(self._empty_detail)
         self._fixed_terminal_connector = False
-        self._last_name = ""
         self.ed_name.clear()
         self.ed_part.clear()
         self.ed_remark.clear()
@@ -2713,7 +2756,7 @@ class DeviceLibraryDialog(QDialog):
             if is_term else
             "用 Excel / CSV 表格替换当前选中的插头的全部引脚。"))
         self.pin_table.setHorizontalHeaderLabels(
-            [i18n.tr("引脚" if is_term else "针脚号"),
+            [i18n.tr("引脚" if is_term else "引脚序号"),
              *(i18n.tr(label) for label in self.PIN_TABLE_HEADERS[1:-1])])
         self.b_conn_img.setText(i18n.tr("导入端子说明图…" if is_term
                                         else "导入图片…"))
@@ -2763,8 +2806,6 @@ class DeviceLibraryDialog(QDialog):
         self.ed_name.setText(dev["name"])
         self.ed_part.setText(dev["part_number"])
         self.ed_remark.setPlainText(dev["remark"])
-        self._last_name = dev["name"]
-        self.lbl_warn.setText("")
         self._load_connectors(dev)
         self.att_list.clear()
         for a in dev["attachments"]:
@@ -3007,6 +3048,26 @@ class DeviceLibraryDialog(QDialog):
             self.connector_image_changed.emit()
             self._refresh_conn_img(image)
 
+    def _capture_conn_img(self):
+        cid = self._current_conn_id()
+        is_term = self.cb_cat.currentData() == "terminal"
+        label = i18n.tr("端子说明图" if is_term else "插头图片")
+        if cid is None:
+            QMessageBox.information(
+                self, i18n.trf("截取{label}", label=label),
+                i18n.tr("请先在上方插头列表中选择一个插头。"))
+            return
+
+        def _apply(image, png_bytes, _fname):
+            if self._current_conn_id() != cid:
+                return
+            self.db.set_connector_image(cid, png_bytes)
+            self.db.set_connector_gallery_source(cid, None)
+            self.connector_image_changed.emit()
+            self._refresh_conn_img(image)
+
+        run_screen_capture(self, _apply)
+
     def _import_conn_img_from_gallery(self):
         if self._current_conn_id() is None:
             QMessageBox.information(
@@ -3050,7 +3111,7 @@ class DeviceLibraryDialog(QDialog):
             png = _encode_png(image) if not image.isNull() else None
             original = Path(path).read_bytes() if png else None
             if original:
-                record_import_bytes(os.path.basename(path), original, "设备库 · 插头图示 DXF")
+                record_import(path, "设备库 · 插头图示 DXF")
             return image, png, original
 
         try:
@@ -3197,7 +3258,7 @@ class DeviceLibraryDialog(QDialog):
                 full = self.db.get_device_full(device_id)
                 if full is None:
                     return
-                name = self.db.unique_copy_name(full["name"], scope, across_libraries=True)
+                name = self.db.unique_copy_name(full["name"], scope)
                 new_id = self.db.copy_device(device_id, name=name)
                 if new_id is None:
                     return
@@ -3273,30 +3334,11 @@ class DeviceLibraryDialog(QDialog):
         self._flush_autosave(interactive=True)
 
     def _flush_autosave(self, interactive=False, *, preserve_draft=False):
-        """把基本信息写入设备库；跨库同名时提醒并要求修改。"""
+        """把基本信息写入设备库。"""
         if (self._loading or self.current_id is None
                 or self.tree is self.trees["called"]):
             return
         name = self.ed_name.text().strip() or "未命名设备"
-        scope = self.db.device_scope(self.current_id)
-        if name != self._last_name:
-            other = self.db.other_library_device(name, scope, exclude_id=self.current_id)
-            if other is not None:
-                other_lib = "项目设备库" if scope == "global" else "通用设备库"
-                self.lbl_warn.setText(i18n.trf(
-                    "名称与{lib}中的“{name}”重复，请修改一个名称。",
-                    lib=i18n.tr(other_lib), name=other['name']))
-                if interactive:
-                    QMessageBox.warning(
-                        self, i18n.tr("名称重复"),
-                        i18n.trf("设备名称“{name}”已存在于{lib}。"
-                                 "通用设备库与项目设备库等效，必须修改其中一个名称。",
-                                 name=name, lib=i18n.tr(other_lib)))
-                    self._loading = True
-                    self.ed_name.setText(self._last_name)
-                    self._loading = False
-                return
-        self.lbl_warn.setText("")
         # B3：没有布局图时输入框显示 0，保存时不要把库里已有的布局尺寸冲掉
         # （端子排的「单节宽度」属于零件尺寸，始终保存）。
         layout_kw = {}
@@ -3312,7 +3354,8 @@ class DeviceLibraryDialog(QDialog):
                               part_number=self.ed_part.text().strip(),
                               remark=self.ed_remark.toPlainText(),
                               **layout_kw)
-        self._last_name = name
+        if layout_kw:
+            self.db.sync_device_layout(self.current_id, dimensions_only=True)
         item = self.tree.currentItem()
         parent = item.parent() if item and self._selected_tree_data() == self.current_id else None
         group = (parent.data(0, Qt.ItemDataRole.UserRole) or {}) if parent else {}
@@ -3332,6 +3375,7 @@ class DeviceLibraryDialog(QDialog):
         if self._loading or self.current_id is None:
             return
         self.db.update_device(self.current_id, **self._layout_edit_values())
+        self.db.sync_device_layout(self.current_id, dimensions_only=True)
         # C3：旋转角度实时预览（改值立即看到旋转后的布局图）
         if self._detail_tabs.currentWidget() is self._layout_tab:
             self.lbl_layout_img.set_rotation(self.sp_layout_rot.value())
@@ -3627,9 +3671,9 @@ class DeviceLibraryDialog(QDialog):
 
     # ---------- 引脚表格导出 / 导入 ----------
     PIN_FIELDS = ("number", "definition", "description", "remark")
-    PIN_TABLE_HEADERS = ("针脚号", "引脚类型", "引脚定义", "备注", "排序位置")
+    PIN_TABLE_HEADERS = ("引脚序号", "引脚类型", "引脚定义", "备注", "排序位置")
     _PIN_HEADER_ALIASES = {
-        "number": ("针脚号", "引脚编号", "引脚号", "引脚", "编号", "number", "pin"),
+        "number": ("引脚序号", "针脚号", "引脚编号", "引脚号", "引脚", "编号", "number", "pin"),
         "definition": ("引脚类型", "引脚雷丁", "类型", "定义", "definition", "type", "rating", "pin rating"),
         "description": ("说明", "描述", "description", "desc"),
         "remark": ("备注", "remark", "remarks", "note"),
@@ -3758,10 +3802,10 @@ class DeviceLibraryDialog(QDialog):
                  int(p.get("sort_order") or 0)) for p in pins]
         try:
             check_export_target(path)
-            if path.lower().endswith(".csv"):
-                self._write_pin_csv(path, rows)
-            else:
-                self._write_pin_xlsx(path, rows)
+            with ExportProgress(self, "导出引脚表格") as progress:
+                write = self._write_pin_csv if path.lower().endswith(".csv") else self._write_pin_xlsx
+                progress.stage(30, "正在写入引脚表格…")
+                progress.write(lambda: write(path, rows))
         except Exception as exc:
             QMessageBox.warning(self, i18n.tr("导出引脚表格"),
                                 export_error_message(exc, path))
@@ -3796,7 +3840,7 @@ class DeviceLibraryDialog(QDialog):
             QMessageBox.information(
                 self, i18n.tr("导入引脚表格"),
                 i18n.tr("表格里没有可导入的引脚。" if terminal
-                        else "表格里没有可导入的引脚（针脚号不能为空）。"))
+                        else "表格里没有可导入的引脚（引脚序号不能为空）。"))
             return
 
         identity = "position" if terminal else "number"
@@ -3810,11 +3854,11 @@ class DeviceLibraryDialog(QDialog):
             box = QMessageBox(self)
             box.setWindowTitle(i18n.tr("导入引脚表格"))
             box.setText(i18n.trf("表格内重复排序位置：{names}" if terminal
-                                 else "表格内重复针脚号：{names}",
+                                 else "表格内重复引脚序号：{names}",
                                  names="、".join(map(str, dup_in_file[:10]))))
             box.setInformativeText(i18n.tr(
                 "请选择重复排序位置的处理方式（其余引脚正常导入）。" if terminal
-                else "请选择重复针脚号的处理方式（其余引脚正常导入）。"))
+                else "请选择重复引脚序号的处理方式（其余引脚正常导入）。"))
             btn_over = box.addButton(i18n.tr("覆盖同位置引脚" if terminal else "覆盖同名引脚"),
                                      QMessageBox.ButtonRole.AcceptRole)
             btn_skip = box.addButton(i18n.tr("跳过重复行"),
@@ -3853,8 +3897,8 @@ class DeviceLibraryDialog(QDialog):
         if self.current_id is None:
             return
         self.db.update_device_symbol(self.current_id, None)
-        for c in self.db.get_device_full(self.current_id).get("connectors", []):
-            self.db.set_connector_symbol(c["id"], None)
+        connectors = self.db.get_device_full(self.current_id).get("connectors", [])
+        self.db.set_connector_symbols(self.current_id, {c["id"]: None for c in connectors})
         self._reload_symbol_table()
         self.library_changed.emit()
 
@@ -4077,8 +4121,8 @@ class DeviceLibraryDialog(QDialog):
 
             def save_connector_symbols(result):
                 saved = (result or {}).get("connectors", {})
-                for c in conns:
-                    self.db.set_connector_symbol(c["id"], saved.get(f"conn:{c['id']}"))
+                self.db.set_connector_symbols(device_id, {
+                    c["id"]: saved.get(f"conn:{c['id']}") for c in conns})
                 self.library_changed.emit()
 
             self._mount_symbol_editor(dlg, save_connector_symbols)
@@ -4182,6 +4226,25 @@ class DeviceLibraryDialog(QDialog):
         if errors:
             QMessageBox.warning(self, i18n.tr("部分附件未能添加"), "\n".join(errors))
 
+    def _capture_att(self):
+        device_id = self.current_id
+        if device_id is None:
+            return
+
+        def _apply(_image, png_bytes, fname):
+            if self.current_id != device_id:
+                return
+            try:
+                attachment_id = self.db.add_attachment(device_id, fname, png_bytes)
+            except (OSError, sqlite3.DatabaseError) as exc:
+                QMessageBox.warning(self, i18n.tr("保存截图失败"), str(exc))
+                return
+            item = self._append_attachment_item(attachment_id, fname)
+            self.att_list.setCurrentItem(item)
+            self.library_changed.emit()
+
+        run_screen_capture(self, _apply)
+
     def _rename_att(self):
         item = self.att_list.currentItem()
         if item is None:
@@ -4228,8 +4291,9 @@ class DeviceLibraryDialog(QDialog):
         if path:
             try:
                 check_export_target(path)
-                with open(path, "wb") as f:
-                    f.write(blob)
+                with ExportProgress(self, "导出附件") as progress:
+                    progress.stage(30, "正在保存附件…")
+                    progress.write(lambda: Path(path).write_bytes(blob))
             except OSError as exc:
                 QMessageBox.warning(self, i18n.tr("导出附件"), export_error_message(exc, path))
 
@@ -4253,6 +4317,9 @@ class DeviceLibraryDialog(QDialog):
                 import sys
                 subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", path])
         except OSError as exc:
+            if fn.lower().endswith(".docx"):
+                DocxViewerDialog(fn, blob, self).exec()
+                return
             QMessageBox.warning(self, i18n.tr("打开附件"),
                                 i18n.trf("无法打开附件：{err}", err=exc))
 
@@ -4278,7 +4345,7 @@ class DeviceLibraryDialog(QDialog):
             return
         aid = (self.db.device_attachment_id(self.current_id, LAYOUT_ATT_PREFIX)
                if self.current_id is not None else None)
-        if aid is None:
+        if aid is None and not self.db.device_attachment_id(self.current_id, STP_MESH_PREFIX):
             progress.cancel()
             self._show_layout_image()
             self._refresh_layout_3d()
@@ -4298,7 +4365,7 @@ class DeviceLibraryDialog(QDialog):
                                          ("layout_w", "layout_h", "layout_d", "layout_rot"))
         mesh_id = self.db.device_attachment_id(self.current_id, STP_MESH_PREFIX)
         _, blob = self.db.get_attachment(mesh_id) if mesh_id is not None else (None, None)
-        _, preview = self.db.get_attachment(aid) if image is None else (None, None)
+        _, preview = self.db.get_attachment(aid) if image is None and aid else (None, None)
         key = (hashlib.sha256(blob).digest(), width, height, depth, rotation) if blob else None
         cached = self._stp_preview_scenes.get(key)
         build_preview = type(self)._build_layout_preview
@@ -4379,7 +4446,8 @@ class DeviceLibraryDialog(QDialog):
                if self.current_id is not None else None) or {}
         # B3：只有真正导入过布局图（图片 / DXF / STP / 手动绘制）才画三维，
         # 否则显示空框占位，不拿设备默认宽高凑一个灰盒子。
-        if self.current_id is None or self._layout_att_id() is None:
+        if self.current_id is None or (self._layout_att_id() is None
+                                       and not self.db.device_attachment_id(self.current_id, STP_MESH_PREFIX)):
             self.layout_3d.set_scene(Scene())
             return
         iw = float(dev.get("layout_w") or 0)
@@ -4388,6 +4456,9 @@ class DeviceLibraryDialog(QDialog):
         if iw <= 0 or ih <= 0:
             self.layout_3d.set_scene(Scene())
             return
+        # 未填写深度时与柜内布局的示意厚度一致，不改写实际尺寸。
+        if dep <= 0 and self._layout_source(dev) == LAYOUT_SRC_MANUAL:
+            dep = 10.0
         dep = max(0.0, dep)
         rotation = float(dev.get("layout_rot") or 0)
         mesh = None
@@ -4578,20 +4649,39 @@ class DeviceLibraryDialog(QDialog):
                     self.db.delete_attachment(aid)
             self.db.add_attachment(
                 self.current_id, LAYOUT_ATT_PREFIX + os.path.basename(path), blob)
+            self.db.sync_device_layout(self.current_id)
             self._load_detail(layout_image=image)
             self._apply_layout_lock("")
             self.library_changed.emit()
 
+    def _capture_layout_img(self):
+        """截取屏幕区域直接保存为当前器件的柜内布局图。"""
+        device_id = self.current_id
+        if device_id is None:
+            return
+
+        def _apply(image, png_bytes, fname):
+            if self.current_id != device_id:
+                return
+            self._clear_layout_att()
+            for prefix in (STP_MESH_PREFIX, LAYOUT_GEOM_PREFIX):
+                aid = self.db.device_attachment_id(device_id, prefix)
+                if aid is not None:
+                    self.db.delete_attachment(aid)
+            self.db.add_attachment(device_id, LAYOUT_ATT_PREFIX + fname, png_bytes)
+            self.db.sync_device_layout(self.current_id)
+            self._load_detail(layout_image=image)
+            self._apply_layout_lock("")
+            self.library_changed.emit()
+
+        run_screen_capture(self, _apply)
+
     def _clear_layout_img(self):
         if self.current_id is None:
             return
-        self._clear_layout_att()
-        mesh_id = self.db.device_attachment_id(self.current_id, STP_MESH_PREFIX)
-        if mesh_id is not None:
-            self.db.delete_attachment(mesh_id)
-        geom_id = self.db.device_attachment_id(self.current_id, LAYOUT_GEOM_PREFIX)
-        if geom_id is not None:
-            self.db.delete_attachment(geom_id)
+        self.layout_load_progress.cancel()
+        self.db.sync_device_layout(self.current_id, clear=True)
+        self._stp_preview_scenes.clear()
         self._load_detail()
         self.library_changed.emit()
 
@@ -4614,6 +4704,9 @@ class DeviceLibraryDialog(QDialog):
                     for item in (dev or {}).get("attachments") or []):
                 return LAYOUT_SRC_MANUAL
             return ""
+        if any(str(a.get("filename") or "").startswith(STP_MESH_PREFIX)
+               for a in (dev or {}).get("attachments") or []):
+            return LAYOUT_SRC_STP
         return None
 
     def _apply_layout_lock(self, source):
@@ -4678,7 +4771,7 @@ class DeviceLibraryDialog(QDialog):
         """保存布局图（PNG）+ 尺寸 + 深度；STP 另存网格附件。
 
         geom 为手动绘制的向量几何（轮廓 + 标注），下次「手动绘制」继续编辑。
-        网格与轮廓用 gzip 存（读回时自动解压），STP 网格导入不限制文件大小。
+        网格与轮廓用 gzip 存（读回时自动解压），STP 网格及同步副本不限制大小。
         """
         if self.current_id is None:
             return
@@ -4694,6 +4787,13 @@ class DeviceLibraryDialog(QDialog):
                              name=label, size=_mb_text(len(blob)),
                              limit=ATTACHMENT_LIMIT_MB))
                 return
+        png = layout_png if layout_png is not None else self._layout_png_bytes(polys, width, height)
+        if source == LAYOUT_SRC_MANUAL:
+            layout_image = _decode_image_data(png)
+            if layout_image.isNull():
+                QMessageBox.warning(self, "柜内布局图", "无法生成手绘布局图，原图已保留。")
+                return False
+        self.layout_load_progress.cancel()
         self._clear_layout_att()
         old_mesh = self.db.device_attachment_id(self.current_id, STP_MESH_PREFIX)
         if old_mesh is not None:
@@ -4701,7 +4801,6 @@ class DeviceLibraryDialog(QDialog):
         old_geom = self.db.device_attachment_id(self.current_id, LAYOUT_GEOM_PREFIX)
         if old_geom is not None:
             self.db.delete_attachment(old_geom)
-        png = layout_png if layout_png is not None else self._layout_png_bytes(polys, width, height)
         self.db.add_attachment(
             self.current_id,
             LAYOUT_ATT_PREFIX + source + os.path.basename(file_name or "layout.png"),
@@ -4719,7 +4818,10 @@ class DeviceLibraryDialog(QDialog):
         self.db.update_device(self.current_id, layout_w=float(width),
                               layout_h=float(height), layout_d=float(depth),
                               layout_rot=self.sp_layout_rot.value())
+        self.db.sync_device_layout(self.current_id)
         self._load_detail(layout_image=layout_image)
+        if source == LAYOUT_SRC_MANUAL:
+            self._show_layout_image(layout_image)
         self._apply_layout_lock(self._layout_source())
         self.library_changed.emit()
         return True
@@ -4813,7 +4915,7 @@ class DeviceLibraryDialog(QDialog):
         polys = [[(px - minx, py - miny) for px, py in poly] for poly in polys]
         width = max(xs) - minx
         height = max(ys) - miny
-        record_import_bytes(os.path.basename(path), original, "柜内布局图 · 导入 DXF")
+        record_import(path, "柜内布局图 · 导入 DXF")
         return width, height, DeviceLibraryDialog._layout_png_bytes(polys, width, height), original
 
     def _import_layout_stp(self, path=None):
@@ -4844,12 +4946,13 @@ class DeviceLibraryDialog(QDialog):
         dlg = StepFaceDialog(faces, self, file_name=os.path.basename(path), prepared=prepared)
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.basis is None:
             return
-        from .step_io import dumps_mesh, mesh_step_bytes
+        from .step_io import mesh_step_bytes, pack_model
         from .layout_projection import mesh_layout_image
         from .gallery import _encode_png
 
         build_geometry = dlg.geometry_builder()
         simplified = dlg.simplify_model.isChecked()
+        in_gallery = gallery().existing_file(path) is not None
         rotation = self.sp_layout_rot.value()
 
         def prepare():
@@ -4858,22 +4961,27 @@ class DeviceLibraryDialog(QDialog):
             png = _encode_png(image)
             if png is None:
                 raise ValueError("无法生成该视图的可见线图。")
-            step_data = mesh_step_bytes(mesh, simplified=simplified)
+            step_data = (original_step if in_gallery else
+                         mesh_step_bytes(mesh, simplified=simplified, original=original_step))
             try:
                 from .cabinet_native_step import capture_step_solid
-                cad_solid = capture_step_solid(original_step)
+                # 本软件写出的开放面片没有实体，不必再让内核缝合数万张面。
+                surface_only = (b"'OrangeCircuit','OrangeCircuit'" in original_step[:512]
+                                and b"SHELL_BASED_SURFACE_MODEL" in original_step
+                                and b"BREP" not in original_step)
+                cad_solid = None if surface_only else capture_step_solid(original_step)
             except (ImportError, OSError, ValueError, RuntimeError):
                 cad_solid = None
             if cad_solid:
                 mesh["cad_solid"] = cad_solid
-            mesh_bytes = _gzip_if_smaller(dumps_mesh(mesh).encode("utf-8"))
+            mesh_bytes, packed_source = pack_model(mesh, step_data)
             key = (hashlib.sha256(mesh_bytes).digest(), width, height, depth, rotation)
             preview = DeviceLibraryDialog._build_layout_preview(mesh, width, height, depth, rotation)
-            return (width, height, depth), mesh_bytes, png, step_data, image, key, preview
+            return (width, height, depth), mesh_bytes, png, step_data, packed_source, image, key, preview
 
         with ImportProgress(self, "导入 STP") as progress:
             try:
-                (width, height, depth), mesh_bytes, png, step_data, image, key, preview = progress.run(
+                (width, height, depth), mesh_bytes, png, step_data, packed_source, image, key, preview = progress.run(
                     "正在生成三维模型和二维轮廓…", prepare)
             except Exception as exc:
                 progress.hide()
@@ -4882,10 +4990,14 @@ class DeviceLibraryDialog(QDialog):
             self._cache_layout_preview(key, *preview)
             if not self._store_layout(LAYOUT_SRC_STP, os.path.basename(path), [], width, height,
                                       depth, mesh_bytes=mesh_bytes, layout_png=png, layout_image=image,
-                                      gallery_source=step_data):
+                                      gallery_source=packed_source):
+                return
+            if in_gallery:
                 return
             name = os.path.splitext(os.path.basename(path))[0] + ".stp"
-            source = "柜内布局图 · 精简外形" if simplified else "柜内布局图 · 详细外形"
+            source = ("柜内布局图 · 原始模型" if step_data is original_step else
+                      "柜内布局图 · 精简外形" if simplified
+                      else "柜内布局图 · 详细外形")
             item, _duplicate = progress.run("正在保存模型到图库…", lambda: record_import_bytes(
                 name, step_data, source, step_source=step_source))
         if item is None:

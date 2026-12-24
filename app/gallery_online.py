@@ -25,7 +25,7 @@ from . import i18n, theme
 from .gallery import (TYPE_LABELS, gallery, human_size, thumbnail_bytes,
                       is_gallery_file, type_of_name)
 from .gallery_ui import pick_gallery_files
-from .shared_library import (SESSION, AccountDialog, SETTINGS_USER_KEY,
+from .shared_library import (_upload_body, SESSION, AccountDialog, SETTINGS_USER_KEY,
                              ShareError, ShareLoginPanel, SharedClient, _Worker,
                              avatar_cache_paths, avatar_hue, saved_share_url)
 
@@ -119,7 +119,6 @@ class GalleryClient(SharedClient):
         payload = {
             "name": str(name or "未命名"),
             "type": str(type_key or ""),
-            "data_b64": base64.b64encode(bytes(data or b"")).decode("ascii"),
             "desc": str(desc or ""),
             "lib_name": str(lib_name or ""),
             "source": str(source or "客户端上传"),
@@ -128,12 +127,14 @@ class GalleryClient(SharedClient):
             payload["thumb_b64"] = base64.b64encode(bytes(thumb_png)).decode("ascii")
         if path:
             payload["path"] = str(path).replace("\\", "/")
-        return self._post_json_stream("/api/gallery/upload", payload,
+        return self._post_json_stream("/api/gallery/upload", payload, data,
                                       timeout=180, progress=progress)
 
-    def _post_json_stream(self, path, payload, timeout=180, progress=None):
+    def _post_json_stream(self, path, payload, data, timeout=180, progress=None):
         """带百分比的 JSON POST：按 Content-Length 分块发送，逐段回报进度。"""
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        import io
+        source = io.BytesIO(data or b"")
+        total, chunks = _upload_body(payload, len(data or b""), source.read)
         parts = urllib.parse.urlsplit(self.base_url)
         conn_cls = (http.client.HTTPSConnection
                     if parts.scheme.lower() == "https" else http.client.HTTPConnection)
@@ -142,7 +143,7 @@ class GalleryClient(SharedClient):
             kwargs["context"] = self._ssl_context()
         conn = conn_cls(parts.hostname or "", parts.port, **kwargs)
         headers = self._headers(True)
-        headers["Content-Length"] = str(len(body))
+        headers["Content-Length"] = str(total)
         headers["Accept"] = "application/json"
         target = (parts.path or "") + (parts.query and ("?" + parts.query) or "") + path
         try:
@@ -150,11 +151,8 @@ class GalleryClient(SharedClient):
             for key, val in headers.items():
                 conn.putheader(key, val)
             conn.endheaders()
-            total = max(1, len(body))
             sent = 0
-            step = 256 * 1024
-            while sent < len(body):
-                chunk = body[sent:sent + step]
+            for chunk in chunks:
                 conn.send(chunk)
                 sent += len(chunk)
                 if progress:
@@ -1659,10 +1657,10 @@ class OnlineGalleryDialog(QDialog):
         if not self._user:
             QMessageBox.information(self, "共享图库（在线）", "请先登录后再上传。")
             return
-        items = self.local_lib.scan()
+        items = self.local_lib.package_items()
         if not items:
             QMessageBox.information(self, "共享图库（在线）",
-                                    "本地图库是空的，没有可上传的内容。")
+                                    "没有可打包的图库文件。整库上传会跳过“软件导入”目录。")
             return
         meta = self._ask_upload_meta("上传整个本地图库")
         if not meta:
@@ -1679,7 +1677,8 @@ class OnlineGalleryDialog(QDialog):
 
         def job(progress):
             progress(0, "正在打包本地图库…")
-            self.local_lib.export_zip(tmp, with_thumbs=True)
+            if not self.local_lib.export_zip(tmp, with_thumbs=True):
+                raise ValueError("没有可上传的图库文件。")
             with open(tmp, "rb") as f:
                 raw = f.read()
             try:

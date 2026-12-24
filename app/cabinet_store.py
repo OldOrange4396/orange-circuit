@@ -862,7 +862,7 @@ class CabinetStore:
                         quantity=1, single_w=0, single_h=0, label="", scale=1,
                         kind="device", length=0, width=0, points="",
                         dims="", part_id=0, locked=0, mirror_x=0, mirror_y=0,
-                        z=0, name_style=""):
+                        z=0, name_style="", model=None):
         pts = points if isinstance(points, str) else json.dumps(
             points or [], ensure_ascii=False)
         ds = dims if isinstance(dims, str) else json.dumps(
@@ -873,6 +873,8 @@ class CabinetStore:
                 device_id=device_id, connector_id=-part_id if part_id < 0 else None)
             if part_id < 0:
                 part_id = -ref["connector_id"]
+            if model:
+                self.db.save_layout_model(ref["device_id"], *model)
             cur = self.db.conn.execute(
                 "INSERT INTO cabinet_layout_items(cabinet_id, face, device_id, x, y, "
                 "rotation, z, scale, quantity, single_w, single_h, label, kind, "

@@ -143,8 +143,9 @@ class LibraryPanel(QWidget):
         self.tabs.setObjectName("deviceLibrarySidebar")
         self.tabs.setProperty("compactSidebar", True)
         self.tabs.tabBar().setDrawBase(False)
-        self.tabs.tabBar().setExpanding(False)
-        self.tabs.tabBar().setUsesScrollButtons(True)
+        self.tabs.tabBar().setExpanding(True)
+        self.tabs.tabBar().setUsesScrollButtons(False)
+        self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.trees = {}
         for scope in ("global", "project", "called"):
             tree = BranchTree()
@@ -384,8 +385,10 @@ class LibraryPanel(QWidget):
         act_new = menu.addAction(i18n.tr("新建零部件") if is_category else
                                  i18n.trf("{lib}：新增设备…", lib=i18n.tr(lib_label)))
         act_new.setEnabled(not called_tree)
+        act_eplan = None
         type_actions = {}
         if is_category and not called_tree:
+            act_eplan = menu.addAction(i18n.tr("导入 EPLAN 设备…"))
             category = data["category"]
             path = data.get("subcategory") or ""
             fixed = category_presentation.fixed_category(category, path)
@@ -424,6 +427,13 @@ class LibraryPanel(QWidget):
             if manager.modified:
                 self.refresh()
                 self.library_changed.emit()
+        elif chosen is act_eplan:
+            from .eplan_dialog import import_eplan
+            first = import_eplan(self, scope, category, path)
+            if first is not None:
+                self.refresh()
+                self.library_changed.emit()
+                self._select_device(scope, first)
         elif chosen is act_new:
             dlg = NewDeviceDialog(
                 self.db, self, category=data["category"] if is_category else "other",
@@ -469,8 +479,7 @@ class LibraryPanel(QWidget):
         if not name:
             QMessageBox.warning(self, i18n.tr("复制设备"), i18n.tr("名称不能为空。"))
             return None
-        if (self.db.device_name_in_scope(name, scope) is not None
-                or self.db.other_library_device(name, scope) is not None):
+        if self.db.device_name_in_scope(name, scope) is not None:
             QMessageBox.warning(
                 self, i18n.tr("名称重复"),
                 i18n.trf("名称“{name}”已存在，请换一个名称。", name=name))

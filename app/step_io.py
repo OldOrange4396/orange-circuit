@@ -1678,7 +1678,152 @@ def dumps_mesh(mesh):
     return json.dumps(mesh, separators=(",", ":"))
 
 
-def mesh_step_bytes(mesh, *, simplified=True):
+def reduce_mesh(mesh, max_faces):
+    """按目标三角面数聚类减面，保留 STP 的真实外形与深度台阶。"""
+    if not mesh:
+        return None
+    faces = mesh.get("faces") or []
+    verts = mesh.get("verts") or []
+    if max_faces <= 0 or len(faces) <= max_faces:
+        return mesh
+    import numpy as np
+
+    # 只处理副本。按顶点归格，避免每次尝试都用 Python 遍历所有三角形。
+    points = np.asarray(verts, dtype=np.float64)
+    if any(len(face) != 3 for face in faces):
+        return mesh
+    indices = np.asarray(faces, dtype=np.int64)
+    if (points.ndim != 2 or points.shape[1] != 3 or indices.ndim != 2
+            or indices.shape[1] != 3 or indices.min() < 0 or indices.max() >= len(points)
+            or not np.isfinite(points).all()):
+        return mesh
+    local = points - points.min(axis=0)
+    diagonal = float(np.linalg.norm(local.max(axis=0)))
+    if diagonal <= 0:
+        return mesh
+    cell = diagonal * min(0.005, 0.1 / math.sqrt(max_faces))
+    best = None
+    for _ in range(16):
+        # 短轴单独分层，避免薄件正背面合并；大场景使用更粗的预览层级。
+        layers = min(8, max(2, int(math.sqrt(max_faces / 110))))
+        pitch = np.clip(local.max(axis=0) / layers, cell / 32, cell)
+        grid = np.floor(local / pitch).astype(np.int64)
+        # 三个方向各自使用独立的整数位段。
+        keys = (grid[:, 0] << 32) | (grid[:, 1] << 16) | grid[:, 2]
+        _, representatives, remap = np.unique(keys, return_index=True, return_inverse=True)
+        a, b, c = remap.reshape(-1)[indices].T
+        valid = (a != b) & (b != c) & (a != c)
+        if not valid.any():
+            break
+        tri = np.column_stack((a[valid], b[valid], c[valid]))
+        if len(tri) <= max(10000, 4 * max_faces):
+            ordered = np.sort(tri, axis=1)
+            n = len(representatives)
+            _, unique = np.unique((ordered[:, 0]*n + ordered[:, 1])*n + ordered[:, 2],
+                                  return_index=True)
+            tri = tri[unique]
+        # 选择离格子中心最近的实际顶点，并优先保留极值点。
+        center = (grid + 0.5) * pitch
+        distance = np.sum((local - center)**2, axis=1)
+        groups = remap.reshape(-1)
+        nearest = np.full(len(representatives), np.inf)
+        np.minimum.at(nearest, groups, distance)
+        chosen = np.flatnonzero(distance == nearest[groups])
+        representatives[groups[chosen]] = chosen
+        extrema = np.r_[points.argmin(axis=0), points.argmax(axis=0)]
+        representatives[groups[extrema]] = extrema
+        best = points[representatives], tri
+        if len(tri) <= max_faces or cell >= diagonal * 0.3:
+            break
+        cell *= min(1.8, max(1.08, (len(tri) / max_faces)**0.38))
+    if best is None:
+        return mesh
+    vertices, triangles = best
+    # 保留原始极值点，布局按顶点范围确定尺寸和安装面位置。
+    from .visible_edges import installation_view_sign
+    return {"verts": np.vstack((vertices, points[extrema])).tolist(),
+            "preview_direction": mesh.get("preview_direction") or installation_view_sign(mesh, verts),
+            "faces": triangles.tolist(), "size": mesh.get("size"),
+            "w_install": mesh.get("w_install", 0.0)}
+
+
+def _compact_boundaries(records, tolerance=0.04):
+    """只简化图库 STEP 的共享边，保留分叉点、尖角和模型极值点。"""
+    from collections import defaultdict
+
+    neighbors = defaultdict(set)
+    loops = []
+    for face in records:
+        for loop in (face["outer"], *face["holes"]):
+            points = [tuple(p) for p in loop]
+            loops.append(points)
+            for i, p in enumerate(points):
+                q = points[i-1]
+                if q != p:
+                    neighbors[p].add(q)
+                    neighbors[q].add(p)
+    keep = set()
+    for p, linked in neighbors.items():
+        if len(linked) != 2:
+            keep.add(p)
+            continue
+        a, b = linked
+        u, v = _sub(a, p), _sub(b, p)
+        if _dot(u, v) > -0.94 * math.sqrt(_dot(u, u) * _dot(v, v)):
+            keep.add(p)
+    if neighbors:
+        for axis in range(3):
+            keep.add(min(neighbors, key=lambda p: p[axis]))
+            keep.add(max(neighbors, key=lambda p: p[axis]))
+    # 两相邻面共用同一组保留点，防止独立抽稀后接缝开裂。
+    for pts in loops:
+        if len(pts) <= 4:
+            keep.update(pts)
+            continue
+        cuts = [i for i, p in enumerate(pts) if p in keep]
+        if len(cuts) < 2:
+            start = cuts[0] if cuts else 0
+            reduced = _rdp_closed(pts[start:] + pts[:start], tolerance)
+            keep.update(reduced if len(reduced) >= 3 else pts)
+        else:
+            cuts.append(cuts[0] + len(pts))
+            for i, j in zip(cuts, cuts[1:]):
+                if j > i + 1:
+                    chain = pts[i:j+1] if j < len(pts) else pts[i:] + pts[:j-len(pts)+1]
+                    keep.update(_rdp(chain, tolerance))
+        if sum(p in keep for p in pts) < 3:
+            keep.update(pts)
+    def compact(loop):
+        return [p for p in loop if tuple(p) in keep]
+    return [dict(face, outer=compact(face["outer"]),
+                 holes=[compact(loop) for loop in face["holes"]]) for face in records]
+
+
+def _planar_pairs(triangles):
+    """圆柱等条带相邻三角面共面时合成四边形，不改变边界。"""
+    pending = None
+    for tri in triangles:
+        if pending is not None:
+            shared = [p for p in pending if p in tri]
+            if len(shared) == 2:
+                a, b = shared
+                u = next(p for p in pending if p not in shared)
+                v = next(p for p in tri if p not in shared)
+                n = _newell(pending)
+                if (abs(_dot(_sub(v, a), n)) < 1e-6 and
+                        _dot(_cross(_sub(b, a), _sub(u, a)),
+                             _cross(_sub(b, a), _sub(v, a))) < 0):
+                    quad = [u, a, v, b]
+                    yield quad if _dot(_newell(quad), n) > 0 else quad[::-1]
+                    pending = None
+                    continue
+            yield pending
+        pending = tri
+    if pending is not None:
+        yield pending
+
+
+def _write_mesh_step(mesh, *, simplified=True, tolerance=0.04):
     """把外部网格写成毫米制 STEP，内容固定以支持图库去重。"""
     vertices = mesh.get("verts") or []
     triangles = mesh.get("faces") or []
@@ -1687,19 +1832,38 @@ def mesh_step_bytes(mesh, *, simplified=True):
     records = []
 
     def entity(body):
-        records.append(f"#{len(records) + 1}={body};")
+        record = f"#{len(records) + 1}={body};"
+        records.append(record)
         return f"#{len(records)}"
 
     from collections import Counter
 
     points = {}
+    directions = {}
+    planes = {}
     edges = Counter()
     faces = []
 
+    def real(value):
+        text = format(float(value), ".12g").upper()
+        mantissa, sep, exponent = text.partition("E")
+        return mantissa + ("" if "." in mantissa else ".") + sep + exponent
+
+    def plane_ref(point, normal):
+        axis = tuple(round(d, 8) for d in normal)
+        key = (axis, round(_dot(point, axis), 6))
+        if key not in planes:
+            if axis not in directions:
+                coords = ",".join(real(d) for d in axis)
+                directions[axis] = entity(f"DIRECTION('',({coords}))")
+            place = entity(f"AXIS2_PLACEMENT_3D('',{point_ref(point)},{directions[axis]},$)")
+            planes[key] = entity(f"PLANE('',{place})")
+        return planes[key]
+
     def point_ref(point):
-        key = tuple(point)
+        key = tuple(round(v, 4) for v in point) if simplified else tuple(point)
         if key not in points:
-            coords = ",".join(format(float(value), ".12g") for value in point)
+            coords = ",".join(real(value) for value in key)
             points[key] = entity(f"CARTESIAN_POINT('',({coords}))")
         return points[key]
 
@@ -1727,31 +1891,37 @@ def mesh_step_bytes(mesh, *, simplified=True):
             kind = "FACE_OUTER_BOUND" if index == 0 else "FACE_BOUND"
             bounds.append(entity(f"{kind}('',{loop},.T.)"))
         if bounds:
-            faces.append(entity(f"FACE('',({','.join(bounds)}))"))
+            plane = plane_ref(outer[0], normal)
+            faces.append(entity(f"FACE_SURFACE('',({','.join(bounds)}),{plane},.T.)"))
 
     outlines = mesh.get("exterior_faces") or []
     if outlines:
+        if simplified:
+            outlines = _compact_boundaries(outlines, tolerance)
         for face in outlines:
             outer = face["outer"]
             if face["plane"]:
                 # 一个平面对应一个 STEP 面，保留凹边和孔，不写入三角接缝。
                 add_face(outer, face["holes"])
             else:
-                for triangle in _face_tris(outer, face["normal"], holes=face["holes"], detail=True):
-                    add_face(triangle)
+                tris = _face_tris(outer, face["normal"], holes=face["holes"], detail=True)
+                for polygon in _planar_pairs(tris):
+                    add_face(polygon)
     else:
         for triangle in triangles:
             add_face([vertices[index] for index in triangle])
     if not faces:
         raise ValueError("模型外形为空，无法保存到图库。")
     closed = all(count == 2 for count in edges.values())
-    shell_kind = "CLOSED_SHELL" if closed else "OPEN_SHELL"
-    shell = entity(f"{shell_kind}('',({','.join(faces)}))")
     if closed:
+        shell = entity(f"CLOSED_SHELL('',({','.join(faces)}))")
         model = entity(f"FACETED_BREP('',{shell})")
         representation = "FACETED_BREP_SHAPE_REPRESENTATION"
     else:
-        model = entity(f"SHELL_BASED_SURFACE_MODEL('',({shell}))")
+        # 限制开放壳的规模，避免 CAD 内核在单个巨型壳内做全量配对。
+        shells = [entity(f"OPEN_SHELL('',({','.join(faces[i:i+200])}))")
+                  for i in range(0, len(faces), 200)]
+        model = entity(f"SHELL_BASED_SURFACE_MODEL('',({','.join(shells)}))")
         representation = "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
     length = entity("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
     angle = entity("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
@@ -1763,7 +1933,16 @@ def mesh_step_bytes(mesh, *, simplified=True):
         f" GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({uncertainty}))"
         f" GLOBAL_UNIT_ASSIGNED_CONTEXT(({length},{angle},{solid_angle}))"
         " REPRESENTATION_CONTEXT('',''))")
-    entity(f"{representation}('',({model}),{context})")
+    shape_rep = entity(f"{representation}('',({model}),{context})")
+    app = entity("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    entity(f"APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,{app})")
+    product_context = entity(f"PRODUCT_CONTEXT('',{app},'mechanical')")
+    product = entity(f"PRODUCT('Exterior','Exterior','',({product_context}))")
+    formation = entity(f"PRODUCT_DEFINITION_FORMATION('','',{product})")
+    definition_context = entity(f"PRODUCT_DEFINITION_CONTEXT('part definition',{app},'design')")
+    definition = entity(f"PRODUCT_DEFINITION('design','',{formation},{definition_context})")
+    shape = entity(f"PRODUCT_DEFINITION_SHAPE('','',{definition})")
+    entity(f"SHAPE_DEFINITION_REPRESENTATION({shape},{shape_rep})")
     description = "Simplified exterior" if simplified else "Detailed exterior"
     header = (
         "ISO-10303-21;\nHEADER;\n"
@@ -1771,6 +1950,20 @@ def mesh_step_bytes(mesh, *, simplified=True):
         "FILE_NAME('exterior.stp','',(''),(''),'OrangeCircuit','OrangeCircuit','');\n"
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n")
     return (header + "\n".join(records) + "\nENDSEC;\nEND-ISO-10303-21;\n").encode("ascii")
+
+
+def mesh_step_bytes(mesh, *, simplified=True, original=None):
+    """精简仅优化曲边，生成文件更大时复用原件。详细模式直接保留原件。"""
+    if original and not simplified:
+        return original
+    data = _write_mesh_step(mesh, simplified=simplified)
+    return original if original and len(original) <= len(data) else data
+
+
+def pack_model(mesh, step_data):
+    """无损压缩完整网格和图库同步副本，保留 CAD 实体。"""
+    blob = gzip.compress(dumps_mesh(mesh).encode("utf-8"), 6, mtime=0)
+    return blob, gzip.compress(step_data, 6, mtime=0)
 
 
 def mesh_stats(mesh):

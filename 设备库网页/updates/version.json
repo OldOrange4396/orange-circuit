@@ -1,8 +1,9 @@
 {
-  "version": "0.1",
-  "release_date": "2026-11-11",
-  "notes": "首个在线更新清单。发布新版本时请修改 version、release_date、notes、url、size、sha256，并把安装包放在同一目录。",
-  "url": "",
-  "size": 0,
-  "sha256": ""
+    "version":  "0.4.6",
+    "release_date":  "2026-12-22",
+    "notes":  "橘子电气 0.4.6",
+    "url":  "OrangeCircuit-0.4.6-安装程序.exe",
+    "size":  262616718,
+    "sha256":  "173d42d5d957b2cfa492bd0dc8e2bc9da93d37e5cea56a16abce9b892c2485a6",
+    "force":  false
 }

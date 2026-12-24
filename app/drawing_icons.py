@@ -141,6 +141,12 @@ def mode_icon(kind, color=None, *, stroke_width=theme.TOOL_STROKE_WIDTH):
                 p.drawLine(QPointF(13.6, 1.5), QPointF(15.7, 3.9))
                 p.drawLine(QPointF(18.6, 1.5), QPointF(15.7, 3.9))
                 p.drawLine(QPointF(15.7, 3.9), QPointF(15.7, 6.4))
+        elif kind == "wire_trim":
+            p.setPen(_pen())
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for y in (5, 15):
+                p.drawEllipse(QPointF(5, y), 2.6, 2.6)
+                p.drawLine(QPointF(7, y + (10-y)*0.4), QPointF(18, 10+(10-y)*1.3))
         elif kind == "wire_break":
             # 中断点：一条横线 + 横线中间一个叉（×），横线穿过叉的中心
             p.setPen(_pen())

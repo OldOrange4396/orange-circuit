@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .color_dialog import choose_color
+from .import_progress import ExportProgress
 from .export_target import check_export_target, export_error_message
 from .layout_state import remember_splitter
 from .harness_graphics import HarnessGraphics, SHAPE_MODES
@@ -47,7 +48,7 @@ from .canvas import (SchematicScene, _dist_to_polyline, _fit_frame_text, _frame_
                      _wire_at_break, _with_opacity, cross_block_wire_names, cross_blocks_by_uid,
                      wire_color_hex, wire_color_name,
                      ImageItem, ShapeItem, WIRE_FIND_COLORS, wire_bundle_color, wire_find_color, wires_joined)
-from .db import (FRAME_CONTENT_DEFAULTS, FRAME_CONTENT_KEYS, FRAME_DEFAULTS,
+from .db import (FRAME_CONTENT_DEFAULTS, FRAME_CONTENT_KEYS, FRAME_DEFAULTS, harness_page_numbers,
                  frame_size_px, plug_display_name)
 
 MIME_HARNESS = "application/x-harness-connector"
@@ -55,16 +56,13 @@ STATE_KEY = "harness_state"
 DOC_VERSION = 3
 FRAME_MAX = 20000
 USED_COLOR = "#2e7d32"
-# 5：连接点两种颜色 —— 电缆↔电缆 = 黑，电缆↔设备（表格/插头）= 红
 CONN_BLACK = "#000000"
-CONN_RED = "#d32f2f"
 CONN_RADIUS = 3.5          # 实心圆半径 → 直径 7px（要求 6~8px）
 CONN_HIT_TOL = 12.0        # 命中半径（要求 ≥12px）
 CONN_FOCUS_COLOR = "#ffd400"   # 连接点被选中：黄色环（悬停仍为蓝环）
 # 18：未连接端头的小叉（×）。固定屏幕像素，正交/缩放不改变大小。
 OPEN_END_ARM = 4.0             # 叉臂半长 → 总宽 8px，只压住端头不沿线段延伸
 OPEN_END_PEN = 1.2
-OPEN_END_COLOR = "#37474f"     # 电缆无线束颜色时的中性深色
 # 15：连接点/锚点的统一容差口径（命中判定、孤立点清理、整条拖动判定共用）
 CONNECT_TOL = 3.0
 # 15：整条拖动后仍认为端点挂在锚点上的最大偏移；超过即解挂，避免红点漂移。
@@ -337,7 +335,7 @@ def _annot_color_label(value):
 
 
 def _legacy_bundle_color():
-    """Preserve the old drawing-wide color for cables from earlier projects."""
+    """Read the old local preference as a default for new drawings."""
     return wire_color_hex(harness_config.text("bundle_color", ""))
 
 
@@ -393,6 +391,44 @@ def _point_line_dist(px, py, a, b, length):
         return math.hypot(px - a[0], py - a[1])
     dx, dy = float(b[0]) - float(a[0]), float(b[1]) - float(a[1])
     return abs((px - a[0]) * dy - (py - a[1]) * dx) / length
+
+
+def _offset_polyline(pts, offset):
+    """把二维折线沿法线方向平移 offset 像素（用于主/子线共束时的并排多色绘制）。"""
+    if abs(offset) < 1e-6 or len(pts) < 2:
+        return [tuple(p[:2]) for p in pts]
+    coords = [(float(p[0]), float(p[1])) for p in pts]
+    normals = []
+    for i in range(len(coords) - 1):
+        dx = coords[i + 1][0] - coords[i][0]
+        dy = coords[i + 1][1] - coords[i][1]
+        seg_len = math.hypot(dx, dy)
+        if seg_len > 1e-6:
+            normals.append((-dy / seg_len, dx / seg_len))
+        else:
+            normals.append((0.0, 0.0))
+    out = []
+    for i, (x, y) in enumerate(coords):
+        if i == 0:
+            nx, ny = normals[0]
+            out.append((x + nx * offset, y + ny * offset))
+        elif i == len(coords) - 1:
+            nx, ny = normals[-1]
+            out.append((x + nx * offset, y + ny * offset))
+        else:
+            n1, n2 = normals[i - 1], normals[i]
+            mx, my = n1[0] + n2[0], n1[1] + n2[1]
+            mlen = math.hypot(mx, my)
+            if mlen < 1e-6:
+                nx, ny = n2
+                out.append((x + nx * offset, y + ny * offset))
+            else:
+                mx /= mlen
+                my /= mlen
+                dot = max(0.35, mx * n2[0] + my * n2[1])
+                scale = min(1.8, 1.0 / dot)
+                out.append((x + mx * offset * scale, y + my * offset * scale))
+    return out
 
 
 def _segments_overlap(a1, a2, b1, b2, tol=3.0):
@@ -1178,12 +1214,47 @@ class _CardImage(_DragBlock):
                 painter.fillRect(light.rect(), QColor("#ffffff"))
                 painter.end()
                 self.pan._dark_dxf = QPixmap.fromImage(light)
+            else:
+                # 图片提取的黑白/深色线稿插头图：暗色模式下反色为亮白线条，避免黑线隐身在暗色画布上
+                dark_img = self._make_dark_lineart(image)
+                if dark_img is not None:
+                    self.pan._dark_dxf = QPixmap.fromImage(dark_img)
             self.has_image = True
             self.pan.set_pixmap(QPixmap.fromImage(image))
             return
         self.has_image = False
         # 没有导入插头图示 → 画叉占位，界面上一眼可辨
         self.pan.set_pixmap(self._placeholder(i18n.tr("（未导入插头图示）"), cross=True))
+
+    @staticmethod
+    def _make_dark_lineart(image):
+        """判断去白底后的普通图片是否为深色/黑白线稿；若是则返回 RGB 反色版本供暗色模式显示。"""
+        w, h = image.width(), image.height()
+        total = w * h
+        if total <= 0:
+            return None
+        pixels = image.constBits()
+        step = max(1, total // 4000)
+        opaque = 0
+        colorful = 0
+        dark = 0
+        for idx in range(0, total, step):
+            o = idx * 4
+            r, g, b, a = pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]
+            if a < 24:
+                continue
+            opaque += 1
+            if max(r, g, b) - min(r, g, b) > 36:
+                colorful += 1
+            if (r + g + b) < 450:
+                dark += 1
+        if opaque == 0:
+            return None
+        if colorful / opaque <= 0.15 and dark / opaque >= 0.55:
+            inv = image.copy()
+            inv.invertPixels(QImage.InvertMode.InvertRgb)
+            return inv
+        return None
 
     def outline_segments(self):
         """DXF 保留原线段，普通图片沿透明区域边缘提取轮廓。"""
@@ -1900,7 +1971,7 @@ class _CardTable(_DragBlock):
         return max(0, self._group_count() - 1) * _CardGridTable.GROUP_GAP
 
     def _min_width(self):
-        return max(120, sum(self._min_col_widths) * self._group_count() + self._gap_width() + 2)
+        return max(80, sum(self._min_col_widths) * self._group_count() + self._gap_width() + 2)
 
     def _min_total_h(self):
         rows = max(1, self.table.rowCount())
@@ -2038,10 +2109,8 @@ class _CardTable(_DragBlock):
                        else drawing_languages.display(self.parentWidget(), "harness", text)
                        for field, text in enumerate(self.HEADERS)]
             t.setHorizontalHeaderLabels((headers + [""]) * (groups - 1) + headers)
-            head_metrics = QFontMetricsF(t.horizontalHeader().font())
-            body_metrics = QFontMetricsF(t.font())
-            mins = [max(10, math.ceil(head_metrics.horizontalAdvance(text)) + 8)
-                    for text in headers]
+            # 保持紧凑的列宽下限，不因后续标注了较长线号（如 GND/2/3/10）或切换 DPI 就强制撑大用户已排好版的表格宽度
+            mins = [16] * self.FIELD_COUNT
             for c, column in enumerate(columns):
                 r = 0
                 for pin_index, wires in column:
@@ -2051,7 +2120,6 @@ class _CardTable(_DragBlock):
                     for row in wires:
                         for f in range(self.FIELD_COUNT):
                             item = self._field_item(row, f)
-                            mins[f] = max(mins[f], math.ceil(body_metrics.horizontalAdvance(item.text())) + 8)
                             if f == 0:
                                 item.setData(Qt.ItemDataRole.UserRole, pin_index)
                             t.setItem(r, first_col + f, item)
@@ -2088,13 +2156,6 @@ class _CardTable(_DragBlock):
                 body_h = max(self._row_min * rows, round(old_body_h * rows / old_rows))
                 height = self.TITLE_H + self._head_h + body_h + 1
                 self._explicit_h = height
-        if fit_widths:
-            weights = [self._col_weights[i % len(self._col_weights)]
-                       for i in range(count)]
-            mins = self._min_col_widths * groups
-            # 多组表格可能已经压到各列最小宽度，按预览比例扩大到所需最小总宽。
-            required = math.ceil(sum(weights) * max(m / w for m, w in zip(mins, weights)))
-            width = max(width, required + self._gap_width() + 2)
         if width != self.width() or height != self.height():
             self.resize(width, height)
         self._relayout()
@@ -2855,6 +2916,7 @@ class _HarnessCanvas(QWidget):
         self.wire_path_segments = {}
         self.wire_path_styles = {}
         self.wire_path_branch_edges = {}
+        self.wire_path_junctions = []
         self.interaction = "none"     # none / draw / length
         self._points = []
         self._cursor = None
@@ -5672,7 +5734,7 @@ class _HarnessCanvas(QWidget):
     def set_selected_wire(self, name):
         self.set_selected_wires([name] if name else [])
 
-    def set_wire_path(self, seg_map, styles=None, branch_edges=None):
+    def set_wire_path(self, seg_map, styles=None, branch_edges=None, junctions=None):
         """2：设置选中线号的连通路径（uid → 段索引列表）；空表示不高亮。"""
         clean = {}
         for uid, idxs in (seg_map or {}).items():
@@ -5684,12 +5746,15 @@ class _HarnessCanvas(QWidget):
                 clean[str(uid)] = vals
         styles = styles or {}
         branch_edges = branch_edges or {}
+        junctions = list(junctions or ())
         if (clean == self.wire_path_segments and styles == self.wire_path_styles
-                and branch_edges == self.wire_path_branch_edges):
+                and branch_edges == self.wire_path_branch_edges
+                and junctions == self.wire_path_junctions):
             return
         self.wire_path_segments = clean
         self.wire_path_styles = styles
         self.wire_path_branch_edges = branch_edges
+        self.wire_path_junctions = junctions
         self.update()
 
     def set_selected_wires(self, names):
@@ -5719,8 +5784,8 @@ class _HarnessCanvas(QWidget):
         return out
 
     def bundle_render_color(self, bundle):
-        """Cable drawing color, independent of the schematic wire annotations."""
-        explicit = bundle.get("draw_color") or _legacy_bundle_color()
+        """Read the cable color from the saved drawing and schematic wire data."""
+        explicit = bundle.get("draw_color")
         if explicit:
             return explicit
         order = []
@@ -7166,19 +7231,24 @@ class _HarnessCanvas(QWidget):
         f.setPointSizeF(float(st["pt"]) * float(getattr(self, "text_scale", 1.0)))
         return f, st["color"], QFontMetricsF(f)
 
-    def _paint_open_end(self, p, pt, color=None):
+    def _bundle_ink(self):
+        return QColor("#000000" if self.export_mode else "#ffffff")
+
+    def _bundle_outline(self):
+        return not self.export_mode and not self._dark_paper()
+
+    def _paint_open_end(self, p, pt, color, outline=False):
         """18：悬空端头的小叉（×）。固定像素尺寸，不遮挡线体。"""
-        c = QColor(str(color or ""))
-        if not c.isValid():
-            c = QColor(BUNDLE_COLOR if self._dark_paper() else OPEN_END_COLOR)
-        c = self._drawing_ink(c)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(c, OPEN_END_PEN, Qt.PenStyle.SolidLine,
-                      Qt.PenCapStyle.RoundCap))
         x, y = float(pt[0]), float(pt[1])
         a = OPEN_END_ARM
-        p.drawLine(QPointF(x - a, y - a), QPointF(x + a, y + a))
-        p.drawLine(QPointF(x + a, y - a), QPointF(x - a, y + a))
+        strokes = [(color, OPEN_END_PEN)]
+        if outline:
+            strokes.insert(0, (QColor(BUNDLE_COLOR), OPEN_END_PEN + 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for ink, width in strokes:
+            p.setPen(QPen(ink, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(x - a, y - a), QPointF(x + a, y + a))
+            p.drawLine(QPointF(x + a, y - a), QPointF(x - a, y + a))
 
     @staticmethod
     def _paint_segment_path(painter, points):
@@ -7189,6 +7259,9 @@ class _HarnessCanvas(QWidget):
         f_b, col_b, fm_b = self._annot_font("bundle")
         f_c, col_c, fm_c = self._annot_font("conn")
         f_l, col_l, fm_l = self._annot_font("length")
+        ink = self._bundle_ink()
+        warning = QColor(HIGHLIGHT_COLOR)
+        outline = self._bundle_outline()
         p.setFont(f_b)
         # 本轮绘制中已占用的标注框：后画的文字框自动让位，避免叠字
         self._placed_label_rects = []
@@ -7206,7 +7279,6 @@ class _HarnessCanvas(QWidget):
             path_segs = set((self.wire_path_segments or {}).get(uid) or ()) if not self.export_mode else set()
             highlighted = bool(path_segs)
             auto = bool(bundle.get("auto"))
-            wire_hex = self.bundle_render_color(bundle)
             broken = bundle.get("uid") in self.broken_uids
             segments = self.bundle_segments(bundle)
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -7215,29 +7287,64 @@ class _HarnessCanvas(QWidget):
             whole_selected = (not self.export_mode and b_idx == self._selected_bundle
                               and not self.break_fracs(bundle))
             for si, (sub, _mid, _length) in enumerate(segments):
-                color = self.segment_render_color(bundle, si, wire_hex)
                 if broken:
-                    pen = QPen(QColor(HIGHLIGHT_COLOR), 2.0, Qt.PenStyle.DashLine)
-                elif si in path_segs:
-                    pen = QPen(self.wire_path_styles.get((uid, si), wire_find_color(dark=self._dark_paper())),
-                               2.4, Qt.PenStyle.DashDotLine)
-                elif auto:
-                    pen = QPen(self._drawing_ink(color or "#1565c0"), 1.4, Qt.PenStyle.DashLine)
-                else:
-                    pen = QPen(self._drawing_ink(color or BUNDLE_COLOR), 1.6)
-                if (si in seg_sel or whole_selected) and si not in path_segs and not broken:
-                    p.setPen(QPen(QColor("#f57c00"), 4.0))
+                    pen = QPen(warning, 2.0, Qt.PenStyle.DashLine)
+                    p.setPen(pen)
                     self._paint_segment_path(p, sub)
-                p.setPen(pen)
-                self._paint_segment_path(p, sub)
+                elif si in path_segs:
+                    raw_style = self.wire_path_styles.get((uid, si))
+                    if isinstance(raw_style, list) and raw_style:
+                        stripes = raw_style
+                    elif isinstance(raw_style, QColor):
+                        stripes = [(raw_style, 2.4)]
+                    else:
+                        stripes = [(wire_find_color(dark=self._dark_paper()), 2.4)]
+                    n_st = len(stripes)
+                    spacing = 3.2 if n_st > 1 else 0.0
+                    for k_st, (st_col, st_w) in enumerate(stripes):
+                        off = (k_st - (n_st - 1) * 0.5) * spacing
+                        off_sub = _offset_polyline(sub, off)
+                        if st_w >= 2.8:
+                            halo = QPen(_with_opacity(st_col, 0.24), st_w + 3.6, Qt.PenStyle.SolidLine)
+                            halo.setCapStyle(Qt.PenCapStyle.RoundCap)
+                            halo.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                            p.setPen(halo)
+                            self._paint_segment_path(p, off_sub)
+                        p.setPen(QPen(st_col, st_w, Qt.PenStyle.DashDotLine))
+                        self._paint_segment_path(p, off_sub)
+                else:
+                    style = Qt.PenStyle.DashLine if auto else Qt.PenStyle.SolidLine
+                    pen = QPen(ink, 1.4 if auto else 1.6, style)
+                    if outline:
+                        edge = QPen(pen)
+                        edge.setColor(QColor(BUNDLE_COLOR))
+                        edge.setWidthF(pen.widthF() + 1.5)
+                        p.setPen(edge)
+                        self._paint_segment_path(p, sub)
+                    if (si in seg_sel or whole_selected) and not broken:
+                        p.setPen(QPen(QColor("#f57c00"), 4.0))
+                        self._paint_segment_path(p, sub)
+                    p.setPen(pen)
+                    self._paint_segment_path(p, sub)
                 if not broken and not self.export_mode:
-                    for start, end, color in self.wire_path_branch_edges.get((uid, si), ()):
-                        p.setPen(QPen(color, 2.4, Qt.PenStyle.DashDotLine))
-                        p.drawLine(QPointF(*start), QPointF(*end))
+                    be_list = self.wire_path_branch_edges.get((uid, si), ())
+                    if be_list:
+                        grouped_be = {}
+                        for start, end, color in be_list:
+                            ekey = tuple(sorted(((round(start[0], 1), round(start[1], 1)),
+                                                 (round(end[0], 1), round(end[1], 1)))))
+                            grouped_be.setdefault(ekey, []).append((start, end, color))
+                        for e_items in grouped_be.values():
+                            n_e = len(e_items)
+                            e_sp = 3.2 if n_e > 1 else 0.0
+                            for ke, (start, end, color) in enumerate(e_items):
+                                off = (ke - (n_e - 1) * 0.5) * e_sp
+                                off_pts = _offset_polyline([start, end], off)
+                                p.setPen(QPen(color, 2.2 if n_e > 1 else 2.4, Qt.PenStyle.DashDotLine))
+                                p.drawLine(QPointF(*off_pts[0]), QPointF(*off_pts[1]))
             for pi in self._dangling_ends(bundle, b_idx):
-                si = 0 if pi == 0 else len(segments) - 1
-                color = self.segment_render_color(bundle, si, wire_hex)
-                self._paint_open_end(p, pts[0] if pi == 0 else pts[-1], color)
+                self._paint_open_end(p, pts[0] if pi == 0 else pts[-1],
+                                     warning if broken else ink, outline and not broken)
             break_pts = self.break_points(bundle)
             # 21：弯折处必须有连接点——普通折点也画实心黑点
             for bp in (() if bundle.get("continuous_polyline") else self.bend_points(bundle)):
@@ -7279,7 +7386,7 @@ class _HarnessCanvas(QWidget):
                                           note.get("label_off"), bp, fm_c,
                                           target=("conn", b_idx, key),
                                           font=f_c, color=col_c)
-            # 设备连接点：电缆↔表格 / 插头 = 实心红点（同一表格只保留一个）
+            # 设备连接点用与正常线束一致的颜色，同一表格只保留一个。
             seen_tables = set()
             for key, end in (("anchor_start", pts[0]), ("anchor_end", pts[-1])):
                 anchor = bundle.get(key)
@@ -7292,7 +7399,7 @@ class _HarnessCanvas(QWidget):
                 ep = self.anchor_point(anchor)
                 if ep is None:
                     # 15：只有真正挂接的端才画设备连接点。解挂后（anchor=None）
-                    # 或卡片已不存在时不再残留红点（旧逻辑按“端点在卡片中心”
+                    # 或卡片已不存在时不再残留连接点（旧逻辑按“端点在卡片中心”
                     # 兜底补画，导致删掉一端后连接点仍在）。
                     continue
                 if (self._bundle_drag is not None and self._bundle_drag[0] == b_idx
@@ -7300,8 +7407,8 @@ class _HarnessCanvas(QWidget):
                         > ANCHOR_KEEP_TOL):
                     # 整条拖动中端点已离开锚点 → 先不画，松手时再决定挂回/解挂
                     continue
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(CONN_RED))
+                p.setPen(QPen(QColor(BUNDLE_COLOR), 1.0) if outline else Qt.PenStyle.NoPen)
+                p.setBrush(ink)
                 p.drawEllipse(ep, CONN_RADIUS, CONN_RADIUS)
                 if not self.export_mode and self._conn_focus == (b_idx, key):
                     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -7338,6 +7445,8 @@ class _HarnessCanvas(QWidget):
                                            font=f_l, color=col_l)
             if highlighted:
                 self._paint_selected_note(p, bundle, fm_b, sorted(hit))
+        if not self.export_mode and self.wire_path_junctions:
+            self._paint_wire_branch_junctions(p, f_c)
         # 选中标注：蓝虚线框（与电缆选中的红色虚线区分），可 Delete 删除
         sel_box = None if self.export_mode else self._label_sel_box(self._label_selected)
         if sel_box is not None:
@@ -7351,6 +7460,56 @@ class _HarnessCanvas(QWidget):
             p.setBrush(QColor("#ffffff"))
             p.drawRect(QRectF(hp.x() - 4.0, hp.y() - 4.0, 8.0, 8.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _paint_wire_branch_junctions(self, p, base_font):
+        """分支点可视化：选中主线/子线时在识别出的分支连接点绘制双色靶环与分支说明标签。"""
+        f = QFont(base_font)
+        f.setPointSizeF(max(7.5, f.pointSizeF()))
+        f.setBold(True)
+        fm = QFontMetricsF(f)
+        halo = self._drawing_ink("#ffffff")
+        bg_fill = QColor(24, 28, 36, 220) if self._dark_paper() else QColor(255, 255, 255, 232)
+        p.save()
+        try:
+            p.setFont(f)
+            for item in self.wire_path_junctions:
+                pt, parent_name, children, p_col, c_col, active = item
+                center = QPointF(float(pt[0]), float(pt[1]))
+                alpha = 1.0 if active else 0.45
+                pc = _with_opacity(p_col, alpha)
+                cc = _with_opacity(c_col, alpha)
+                # 外环（子线色）+ 白/暗底过渡环 + 内实心圆（主线色）
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(center, 8.8, 8.8)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(cc, 2.2 if active else 1.6))
+                p.drawEllipse(center, 7.2, 7.2)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(pc)
+                p.drawEllipse(center, 3.8, 3.8)
+                # 分支说明标签（父→子分叉，或同线号 3 路及以上并线分叉）
+                if len(children) == 1 and children[0].startswith("("):
+                    label = i18n.trf("分支: {p} {c}", p=parent_name, c=children[0])
+                elif len(children) <= 2:
+                    ch_txt = ", ".join(children)
+                    label = i18n.trf("分支: {p} → {c}", p=parent_name, c=ch_txt)
+                else:
+                    ch_txt = i18n.trf("{head} 等{n}路", head=", ".join(children[:2]), n=len(children))
+                    label = i18n.trf("分支: {p} → {c}", p=parent_name, c=ch_txt)
+                tw = fm.horizontalAdvance(label) + 12.0
+                th = fm.height() + 4.0
+                box = QRectF(center.x() + 10.0, center.y() - th - 4.0, tw, th)
+                box = self._place_label_box(box)
+                p.setBrush(bg_fill)
+                p.setPen(QPen(pc, 1.2 if active else 0.9))
+                p.drawRoundedRect(box, 3.0, 3.0)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(pc)
+                p.drawText(box.adjusted(6.0, 0.0, -6.0, 0.0),
+                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), label)
+        finally:
+            p.restore()
 
     def _place_label_box(self, box, target=None):
         """同一张图纸内的标注框互不重叠：冲突时向上让位，保证文字可读。"""
@@ -7382,9 +7541,8 @@ class _HarnessCanvas(QWidget):
         box = QRectF(mid.x() + 6.0 + off[0], mid.y() - th - 2.0 + off[1], tw, th)
         box = self._place_label_box(box)
         p.setPen(QPen(pen_color, 1.0))
-        p.setBrush(self._drawing_ink("#ffffff"))
-        p.drawRect(box)
         p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(box)
         p.setPen(QPen(pen_color, 1.0))
         p.drawText(box.adjusted(4, 0, -4, 0),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
@@ -7767,13 +7925,14 @@ class _HarnessCanvas(QWidget):
         if not self._points:
             if self._snap_pt is None:
                 return
+        ink = self._drawing_ink(BUNDLE_COLOR)
         if len(self._points) >= 2:
-            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 1.2))
+            p.setPen(QPen(ink, 1.2))
             for i in range(len(self._points) - 1):
                 p.drawLine(QPointF(self._points[i][0], self._points[i][1]),
                            QPointF(self._points[i + 1][0], self._points[i + 1][1]))
         if self._points and self._cursor is not None:
-            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 1.2, Qt.PenStyle.DashLine))
+            p.setPen(QPen(ink, 1.2, Qt.PenStyle.DashLine))
             start = QPointF(*self._points[-1])
             elbow = getattr(self, "_snap_elbow", None)
             if elbow is not None:
@@ -7781,7 +7940,7 @@ class _HarnessCanvas(QWidget):
                 start = QPointF(*elbow)
             p.drawLine(start, self._cursor)
         if self._points:
-            p.setPen(QPen(self._drawing_ink(_default_drawing_color()), 2.0))
+            p.setPen(QPen(ink, 2.0))
             p.drawEllipse(QPointF(self._points[0][0], self._points[0][1]), 3, 3)
 
     def _paint_graphic_draft(self, painter):
@@ -8997,10 +9156,12 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.canvas.texts_changed_cb = self._on_texts_changed
         self._populate_harness_combo()
         self.refresh_asset_list()
-        self.refresh()
+        repaired = self.refresh()
         self._loading = False
         self._save_active_into_doc()
         self._undo_current = self._history_signature()
+        if repaired and not self._export_only:
+            self._write_harness_state()
         self._update_hint()
         self._setup_shortcuts()
         # 3：线束模式自动刷新工程数据，删除零件后左侧状态 1 秒内同步
@@ -9320,7 +9481,9 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.parts_tabs = QTabWidget()
         self.parts_tabs.setObjectName("harnessPartsTabs")
         self.parts_tabs.tabBar().setDrawBase(False)
-        self.parts_tabs.tabBar().setExpanding(False)
+        self.parts_tabs.tabBar().setExpanding(True)
+        self.parts_tabs.tabBar().setUsesScrollButtons(False)
+        self.parts_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.parts_tabs.addTab(parts, i18n.tr("元件列表"))
         self.parts_tabs.addTab(self.asset_page, i18n.tr("图片素材库"))
         self.harness_left_split.addWidget(self.parts_tabs)
@@ -9937,22 +10100,63 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             dim = 1.0 - int(QSettings().value("ui/find_dim_pct", 70)) / 100.0
         except (TypeError, ValueError):
             dim = 0.3
-        out, styles, branch_edges = {}, {}, {}
+        # 同家族未选中的关联线束保持适中透明度（不低于非连接线），主要靠线宽与外光晕突出选中线
+        dim_other = max(0.32, min(0.45, dim + 0.06))
+        out, seg_depths, branch_edges = {}, {}, {}
+        junction_markers = []
+        seen_juncs = set()
+        dark = self.canvas._dark_paper()
+        bundles_key = tuple(id(bundle) for bundle in self.canvas.bundles)
+
+        def _is_active(member, root_name):
+            if root_name in names or member in names:
+                return True
+            lin = self._wire_lineage(member, parents)
+            return any(sel in lin for sel in names)
+
         for root in sorted(roots):
             routes, edges, _ = self._family_routes(root, self.canvas.bundles, cache)
-            for name in sorted(routes, key=lambda name: (name in names, name)):
+            seg_members = cache.get(("family_seg_members", root, bundles_key)) or {}
+            junc_details = cache.get(("family_junction_details", root, bundles_key)) or {}
+            for (pt, parent_name), children in sorted(junc_details.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+                jkey = (round(pt[0], 1), round(pt[1], 1), parent_name)
+                if jkey in seen_juncs or not children:
+                    continue
+                seen_juncs.add(jkey)
+                p_depth = len(self._wire_lineage(parent_name, parents)) - 1
+                if children[0].startswith("("):
+                    c_depth = p_depth
+                else:
+                    c_depth = len(self._wire_lineage(children[0], parents)) - 1
+                p_col = wire_find_color(p_depth, dark=dark)
+                c_col = wire_find_color(c_depth, dark=dark)
+                j_act = (parent_name in names) or bool(set(children) & names) or (root in names)
+                junction_markers.append((pt, parent_name, children, p_col, c_col, j_act))
+            for name in sorted(routes, key=lambda n: (n in names, n)):
                 depth = len(self._wire_lineage(name, parents)) - 1
-                color = wire_find_color(depth, dark=self.canvas._dark_paper())
-                color = _with_opacity(color, 1.0 if root in names or name in names else dim)
+                active = _is_active(name, root)
+                color = _with_opacity(wire_find_color(depth, dark=dark), 1.0 if active else dim_other)
                 for uid, segments in routes[name].items():
                     for si, portion in segments.items():
                         if portion >= 1 - 1e-8:
                             out.setdefault(uid, set()).add(si)
-                            styles[uid, si] = color
+                            dm = seg_depths.setdefault((uid, si), {})
+                            dm[depth] = dm.get(depth, False) or active
+                            for co in seg_members.get((uid, si), ()):
+                                cd = len(self._wire_lineage(co, parents)) - 1
+                                dm[cd] = dm.get(cd, False) or _is_active(co, root)
                         else:
                             branch_edges.setdefault((uid, si), []).extend(
                                 (start, end, color) for start, end in edges[name, uid, si])
-        self.canvas.set_wire_path(out, styles, branch_edges)
+        styles = {}
+        for key, dm in seg_depths.items():
+            stripes = []
+            for d in sorted(dm):
+                act = dm[d]
+                col = _with_opacity(wire_find_color(d, dark=dark), 1.0 if act else dim_other)
+                stripes.append((col, 3.2 if act else 1.6))
+            styles[key] = stripes
+        self.canvas.set_wire_path(out, styles, branch_edges, junction_markers)
         return out
 
     def _family_routes(self, root, bundles, cache):
@@ -9970,6 +10174,11 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         if graph_key not in cache:
             cache[graph_key] = self._wire_path_graph(bundles)
         nodes, graph, terms, segment_distances = cache[graph_key]
+        # 仅按用户实际输入的段长度作为路径权重，未填写长度的段按 0 处理（不按像素距离估算）
+        seg_phys = {}
+        for bi, b in enumerate(bundles):
+            for si, (_sub, _mid, seg_len) in enumerate(self.canvas.bundle_segments(b)):
+                seg_phys[bi, si] = float(seg_len) if (seg_len is not None and seg_len > 0) else 0.0
         terminal_names, blocked = {}, set()
         for bi, bundle in enumerate(bundles):
             for side, anchor_key in enumerate(("anchor_start", "anchor_end")):
@@ -9984,65 +10193,123 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                     blocked.add((bi, node))
 
         routes, edges, junctions = {}, {}, {}
-        owners = {}
-        visited = set()
-        unrooted_seen = set()
-        starts = sorted((node for node, names in terminal_names.items() if root in names))
-        starts.extend(sorted(node for node, names in terminal_names.items() if root not in names))
-        for start in starts:
-            start_names = terminal_names[start]
-            rooted = root in start_names
-            matching_names = (family if rooted else
-                              {name for name in start_names if (start, name) not in unrooted_seen})
-            if start in visited or not matching_names:
+        seg_members = {}
+        junction_details = {}
+        source_groups = {}
+
+        # 基本原则：
+        # 1) 每根在当前线束图插头上真实出现的线号 src 作为其直接下级子线的源头独立追踪；
+        #    若子线与主线压根不在同一段线束上重叠（如进柜子后再分出），它们互不产生假连接点。
+        # 2) 从源头 src 到其各子线插头的路径上：2 条及以上子线重叠的部分归属 src（主线）；
+        #    各子线只在“自己插头 ↔ 汇入主线的第一个连接点”这段独享路径上归属该子线，绝不串到主线上。
+        present_wires = {w for ns in terminal_names.values() for w in ns}
+        direct_children = {}
+        for w in present_wires:
+            anc = next((a for a in lineages[w][1:] if a in present_wires), None)
+            if anc is not None:
+                direct_children.setdefault(anc, set()).add(w)
+
+        ordered_sources = sorted(
+            present_wires,
+            key=lambda w: (len(lineages[w]), natural_text_key(w)),
+        )
+        for src in ordered_sources:
+            src_nodes = sorted(n for n, ns in terminal_names.items() if src in ns)
+            if not src_nodes:
                 continue
-            # Anchor mismatches block entry into the plug, not transit across
-            # the interior of the same physical cable.
-            distance = {start: 0.0}
-            previous = {}
-            order = []
-            queue = [(0.0, start)]
-            while queue:
-                cost, node = heapq.heappop(queue)
-                if cost != distance[node]:
+            children = {
+                ch for ch in direct_children.get(src, set())
+                if not any(ch in terminal_names.get(sn, set()) for sn in src_nodes)
+            }
+            targets = {src} | children
+            if len(src_nodes) < 2 and not children:
+                continue
+
+            visited_src = set()
+            for start in src_nodes:
+                if start in visited_src:
                     continue
-                order.append(node)
-                for target, bi, si in graph.get(node, ()):
-                    if (bi, node) in blocked or (bi, target) in blocked:
+                distance = {start: 0.0}
+                previous = {}
+                order = []
+                queue = [(0.0, start)]
+                while queue:
+                    cost, node = heapq.heappop(queue)
+                    if cost != distance[node]:
                         continue
-                    next_cost = cost + math.dist(nodes[node], nodes[target])
-                    if next_cost < distance.get(target, math.inf):
-                        distance[target] = next_cost
-                        previous[target] = (node, bi, si)
-                        heapq.heappush(queue, (next_cost, target))
-            if rooted:
-                visited.update(order)
-            else:
-                unrooted_seen.update((node, name) for node in order for name in matching_names)
-            downstream = {}
-            for node in reversed(order):
-                names = downstream.pop(node, set()) | (terminal_names.get(node, set()) & matching_names)
-                if not names or node == start:
-                    continue
-                upstream, bi, si = previous[node]
-                downstream.setdefault(upstream, set()).update(names)
-                first = min(names)
-                owner = next(candidate for candidate in lineages[first]
-                             if all(candidate in lineages[name] for name in names))
-                uid = str(bundles[bi].get("uid") or "")
-                if not uid:
-                    continue
-                segment = routes.setdefault(owner, {}).setdefault(uid, {})
-                segment[si] = (segment.get(si, 0.0)
-                               + math.dist(nodes[node], nodes[upstream]) / segment_distances[bi, si])
-                edges.setdefault((owner, uid, si), []).append((nodes[node], nodes[upstream]))
-                owners.setdefault(node, set()).add(owner)
-                owners.setdefault(upstream, set()).add(owner)
-        for node, names in owners.items():
-            for child in names:
-                parent = parents.get(child)
-                if parent in names:
-                    junctions.setdefault(parent, set()).add(nodes[node])
+                    order.append(node)
+                    for target, bi, si in graph.get(node, ()):
+                        if (bi, node) in blocked or (bi, target) in blocked:
+                            continue
+                        phys = seg_phys.get((bi, si), 0.0)
+                        if phys > 0.0:
+                            seg_d = segment_distances.get((bi, si), 0.0)
+                            frac = (math.dist(nodes[node], nodes[target]) / seg_d) if seg_d > 1e-6 else 1.0
+                            edge_cost = phys * min(1.0, frac) + 1e-6
+                        else:
+                            edge_cost = 1e-6
+                        next_cost = cost + edge_cost
+                        if next_cost < distance.get(target, math.inf):
+                            distance[target] = next_cost
+                            previous[target] = (node, bi, si)
+                            heapq.heappush(queue, (next_cost, target))
+                visited_src.update(order)
+
+                downstream = {}
+                local_owners = {}
+                local_owner_edges = {}
+                for node in reversed(order):
+                    names = downstream.pop(node, set()) | (terminal_names.get(node, set()) & targets)
+                    if not names or node == start:
+                        continue
+                    upstream, bi, si = previous[node]
+                    downstream.setdefault(upstream, set()).update(names)
+                    # 重叠部分（>=2 条线汇合，或包含源头 src 自身）归属 src；单条子线独享段归属该子线
+                    if src in names or len(names) >= 2:
+                        owner = src
+                    else:
+                        owner = next(iter(names))
+                    uid = str(bundles[bi].get("uid") or "")
+                    if not uid:
+                        continue
+                    edge_frac = math.dist(nodes[node], nodes[upstream]) / segment_distances[bi, si]
+                    segment = routes.setdefault(owner, {}).setdefault(uid, {})
+                    segment[si] = segment.get(si, 0.0) + edge_frac
+                    edges.setdefault((owner, uid, si), []).append((nodes[node], nodes[upstream]))
+                    seg_members.setdefault((uid, si), set()).add(owner)
+                    local_owners.setdefault(node, set()).add(owner)
+                    local_owners.setdefault(upstream, set()).add(owner)
+                    ek = (min(node, upstream), max(node, upstream), bi, si)
+                    local_owner_edges.setdefault((node, owner), set()).add(ek)
+                    local_owner_edges.setdefault((upstream, owner), set()).add(ek)
+
+                # 记录本次 src 实际在柜外连通到的真实成员集合
+                reached = {w for lnames in local_owners.values() for w in lnames}
+                if reached:
+                    source_groups.setdefault(src, set()).update(reached)
+                # 1) 父→子真实分叉点（子线独享段与 src 重叠段相交）
+                for node, lnames in local_owners.items():
+                    if src not in lnames:
+                        continue
+                    t_at_node = terminal_names.get(node, set())
+                    for ch in lnames:
+                        if ch != src and ch in children and ch not in t_at_node:
+                            pt = nodes[node]
+                            junctions.setdefault(src, set()).add(pt)
+                            junction_details.setdefault((pt, src), set()).add(ch)
+                # 2) 同线号三通/多通并线连接点（同一线号在非插头节点处有 >=3 条分支路径汇合，如 GND/2/2 一分二）
+                for (node, owner), e_set in local_owner_edges.items():
+                    if len(e_set) >= 3 and owner not in terminal_names.get(node, set()):
+                        pt = nodes[node]
+                        junctions.setdefault(owner, set()).add(pt)
+                        if (pt, owner) not in junction_details:
+                            junction_details[(pt, owner)] = {f"({len(e_set)}路)"}
+
+        cache[("family_seg_members", root, tuple(id(b) for b in bundles))] = seg_members
+        cache[("family_groups", root, tuple(id(b) for b in bundles))] = source_groups
+        cache[("family_junction_details", root, tuple(id(b) for b in bundles))] = {
+            k: sorted(v, key=natural_text_key) for k, v in junction_details.items()
+        }
         return routes, edges, junctions
 
     def _owned_wire_junctions(self, names, bundles, cache):
@@ -10481,6 +10748,8 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 legacy = {}
             for key in FRAME_CONTENT_KEYS:
                 cfg[key] = str(legacy.get(key, FRAME_CONTENT_DEFAULTS[key]) or "")
+        numbers = harness_page_numbers(self._doc.get("harnesses") or [])
+        cfg.update(numbers.get(str(entry.get("id") or ""), {}))
         return cfg
 
     def _clean_harness(self, raw, index, legacy=False):
@@ -10966,10 +11235,13 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self._refresh_connector_rows = {}
         revision = self._harness_db_revision()
         try:
-            self._refresh_project_data()
+            repaired = self._refresh_project_data()
             self._last_refresh_revision = revision
         finally:
             self._refresh_connector_rows = None
+        if repaired and not self._loading:
+            self._save_state()
+        return repaired
 
     def _refresh_project_data(self):
         pages = self.db.list_pages()
@@ -10991,11 +11263,17 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self._bundle_color_map = self._build_wire_color_map(pages)
         self.canvas.bundle_color_map = self._bundle_color_map
         self._tag_map = self._build_tag_map()
+        entries = self._connector_entries()
+        existing_keys = {(e[0], e[2]) for e in entries}
         changed = False
         self._tree_quiet = True
         try:
+            repaired, relocated = self._repair_replaced_connector_refs(existing_keys)
             existing_cards = list(self._cards)
             self._restore_pending_cards()
+            for key, (anchor, point) in relocated.items():
+                if self.canvas.card_for(*key) is None:
+                    self._recover_anchored_card(key, anchor, point)
             # 27：旧工程的“图片中心”锚点就地迁到引脚表中心（幂等）
             if self.canvas._migrate_image_center_anchors():
                 self.canvas.update()
@@ -11007,14 +11285,14 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             self._tree_quiet = False
         # 计算断开的电缆：任一端插头在原理图里已不存在 → 红色虚线提示，
         # 不删除几何。注意不能用“已放置卡片”判断：卡片会保留，插头却已删除。
-        entries = self._connector_entries()
-        existing_keys = {(e[0], e[2]) for e in entries}
         broken = set()
         for b in self.canvas.bundles:
             for key in ("anchor_start", "anchor_end"):
                 a = b.get(key)
                 if isinstance(a, dict):
-                    if (a.get("part_id"), a.get("connector_id")) not in existing_keys:
+                    connector = a.get("part_id"), a.get("connector_id")
+                    if (connector not in existing_keys
+                            and self._connector_info(*connector, include_image=False) is None):
                         broken.add(b.get("uid"))
         self.canvas.broken_uids = broken
         # 原理图新增插头提示（不自动放到线束图）
@@ -11038,6 +11316,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         if changed and not self._loading:
             self.statusBar().showMessage(
                 i18n.tr("线束图已同步原理图修改（插头 / 引脚 / 线号）"), 4000)
+        return repaired
 
     def _used_connector_keys(self):
         """当前卡片 + 所有线束条目中出现过的 (part_id, connector_id)。"""
@@ -11462,12 +11741,19 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                         diameter = None if width == "—" else width
                     yield [drawing, title, pin, name, diameter, color if color != "—" else ""]
 
-    def export_harness_list_to(self, path):
+    def export_harness_list_to(self, path, *, progress=None):
         """导出线束清单。"""
         rows = self.harness_list_data()["cables"]
-        cable_head, values = harness_list_cells(rows)
         entry = self._active_harness() or {}
         connections = list(self._harness_connection_rows(entry.get("name") or entry.get("title") or ""))
+        if progress:
+            progress.stage(45, "正在写入线束清单与插头接线表…")
+            return progress.write(lambda: self._write_harness_tables(path, rows, connections))
+        return self._write_harness_tables(path, rows, connections)
+
+    @staticmethod
+    def _write_harness_tables(path, rows, connections):
+        cable_head, values = harness_list_cells(rows)
         try:
             from openpyxl import Workbook
         except ImportError:      # pragma: no cover - 环境缺库时退回 CSV
@@ -11523,7 +11809,9 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             path += ".xlsx"
         try:
             check_export_target(path)
-            count = self.export_harness_list_to(path)
+            with ExportProgress(self, "导出线束清单") as progress:
+                progress.stage(10, "正在统计线束…")
+                count = self.export_harness_list_to(path, progress=progress)
         except Exception as exc:
             QMessageBox.warning(self, i18n.tr("导出线束清单"), export_error_message(exc, path))
             return
@@ -11632,15 +11920,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                     wires += [w for w, _pa in info["only_a"]]
                 if info.get("a_open"):
                     wires += [w for w, _pb in info["only_b"]]
-                numbered = list(dict.fromkeys(wires))
-                for name in numbered[:]:
-                    seen = {name}
-                    while name in parents and parents[name] not in seen:
-                        name = parents[name]
-                        seen.add(name)
-                        if name not in numbered:
-                            numbered.append(name)
-                wires = numbered
+                wires = list(dict.fromkeys(wires))
                 if not wires:
                     continue
                 drawing_names.update(wires)
@@ -11684,14 +11964,20 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 root_name = parents[root_name]
                 seen.add(root_name)
             parent = parents.get(w) if root_name not in parents else None
+            seen_p = {w}
+            while parent and parent not in per and parent not in seen_p:
+                seen_p.add(parent)
+                parent = parents.get(parent)
+            if parent not in per:
+                parent = None
             line_text = f"{w} | {width_text} | {color or 'x'} | {len_short}"
-            if w in parent_names:
+            if w in parent_names or forks > 0:
                 line_text += " | " + i18n.trf("连接点{n}", n=forks)
             tip = i18n.trf(
                 "{name}\n图纸：{drawing}\n线径：{width}\n实物颜色（原理图标注）：{color}\n长度：{length}",
                 name=w, drawing=d["drawing_name"] or "—", width=width_text,
                 color=color or "x", length=len_short)
-            if w in parent_names:
+            if w in parent_names or forks > 0:
                 tip += "\n" + i18n.trf("连接点：{n}", n=forks)
             rows.append({
                 "name": w,
@@ -11879,7 +12165,9 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         if not names:
             self.lbl_wire_info.setText("")
             return
-        mid = self.canvas.first_bundle_with_wires(names)
+        mid = self._wire_focus_point(names)
+        if mid is None:
+            mid = self.canvas.first_bundle_with_wires(names)
         if mid is not None:
             highlighted = set(self.canvas.wire_path_segments)
             highlighted.update(uid for uid, _ in self.canvas.wire_path_branch_edges)
@@ -11889,6 +12177,46 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             self.view.centerOn(mid)
         else:
             self.lbl_wire_info.clear()
+
+    def _wire_focus_point(self, names):
+        """返回选中线号自身高亮路径的中心点（优先命中子线自身所在段，避免误跳到整条主干或无关电缆）。"""
+        names = [str(n).strip() for n in (names or ()) if str(n or "").strip()]
+        if not names:
+            return None
+        cache = {}
+        parents = self._branch_parents(cache)
+        by_uid = {str(b.get("uid") or ""): b for b in self.canvas.bundles if isinstance(b, dict)}
+        pts = []
+        for name in names:
+            root = self._wire_lineage(name, parents)[-1]
+            routes, edges, _ = self._family_routes(root, self.canvas.bundles, cache)
+            # 优先取该线号自己的路径段；若主线无独立段则退到其子孙路径
+            target_names = [name] if routes.get(name) else [
+                m for m in routes if name in self._wire_lineage(m, parents)
+            ]
+            for m in target_names:
+                for uid, seg_map in (routes.get(m) or {}).items():
+                    cb = by_uid.get(uid)
+                    if cb is None:
+                        continue
+                    bsegs = self.canvas.bundle_segments(cb)
+                    for si, portion in seg_map.items():
+                        if portion >= 1 - 1e-8 and 0 <= si < len(bsegs):
+                            sub, seg_mid, _ = bsegs[si]
+                            if seg_mid is not None:
+                                pts.append(seg_mid)
+                            elif sub:
+                                pts.append(QPointF(sub[0][0], sub[0][1]))
+                        else:
+                            for p1, p2 in edges.get((m, uid, si), ()):
+                                pts.append(QPointF((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5))
+            if pts:
+                break
+        if not pts:
+            return None
+        xs = [p.x() for p in pts]
+        ys = [p.y() for p in pts]
+        return QPointF((min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5)
 
     # ---------- 插头定位 ----------
     def _on_tree_item_double_clicked(self, item, _column=0):
@@ -12068,7 +12396,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
 
     # ---------- 导出 ----------
     def _build_harness_select_dialog(self, title, ok_text="导出"):
-        """导出前的「选择图纸」对话框：默认只勾当前图，支持全选 / 全不选。"""
+        """导出前的「选择图纸」对话框：默认全选，支持全选 / 全不选。"""
         from .selection import ExportCheckList
 
         entries = list(self._doc.get("harnesses") or [])
@@ -12088,9 +12416,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         for entry in entries:
             item = QListWidgetItem(str(entry.get("name") or entry.get("title") or "线束图"))
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked
-                               if entry.get("id") == self._active_id
-                               else Qt.CheckState.Unchecked)
+            item.setCheckState(Qt.CheckState.Checked)
             item.setData(Qt.ItemDataRole.UserRole, entry.get("id"))
             lst.addItem(item)
         lay.addWidget(lst, 1)
@@ -12120,7 +12446,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             QMessageBox.information(self, i18n.tr(title), "没有勾选任何线束图")
         return ids
 
-    def _export_pdf_to(self, path, harness_ids, *, on_page=None):
+    def _export_pdf_to(self, path, harness_ids, *, on_page=None, report=None, run_bg=None):
         """把选中的线束图逐页写入同一个 PDF；返回页数（离屏测试直接调用）。"""
         entries = {h.get("id"): h for h in (self._doc.get("harnesses") or [])}
         ids = [hid for hid in (harness_ids or []) if hid in entries]
@@ -12133,6 +12459,23 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         writer.setResolution(round(harness_config.PX_PER_MM * 25.4))
         pages = 0
         painter = None
+        nav_pages = []
+        nav_cards = []
+        nav_wires = []
+        nav_toc, nav_links, nav_boxes = [], [], {}
+        wire_meta = {}
+        try:
+            for wr in (self._wire_rows() or ()):
+                wname = str(wr.get("name") or "").strip()
+                if wname:
+                    wire_meta[wname] = {
+                        "group": str(wr.get("group") or "").strip(),
+                        "parent": str(wr.get("parent") or "").strip(),
+                        "line_text": str(wr.get("line_text") or "").strip(),
+                        "color_hex": str(wr.get("color_hex") or "").strip(),
+                    }
+        except Exception:
+            wire_meta = {}
         try:
             self._activate_harness(ids[0])
             self.view.sync_canvas()
@@ -12154,6 +12497,9 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 raise OSError(f"无法写入 PDF：{path}")
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             for i, hid in enumerate(ids):
+                if report is not None:
+                    pct = 5 + int(50 * i / max(1, len(ids)))
+                    report(pct, i18n.trf("正在渲染线束图（{index}/{total}）…", index=i + 1, total=len(ids)))
                 self._activate_harness(hid)
                 self.view.sync_canvas()
                 rect = self.canvas.frame_rect().toAlignedRect()
@@ -12162,16 +12508,516 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 if pages:
                     set_pdf_size()
                     writer.newPage()
+                page_idx = pages
                 pages += 1
+                hname = str(entries[hid].get("name") or f"线束图{pages}")
+                nav_pages.append((page_idx, hname))
+                for card in self.canvas._cards:
+                    g = card.table.geometry()
+                    if not card.image.isHidden():
+                        g = g.united(card.image.geometry())
+                    ctitle = str(getattr(card.table, "_title", "") or "").strip() or i18n.tr("插头")
+                    meta = self._harness_pdf_card_meta(card.part_id, card.connector_id, ctitle)
+                    meta.update({
+                        "page": page_idx,
+                        "page_name": hname,
+                        "title": ctitle,
+                        "rect": (
+                            max(0.0, (g.left() - rect.left()) / rect.width()),
+                            max(0.0, (g.top() - rect.top()) / rect.height()),
+                            min(1.0, (g.right() - rect.left()) / rect.width()),
+                            min(1.0, (g.bottom() - rect.top()) / rect.height()),
+                        ),
+                        "dest": (
+                            max(0.0, (g.left() - rect.left() - 30.0) / rect.width()),
+                            max(0.0, (g.top() - rect.top() - 30.0) / rect.height()),
+                        ),
+                    })
+                    nav_cards.append(meta)
+                nav_wires.extend(self._collect_harness_pdf_wires(page_idx, rect, wire_meta))
                 self._render_export_page(painter, writer)
                 if on_page is not None:
                     on_page(entries[hid])
+            if nav_pages:
+                if report is not None:
+                    report(58, i18n.tr("正在生成插头列表与线束导航页…"))
+                nav_toc, nav_links, nav_boxes = self._build_harness_pdf_navigation(
+                    painter, writer, nav_pages, nav_cards, pages, nav_wires=nav_wires)
         finally:
             if painter is not None:
                 painter.end()
             if prev_active and prev_active in entries:
                 self._activate_harness(prev_active)
+        if nav_toc or nav_links or nav_boxes:
+            from .drawing_export import add_pdf_navigation
+            if run_bg is not None:
+                def _post_process(emit):
+                    add_pdf_navigation(
+                        path, toc=nav_toc, links=nav_links, focus_boxes=nav_boxes,
+                        on_progress=lambda frac, msg: emit(65 + int(35 * frac), i18n.tr(msg)),
+                    )
+                run_bg(_post_process, report=True)
+            else:
+                add_pdf_navigation(path, toc=nav_toc, links=nav_links, focus_boxes=nav_boxes)
         return pages
+
+    def _harness_pdf_card_meta(self, part_id, connector_id, fallback_title):
+        """从数据库读取线束卡片所属的柜子、柜内外、文件夹、零部件名与插头序号（与原理图同层级）。"""
+        from .db import MOUNT_NAMES
+        if not hasattr(self, "_pdf_cab_cache"):
+            self._pdf_cab_cache = {c["id"]: c["name"] for c in self.db.list_cabinets()}
+        if not hasattr(self, "_pdf_folder_cache"):
+            frows = self.db.conn.execute(
+                "SELECT id, name, parent_id FROM folders WHERE kind='part'"
+            ).fetchall()
+            self._pdf_folder_cache = {int(r["id"]): (str(r["name"] or "").strip(), r["parent_id"]) for r in frows}
+        part = self.db.conn.execute(
+            "SELECT id, name, kind, cabinet_id, mounting, part_folder_id FROM project_parts WHERE id=?",
+            (part_id,),
+        ).fetchone()
+        conn = self.db.conn.execute(
+            "SELECT plug_no FROM connectors WHERE id=?", (connector_id,)
+        ).fetchone()
+        part_name = str(part["name"] or "").strip() if part else fallback_title
+        plug_no = str(conn["plug_no"] or "").strip() if conn else ""
+        plug_lbl = plug_no or part_name
+        if self.db.get_project_mode() == "none":
+            cab, mount, mount_ord = "无柜子项目", "", 0
+        else:
+            cab = self._pdf_cab_cache.get(part["cabinet_id"], "") if part else ""
+            cab = cab or "未分组"
+            mkey = (part["mounting"] if part else None) or "cabinet"
+            mount = MOUNT_NAMES.get(mkey, "")
+            mount_ord = 0 if mkey == "cabinet" else 1
+        folder = ""
+        fid = part["part_folder_id"] if part else None
+        if fid:
+            segs, seen = [], set()
+            cur = int(fid)
+            while cur in self._pdf_folder_cache and cur not in seen:
+                seen.add(cur)
+                nm, parent_id = self._pdf_folder_cache[cur]
+                if nm:
+                    segs.append(nm)
+                if not parent_id:
+                    break
+                cur = int(parent_id)
+            folder = " / ".join(reversed(segs))
+        group = f"{cab} · {mount}" if mount else cab
+        return {
+            "cab": cab, "mount": mount, "mount_ord": mount_ord,
+            "folder": folder, "group": group, "part": part_name, "plug": plug_lbl,
+        }
+
+    def _collect_harness_pdf_wires(self, page_idx, rect, wire_meta):
+        """提取当前线束页上每根线号对应的归一化折线段，按软件原本主线/子线颜色方案着高亮色。"""
+        out = []
+        bundles = [b for b in (getattr(self.canvas, "bundles", None) or ()) if isinstance(b, dict)]
+        if not bundles or rect.width() < 2 or rect.height() < 2:
+            return out
+        cache = {}
+        parents = self._branch_parents(cache)
+        drawing_names = set()
+        for b in bundles:
+            info = self._cable_match(b, cache)
+            wires = [w for w, _pa, _pb in info["matched"]]
+            if info.get("b_open"):
+                wires += [w for w, _pa in info["only_a"]]
+            if info.get("a_open"):
+                wires += [w for w, _pb in info["only_b"]]
+            for w in list(wires):
+                drawing_names.add(w)
+        if not drawing_names:
+            return out
+        bundle_by_uid = {b.get("uid"): b for b in bundles if b.get("uid")}
+        seg_cache = {uid: self.canvas.bundle_segments(b) for uid, b in bundle_by_uid.items()}
+
+        def _norm(pt):
+            if hasattr(pt, "x"):
+                px, py = float(pt.x()), float(pt.y())
+            else:
+                px, py = float(pt[0]), float(pt[1])
+            return ((px - rect.left()) / rect.width(), (py - rect.top()) / rect.height())
+
+        # 提取每根线号自身归属的折线段（PDF 中选中哪根线就只高亮该线号自己的那一段，不带出其它家族成员）
+        family_member_polys = {}
+        roots = sorted({self._wire_lineage(n, parents)[-1] for n in drawing_names})
+        for root in roots:
+            try:
+                routes, edges, _ = self._family_routes(root, bundles, cache)
+            except Exception:
+                continue
+            mem_polys = {}
+            for member, uid_map in routes.items():
+                if not member:
+                    continue
+                for uid, seg_map in uid_map.items():
+                    bsegs = seg_cache.get(uid) or ()
+                    for si, portion in seg_map.items():
+                        if portion >= 1 - 1e-8:
+                            if 0 <= si < len(bsegs):
+                                sub = bsegs[si][0]
+                                if len(sub) >= 2:
+                                    mem_polys.setdefault(member, []).append([_norm(p) for p in sub])
+                        else:
+                            for p1, p2 in edges.get((member, uid, si), ()):
+                                mem_polys.setdefault(member, []).append([_norm(p1), _norm(p2)])
+            if mem_polys:
+                family_member_polys[root] = mem_polys
+
+        for name in sorted(drawing_names):
+            lineage = self._wire_lineage(name, parents)
+            root = lineage[-1]
+            depth = len(lineage) - 1
+            mem_polys = family_member_polys.get(root) or {}
+            own_polys = mem_polys.get(name) or []
+            if not own_polys:
+                continue
+            qc = wire_find_color(depth, dark=False)
+            rgb = (qc.redF(), qc.greenF(), qc.blueF())
+            colored_segs = [(page_idx, poly, rgb, 0.85) for poly in own_polys]
+            wm = wire_meta.get(name) or {}
+            out.append({
+                "des": name,
+                "group": wm.get("group") or self._wire_prefix(root),
+                "parent": wm.get("parent") or parents.get(name) or "",
+                "depth": depth,
+                "line_text": wm.get("line_text") or name,
+                "color_hex": wm.get("color_hex") or "",
+                "page": page_idx,
+                "colored_segs": colored_segs,
+                "anchor_poly": own_polys[0],
+            })
+        return out
+
+    def _build_harness_pdf_navigation(self, painter, writer, nav_pages, nav_cards, first_list, nav_wires=None):
+        """在线束图 PDF 末尾绘制按柜子/文件夹/插头分组的「插头列表」与「线束导航」页，建立左侧书签与双向高亮。"""
+        import re
+
+        for attr in ("_pdf_cab_cache", "_pdf_folder_cache"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+        toc = [(1, i18n.tr("线束图纸"), 0, None, None)]
+        for page_idx, hname in nav_pages:
+            toc.append((2, hname, page_idx, None, None))
+        if not nav_cards and not nav_wires:
+            return toc, [], {}
+
+        def _nat(s):
+            return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s or ""))]
+
+        links, focus_boxes = [], {}
+        next_list_page = first_list
+
+        if nav_cards:
+            ordered = sorted(nav_cards, key=lambda c: (
+                _nat(c["cab"]), c["mount_ord"],
+                0 if c["folder"] else 1, _nat(c["folder"]),
+                _nat(c["part"]), _nat(c["plug"]), c["page"], c["dest"][1], c["dest"][0],
+            ))
+            plug_list_start = next_list_page
+            rows, plug_pages = self._draw_harness_plug_index(painter, writer, ordered, plug_list_start)
+            next_list_page += plug_pages
+            for idx, c in enumerate(ordered):
+                dkey = f"d{idx}"
+                focus_boxes[dkey] = (c["page"], c["rect"], "blue_box")
+                row = rows.get(idx)
+                if row is not None:
+                    list_page, lrect = row
+                    lkey = f"l{idx}"
+                    focus_boxes[lkey] = (list_page, lrect, "purple_fill")
+                    links.append((list_page, lrect, c["page"], c["dest"], dkey, 2.2))
+                    links.append((
+                        c["page"], c["rect"], list_page,
+                        (max(0.0, lrect[0] - 0.02), max(0.0, lrect[1] - 0.04)), lkey, 1.6,
+                    ))
+                else:
+                    links.append((c["page"], c["rect"], c["page"], c["dest"], dkey, 2.2))
+
+            # 左侧书签与原理图完全一致：插头列表 → 柜子 → 柜内/柜外 → 文件夹（如有）→ 零部件 → 插头序号
+            toc.append((1, i18n.tr("插头列表"), plug_list_start, None, None))
+            last_cab = last_mount = last_folder = last_part = None
+            for idx, c in enumerate(ordered):
+                dkey = f"d{idx}"
+                if c["cab"] != last_cab:
+                    toc.append((2, c["cab"], c["page"], c["dest"], None))
+                    last_cab = c["cab"]
+                    last_mount = last_folder = last_part = None
+                base_lvl = 2
+                if c["mount"]:
+                    base_lvl = 3
+                    if c["mount"] != last_mount:
+                        toc.append((3, c["mount"], c["page"], c["dest"], None))
+                        last_mount = c["mount"]
+                        last_folder = last_part = None
+                if c["folder"]:
+                    folder_lvl = base_lvl + 1
+                    if c["folder"] != last_folder:
+                        toc.append((folder_lvl, c["folder"], c["page"], c["dest"], None))
+                        last_folder = c["folder"]
+                        last_part = None
+                    part_lvl = folder_lvl + 1
+                else:
+                    if last_folder is not None:
+                        last_folder = None
+                        last_part = None
+                    part_lvl = base_lvl + 1
+                if c["part"] != last_part:
+                    toc.append((part_lvl, c["part"], c["page"], c["dest"], dkey))
+                    last_part = c["part"]
+                toc.append((part_lvl + 1, c["plug"], c["page"], c["dest"], dkey))
+
+        # 线束导航：与右侧线列表完全一致——按名称前缀分组 → 主线 → 子线层级，并按主/子线原本配色高亮
+        if nav_wires:
+            by_des = {}
+            for nw in nav_wires:
+                des = nw["des"]
+                g = by_des.setdefault(des, {
+                    "des": des,
+                    "group": nw.get("group") or self._wire_prefix(des),
+                    "parent": nw.get("parent") or "",
+                    "depth": int(nw.get("depth") or 0),
+                    "line_text": nw.get("line_text") or des,
+                    "color_hex": nw.get("color_hex") or "",
+                    "segs": [],
+                    "anchor": None,
+                })
+                if not g["parent"] and nw.get("parent"):
+                    g["parent"] = nw["parent"]
+                g["segs"].extend(nw.get("colored_segs") or ())
+                if g["anchor"] is None and nw.get("anchor_poly"):
+                    g["anchor"] = (nw["page"], nw["anchor_poly"])
+            for des, g in by_des.items():
+                if not g["parent"] and "/" in des:
+                    cand = des.rsplit("/", 1)[0]
+                    if cand in by_des and cand != des:
+                        g["parent"] = cand
+                elif g["parent"] not in by_des or g["parent"] == des:
+                    g["parent"] = ""
+                if g["anchor"] is not None:
+                    first_pg, first_pts = g["anchor"]
+                else:
+                    first_pg, first_pts = g["segs"][0][0], g["segs"][0][1]
+                xs = [p[0] for p in first_pts]
+                ys = [p[1] for p in first_pts]
+                g["page"] = first_pg
+                g["dest"] = (max(0.0, min(xs) - 0.05), max(0.0, min(ys) - 0.05))
+
+            # 计算准确树深度并按 名称前缀组 → 树前序（主线紧跟其子线）排序
+            children_map = {}
+            roots_in_group = {}
+            for des, g in by_des.items():
+                p = g["parent"]
+                if p and p in by_des:
+                    children_map.setdefault(p, []).append(des)
+                else:
+                    roots_in_group.setdefault(g["group"], []).append(des)
+            wire_groups = []
+
+            def _walk_wire(des, depth, grp):
+                g = by_des[des]
+                g["depth"] = depth
+                g["group"] = grp
+                wire_groups.append(g)
+                for ch in sorted(children_map.get(des, ()), key=_nat):
+                    _walk_wire(ch, depth + 1, grp)
+
+            for grp in sorted(roots_in_group, key=_nat):
+                for rdes in sorted(roots_in_group[grp], key=_nat):
+                    _walk_wire(rdes, 0, grp)
+
+            wire_list_start = next_list_page
+            wrows, _wpages = self._draw_harness_wire_index(painter, writer, wire_groups, wire_list_start)
+            toc.append((1, i18n.tr("线束导航"), wire_list_start, None, None))
+            wcounts = {}
+            for wg in wire_groups:
+                wcounts[wg["group"]] = wcounts.get(wg["group"], 0) + 1
+            last_wgroup = None
+            for widx, wg in enumerate(wire_groups):
+                wkey = f"w{widx}"
+                focus_boxes[wkey] = ("wire_lines", wg["segs"])
+                wrow = wrows.get(widx)
+                if wrow is not None:
+                    w_list_page, wlrect = wrow
+                    links.append((w_list_page, wlrect, wg["page"], wg["dest"], wkey, 2.0))
+                if wg["group"] != last_wgroup:
+                    toc.append((2, f"{wg['group']}（{wcounts.get(wg['group'], 0)}）", wg["page"], wg["dest"], None))
+                    last_wgroup = wg["group"]
+                toc.append((3 + wg["depth"], wg.get("line_text") or wg["des"], wg["page"], wg["dest"], wkey))
+        return toc, links, focus_boxes
+
+    def _draw_harness_plug_index(self, painter, writer, cards, first_page):
+        """按 柜子·柜内外 → 文件夹 → 零部件 → 插头序号 分栏绘制「插头列表」索引页。"""
+        W, H = float(writer.width()), float(writer.height())
+        margin = W * 0.03
+        row_h = max(36.0, H / 56.0)
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(max(14, int(row_h * 0.56)))
+        bold = QFont(font)
+        bold.setBold(True)
+        title_font = QFont(bold)
+        title_font.setPixelSize(int(row_h * 0.92))
+        ncols = 3 if W >= H else 2
+        gap = margin * 0.6
+        col_w = (W - 2 * margin - gap * (ncols - 1)) / ncols
+        top = margin + row_h * 2.4
+        rows_per_col = max(4, int((H - margin - top) // row_h))
+        per_page = rows_per_col * ncols
+
+        lines, last_group, last_folder, last_part = [], None, None, None
+        for idx, c in enumerate(cards):
+            if c["group"] != last_group:
+                lines.append(("group", c["group"], None))
+                last_group = c["group"]
+                last_folder = last_part = None
+            if c["folder"] != last_folder:
+                if c["folder"]:
+                    lines.append(("folder", f"[{c['folder']}]", None))
+                last_folder = c["folder"]
+                last_part = None
+            if c["part"] != last_part:
+                lines.append(("part", c["part"], None))
+                last_part = c["part"]
+            lines.append(("item", c["plug"], idx))
+
+        rows = {}
+        link_color = QColor("#1a56b8")
+        painter.save()
+        try:
+            page_no = 0
+            for start in range(0, len(lines), per_page):
+                writer.newPage()
+                painter.fillRect(QRectF(0, 0, W, H), QColor("#ffffff"))
+                painter.setPen(QColor("#000000"))
+                painter.setFont(title_font)
+                painter.drawText(QRectF(margin, margin, W - 2 * margin, row_h * 1.4),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                 i18n.tr("插头列表") + f"  ({page_no + 1})")
+                painter.setFont(font)
+                painter.setPen(QColor("#666666"))
+                painter.drawText(QRectF(margin, margin + row_h * 1.3, W - 2 * margin, row_h),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                 i18n.tr("点击插头定位到线束图（蓝框），点击图中插头可返回本列表（紫底高亮）"))
+                for k, (kind, text, idx) in enumerate(lines[start:start + per_page]):
+                    col, r = divmod(k, rows_per_col)
+                    x = margin + col * (col_w + gap)
+                    y = top + r * row_h
+                    rect = QRectF(x, y, col_w, row_h)
+                    if kind == "group":
+                        painter.fillRect(rect, QColor("#dce5f2"))
+                        painter.setFont(bold)
+                        painter.setPen(QColor("#111111"))
+                    elif kind == "folder":
+                        painter.fillRect(rect, QColor("#f2f5fa"))
+                        painter.setFont(bold)
+                        painter.setPen(QColor("#334155"))
+                    elif kind == "part":
+                        painter.setFont(bold)
+                        painter.setPen(QColor("#222222"))
+                    else:
+                        painter.setFont(font)
+                        painter.setPen(link_color)
+                    indent = {"group": 0.0, "folder": row_h * 0.4, "part": row_h * 0.8, "item": row_h * 1.5}[kind]
+                    fm = painter.fontMetrics()
+                    avail = max(10.0, col_w - indent - row_h * 0.3)
+                    painter.drawText(QRectF(x + indent, y, avail, row_h),
+                                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                     fm.elidedText(text, Qt.TextElideMode.ElideRight, int(avail)))
+                    if idx is not None:
+                        painter.setPen(QPen(QColor("#d5dbe5"), 1))
+                        painter.drawLine(QPointF(x + indent, y + row_h), QPointF(x + col_w, y + row_h))
+                        rows[idx] = (first_page + page_no,
+                                     (x / W, y / H, (x + col_w) / W, (y + row_h) / H))
+                page_no += 1
+        finally:
+            painter.restore()
+        return rows, page_no
+
+    def _draw_harness_wire_index(self, painter, writer, wire_groups, first_page):
+        """把线束图上的线号按右侧列表规则（名称前缀分组 → 主线 → 子线）分栏绘制为「线束导航」索引页。"""
+        W, H = float(writer.width()), float(writer.height())
+        margin = W * 0.03
+        row_h = max(36.0, H / 56.0)
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(max(14, int(row_h * 0.56)))
+        bold = QFont(font)
+        bold.setBold(True)
+        title_font = QFont(bold)
+        title_font.setPixelSize(int(row_h * 0.92))
+        ncols = 3 if W >= H else 2
+        gap = margin * 0.6
+        col_w = (W - 2 * margin - gap * (ncols - 1)) / ncols
+        top = margin + row_h * 2.4
+        rows_per_col = max(4, int((H - margin - top) // row_h))
+        per_page = rows_per_col * ncols
+
+        counts = {}
+        for wg in wire_groups:
+            counts[wg["group"]] = counts.get(wg["group"], 0) + 1
+        lines, last_grp = [], None
+        for widx, wg in enumerate(wire_groups):
+            if wg["group"] != last_grp:
+                lines.append(("group", f"{wg['group']}（{counts.get(wg['group'], 0)}）", 0, None, None))
+                last_grp = wg["group"]
+            lines.append(("item", wg.get("line_text") or wg["des"], int(wg.get("depth") or 0), widx, wg))
+
+        rows = {}
+        painter.save()
+        try:
+            page_no = 0
+            for start in range(0, len(lines), per_page):
+                writer.newPage()
+                painter.fillRect(QRectF(0, 0, W, H), QColor("#ffffff"))
+                painter.setPen(QColor("#000000"))
+                painter.setFont(title_font)
+                painter.drawText(QRectF(margin, margin, W - 2 * margin, row_h * 1.4),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                 i18n.tr("线束导航") + f"  ({page_no + 1})")
+                painter.setFont(font)
+                painter.setPen(QColor("#666666"))
+                painter.drawText(QRectF(margin, margin + row_h * 1.3, W - 2 * margin, row_h),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                 i18n.tr("点击线号高亮线束图中的对应路径（主线/子线颜色与软件一致）"))
+                for k, (kind, text, depth, widx, wg) in enumerate(lines[start:start + per_page]):
+                    col, r = divmod(k, rows_per_col)
+                    x = margin + col * (col_w + gap)
+                    y = top + r * row_h
+                    rect = QRectF(x, y, col_w, row_h)
+                    if kind == "group":
+                        painter.fillRect(rect, QColor("#dce5f2"))
+                        painter.setFont(bold)
+                        painter.setPen(QColor("#111111"))
+                        fm = painter.fontMetrics()
+                        painter.drawText(
+                            QRectF(x + row_h * 0.25, y, max(10.0, col_w - row_h * 0.5), row_h),
+                            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                            fm.elidedText(text, Qt.TextElideMode.ElideRight, int(max(10.0, col_w - row_h * 0.5))),
+                        )
+                    else:
+                        indent = row_h * (0.45 + min(depth, 4) * 0.75)
+                        swatch_col = wire_find_color(depth, dark=False)
+                        bar_h = row_h * 0.55
+                        painter.fillRect(
+                            QRectF(x + indent - row_h * 0.3, y + (row_h - bar_h) * 0.5, max(3.0, row_h * 0.14), bar_h),
+                            swatch_col,
+                        )
+                        painter.setFont(bold if depth == 0 else font)
+                        fm = painter.fontMetrics()
+                        avail = max(10.0, col_w - indent - row_h * 0.3)
+                        painter.setPen(swatch_col)
+                        painter.drawText(
+                            QRectF(x + indent, y, avail, row_h),
+                            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                            fm.elidedText(text, Qt.TextElideMode.ElideRight, int(avail)),
+                        )
+                        painter.setPen(QPen(QColor("#d5dbe5"), 1))
+                        painter.drawLine(QPointF(x + indent, y + row_h), QPointF(x + col_w, y + row_h))
+                        rows[widx] = (first_page + page_no,
+                                      (x / W, y / H, (x + col_w) / W, (y + row_h) / H))
+                page_no += 1
+        finally:
+            painter.restore()
+        return rows, page_no
 
     def _render_export_page(self, painter, writer):
         rect = self.canvas.frame_rect().toAlignedRect()
@@ -12184,9 +13030,11 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 grip.hide()
             for card in self.canvas._cards:
                 card.table.refresh_theme()
+            # 直接矢量渲染到 QPdfWriter，保证大幅面线束图放大任意倍数都清晰锐利
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.scale(writer.width() / rect.width(), writer.height() / rect.height())
             self.canvas.render(painter, QPoint(), QRegion(rect), QWidget.RenderFlag.DrawChildren)
+            self._draw_pdf_wire_color_legend(painter, rect)
         finally:
             painter.restore()
             self.canvas.export_mode = False
@@ -12195,6 +13043,92 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             for card in self.canvas._cards:
                 card.table.refresh_theme()
             self.canvas.update()
+
+    def _draw_pdf_wire_color_legend(self, painter, rect):
+        """在右下角图框上方绘制线束识别颜色说明（主线/各级子线配色），方便 PDF 查阅。"""
+        tb = self.canvas.title_block_rect()
+        if tb.isNull() or tb.width() < 60:
+            return
+        items = []
+        n_cols = len(WIRE_FIND_COLORS)
+        for depth in range(n_cols):
+            if depth == 0:
+                lbl = i18n.tr("主线")
+            elif depth == n_cols - 1:
+                lbl = i18n.trf("{n}级及以上子线", n=depth)
+            else:
+                lbl = i18n.trf("{n}级子线", n=depth)
+            items.append((wire_find_color(depth, dark=False), lbl))
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            font = QFont("Microsoft YaHei UI")
+            font.setPointSizeF(7.5)
+            title_font = QFont(font)
+            title_font.setBold(True)
+            painter.setFont(font)
+            fm = painter.fontMetrics()
+            title_text = i18n.tr("线束识别颜色说明")
+            pad_x, pad_y = 8.0, 5.0
+            swatch_w, swatch_h = 16.0, 3.5
+            item_gap, row_gap = 10.0, 4.0
+            row_h = max(13.0, float(fm.height()) + 2.0)
+
+            max_box_w = max(200.0, float(tb.width()))
+            # 按图框宽度自动排为 1~2 行
+            rows_layout = []
+            cur_row, cur_w = [], 0.0
+            for col, lbl in items:
+                iw = swatch_w + 4.0 + float(fm.horizontalAdvance(lbl))
+                need = iw if not cur_row else (cur_w + item_gap + iw)
+                if cur_row and need > max_box_w - 2 * pad_x:
+                    rows_layout.append((cur_row, cur_w))
+                    cur_row, cur_w = [(col, lbl, iw)], iw
+                else:
+                    cur_row.append((col, lbl, iw))
+                    cur_w = need
+            if cur_row:
+                rows_layout.append((cur_row, cur_w))
+
+            title_w = float(QFontMetricsF(title_font).horizontalAdvance(title_text))
+            content_w = max([title_w] + [rw for _, rw in rows_layout])
+            box_w = min(max_box_w, content_w + 2 * pad_x)
+            box_h = pad_y * 2 + row_h + len(rows_layout) * (row_h + row_gap) - row_gap * 0.5
+            # 右下角与标题栏右对齐，位于标题栏上方留 6px 间距（转换为 rect 局部坐标）
+            bx = float(tb.right() - rect.left()) - box_w
+            by = float(tb.top() - rect.top()) - box_h - 6.0
+            if bx < 12.0 or by < 12.0:
+                return
+            box = QRectF(bx, by, box_w, box_h)
+            painter.fillRect(box, QColor(255, 255, 255, 240))
+            painter.setPen(QPen(QColor("#666666"), 0.8))
+            painter.drawRect(box)
+
+            painter.setFont(title_font)
+            painter.setPen(QColor("#222222"))
+            painter.drawText(
+                QRectF(bx + pad_x, by + pad_y, box_w - 2 * pad_x, row_h),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                title_text,
+            )
+            painter.setFont(font)
+            y = by + pad_y + row_h + row_gap * 0.5
+            for r_items, _rw in rows_layout:
+                x = bx + pad_x
+                for col, lbl, iw in r_items:
+                    sy = y + (row_h - swatch_h) * 0.5
+                    painter.fillRect(QRectF(x, sy, swatch_w, swatch_h), col)
+                    painter.setPen(QColor("#222222"))
+                    painter.drawText(
+                        QRectF(x + swatch_w + 4.0, y, iw - swatch_w - 4.0 + 4.0, row_h),
+                        int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                        lbl,
+                    )
+                    x += iw + item_gap
+                y += row_h + row_gap
+        finally:
+            painter.restore()
 
     def _export_pdf(self):
         ids = self._select_harnesses_dialog("导出 PDF")
@@ -12207,8 +13141,16 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
+        from .import_progress import ImportProgress
         try:
-            pages = self._export_pdf_to(path, ids)
+            with ImportProgress(self, "导出 PDF") as progress:
+                progress.show()
+                progress.report_gui_stage(0, i18n.tr("正在准备导出线束图…"))
+                pages = self._export_pdf_to(
+                    path, ids,
+                    report=progress.report_gui_stage,
+                    run_bg=progress.run_stage,
+                )
         except Exception as exc:
             QMessageBox.warning(self, i18n.tr("导出 PDF"),
                                 export_error_message(exc, path))
@@ -12253,7 +13195,8 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                 used.add(candidate.lower())
                 paths.append(candidate)
         try:
-            written = self._export_dxf_to(paths, ids)
+            with ExportProgress(self, "导出线束 DXF") as progress:
+                written = self._export_dxf_to(paths, ids, progress=progress)
         except Exception as exc:
             QMessageBox.warning(self, i18n.tr("导出 DXF"),
                                 export_error_message(exc, path))
@@ -12261,7 +13204,7 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         self.statusBar().showMessage(i18n.trf(
             "已导出 DXF（{n} 个文件）：{p}", n=len(written), p=", ".join(written)), 6000)
 
-    def _export_dxf_to(self, paths, harness_ids):
+    def _export_dxf_to(self, paths, harness_ids, *, progress=None):
         """按 ids 逐个激活并写出 DXF；paths 与 ids 一一对应。返回已写文件列表。"""
         entries = {h.get("id"): h for h in (self._doc.get("harnesses") or [])}
         ids = [hid for hid in (harness_ids or []) if hid in entries]
@@ -12270,17 +13213,21 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
         prev_active = self._active_id
         written = []
         try:
-            for hid, path in zip(ids, paths or []):
+            for index, (hid, path) in enumerate(zip(ids, paths or [])):
+                if progress:
+                    progress.stage(100 * index // len(ids), f"正在绘制线束图 {index + 1}/{len(ids)}…")
                 self._activate_harness(hid)
                 self.view.sync_canvas()
-                self._dxf_export_current(path)
+                if progress:
+                    progress.stage((100 * index + 40) // len(ids), f"正在写入 DXF {index + 1}/{len(ids)}…")
+                self._dxf_export_current(path, run_bg=progress.write if progress else None)
                 written.append(path)
         finally:
             if prev_active and prev_active in entries:
                 self._activate_harness(prev_active)
         return written
 
-    def _dxf_export_current(self, path):
+    def _dxf_export_current(self, path, *, run_bg=None):
         """Export the same drawn table, annotation and junction geometry as PDF."""
         from .drawing_export import write_drawing_dxf
 
@@ -12305,7 +13252,12 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
                      ((x2 - frame.left()) / px_per_mm, (frame.bottom() + 1 - y2) / px_per_mm))
                     for card in self._cards if not card.image.isHidden()
                     for x1, y1, x2, y2 in card.image.outline_segments()]
-        return write_drawing_dxf(path, bytes(data), monochrome=True, outlines=outlines)
+        pdf = bytes(data)
+
+        def write():
+            return write_drawing_dxf(path, pdf, monochrome=True, outlines=outlines)
+
+        return run_bg(write) if run_bg else write()
 
     # ---------- 设置 ----------
     def _open_table_style(self, card):
@@ -12519,6 +13471,67 @@ class HarnessWindow(QMainWindow, ImageAssetLibrary):
             self._populate_tree()      # 拖入后插头行立即变绿
         if not self._loading:
             self._save_state()
+
+    def _repair_replaced_connector_refs(self, existing_keys):
+        """Keep card specs and cable anchors when an equivalent plug got a new ID."""
+        ids = {}
+        repaired = False
+
+        def replacement(part_id, connector_id):
+            key = part_id, connector_id
+            if key in existing_keys:
+                return None
+            if key not in ids:
+                new = self.db.equivalent_connector_for_part(*key)
+                ids[key] = new if (part_id, new) in existing_keys else None
+            return ids[key]
+
+        for spec in self._pending_cards:
+            if (new := replacement(spec["part_id"], spec["connector_id"])) is not None:
+                spec["connector_id"] = new
+                repaired = True
+        for card in list(self._cards):
+            if (new := replacement(card.part_id, card.connector_id)) is None:
+                continue
+            repaired = True
+            if self.canvas.card_for(card.part_id, new):
+                self._cards.remove(card)
+                self._dispose_card(card)
+            else:
+                card.connector_id = new
+        relocated = {}
+        for bundle in self.canvas.bundles:
+            for field, index in (("anchor_start", 0), ("anchor_end", -1)):
+                anchor = bundle.get(field)
+                if not isinstance(anchor, dict):
+                    continue
+                part_id = anchor["part_id"]
+                if (new := replacement(part_id, anchor["connector_id"])) is not None:
+                    anchor["connector_id"] = new
+                    relocated.setdefault((part_id, new), (anchor, bundle["points"][index]))
+        return repaired or bool(relocated), relocated
+
+    def _recover_anchored_card(self, key, anchor, point):
+        info = self._connector_info(*key)
+        if info is None:
+            return
+        end = QPointF(*point)
+        near = min(self._cards, key=lambda card: (QPointF(card.table.geometry().center()) - end).manhattanLength(),
+                   default=None)
+        spec = ({"scale": near.scale, "image_w": near.image.width(),
+                 "image_h": near.image.height(), "table_w": near.table.width()} if near else None)
+        card = self._make_card(*key, info, QPoint(), QPoint(), spec)
+        block = self.canvas._anchor_block(anchor)
+        pos = QPoint(round(end.x() - anchor["rx"] * block.width()),
+                     round(end.y() - anchor["ry"] * block.height()))
+        gap = round(harness_config.num("pair_gap") * card.scale)
+        if block is card.table:
+            card.table.move(pos)
+            card.image.move(pos - QPoint(0, card.image.height() + gap))
+        else:
+            card.image.move(pos)
+            card.table.move(pos + QPoint(0, card.image.height() + gap))
+        card.update_offsets()
 
     def _restore_pending_cards(self):
         specs, self._pending_cards = self._pending_cards, []

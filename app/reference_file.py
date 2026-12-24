@@ -16,9 +16,9 @@ from .device_dialog import _AttachmentPreview
 
 
 REFERENCE_FILTER = (
-    "参考文件 (*.dwg *.dxf *.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.tif *.tiff "
+    "参考文件 (*.ocdb *.dwg *.dxf *.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.tif *.tiff "
     "*.pdf *.docx *.xlsx *.xlsm *.txt *.md *.csv);;"
-    "CAD 图纸 (*.dwg *.dxf);;文档 (*.pdf *.docx *.xlsx *.xlsm *.txt *.md *.csv);;"
+    "电气工程 (*.ocdb);;CAD 图纸 (*.dwg *.dxf);;文档 (*.pdf *.docx *.xlsx *.xlsm *.txt *.md *.csv);;"
     "图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.tif *.tiff);;所有文件 (*)"
 )
 

@@ -9,14 +9,14 @@
   只生效一次，剪完自动回到选择模式。
 - 操作：撤销（响应设置里的撤销快捷键）、闭合线段（合并重叠线成轮廓）、
   适应（原点落在图形中心）、旋转、水平 / 垂直镜像、导入 DXF。
-- 滚轮缩放，右键拖动平移，Shift 正交；画线时自动捕捉圆心 / 切点 / 边 / 角点。
+- 滚轮缩放，右键拖动平移，Shift 正交；画线时自动捕捉圆心 / 切点 / 端点及端点的水平、竖直延长线。
 """
 import copy
 import json
 import math
 import os
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QLineF, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QKeySequence, QPainter,
                            QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog,
@@ -119,7 +119,7 @@ def _tool_icon(kind, color=None):
     modes = {"line": "line", "circle": "ellipse", "rect": "rect", "text": "text", "ortho": "ortho"}
     if kind in modes:
         return drawing_icons.mode_icon(modes[kind], color)
-    if kind in ("undo", "trash", "fit", "gallery", "import"):
+    if kind in ("undo", "trash", "fit", "gallery", "import", "copy", "paste"):
         mapped = {"trash": "delete", "import": "image"}.get(kind, kind)
         return drawing_icons.tool_icon(mapped, color)
     if kind == "rotate":
@@ -138,7 +138,13 @@ def _tool_icon(kind, color=None):
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    if kind == "select":
+    if kind == "move":
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            tip = QPointF(11 + 9*dx, 11 + 9*dy)
+            p.drawLine(QPointF(11, 11), tip)
+            for side in (-1, 1):
+                p.drawLine(tip, tip + QPointF(-3*dx + side*3*dy, -3*dy + side*3*dx))
+    elif kind == "select":
         p.drawPolyline(QPolygonF([
             QPointF(5, 3), QPointF(5, 17), QPointF(9, 13), QPointF(12, 19),
             QPointF(14.5, 17.8), QPointF(11.5, 12), QPointF(16, 11.5),
@@ -282,17 +288,17 @@ def shape_anchor_point(shape, kind, idx):
 
 
 def shape_anchors(shape):
-    """图形上可选的锚点：顶点 / 边中点 / 中心（智能标注用）。"""
+    """图形上可选的锚点：线段端点及图形中心（智能标注用）。"""
     kind = shape["type"]
     if kind == "rect":
-        return ([("vertex", i) for i in range(4)]
-                + [("edge", i) for i in range(4)] + [("center", 0)])
+        return [("vertex", i) for i in range(4)] + [("center", 0)]
     if kind == "circle":
         return [("vertex", i) for i in range(4)] + [("center", 0)]
     n = len(shape.get("pts") or [])
-    n_edge = len(shape_edges(shape))
-    return ([("vertex", i) for i in range(n)]
-            + [("edge", i) for i in range(n_edge)] + [("center", 0)])
+    anchors = [("vertex", i) for i in range(n)]
+    if shape.get("closed") and n >= 3:
+        anchors.append(("center", 0))
+    return anchors
 
 
 def shape_segments(shape):
@@ -403,10 +409,12 @@ class CustomHoleCanvas(QGraphicsView):
         self.tool = "select"
         self.draft = []
         self.hover = None
+        self.snap_guides = []
         self.snap_pt = None          # 当前捕捉点（高亮提示）
         self.pending = None          # 标注的第一个锚点
         self.sel_segment = None      # 选中的基准线：{"si","gi"}（坐标实时取，避免残影）
-        self.sel_shape = None        # 选中的图形下标（旋转 / 镜像 / 移动）
+        self._selection = set()
+        self._marquee = None
         self.sel_dim = None          # 选中的标注下标（Del 删除）
         self.dim_style = {"font": "Microsoft YaHei", "size": 9,
                           "color": "#d84315"}   # 标注字体 / 字号 / 颜色
@@ -445,8 +453,8 @@ class CustomHoleCanvas(QGraphicsView):
         return ANCHOR_TOL / scale
 
     # ---------- 捕捉 ----------
-    def geometry_snap(self, x, y):
-        """按距离捕捉：圆心 / 切点、方块角点与边、折线端点与线身。"""
+    def geometry_snap(self, x, y, *, axes=None):
+        """直接捕捉圆或端点，同时记录两个方向上最近的端点。"""
         tol = self._tolerance()
         best = None
 
@@ -470,47 +478,60 @@ class CustomHoleCanvas(QGraphicsView):
                     rad = math.radians(ang)
                     consider(cx + r * math.cos(rad), cy + r * math.sin(rad))
                 continue
-            pts, closed = shape_points(sh)
-            if len(pts) < 2:
-                continue
-            seq = pts + [pts[0]] if closed and len(pts) >= 3 else pts
-            for p in pts:
-                consider(p[0], p[1])                   # 角点 / 端点
-            for i in range(len(seq) - 1):
-                a, b = seq[i], seq[i + 1]
-                consider((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)   # 边中点
-                _d, t = point_seg_distance((x, y), a, b)
-                consider(a[0] + (b[0] - a[0]) * t,
-                         a[1] + (b[1] - a[1]) * t)                     # 线身
+            pts = shape_outline(sh) if kind == "rect" else sh.get("pts", ())
+            for px, py in pts:
+                consider(px, py)
+                if axes is not None:
+                    self._consider_axes(axes, x, y, px, py, tol)
         return best[1] if best else None
 
-    def snap_point(self, x, y, ref=None, ortho=False, geom=True):
-        if ref is not None and self.tool == "line":
-            mode = self.align or ("auto" if (ortho or self.ortho) else None)
-            if mode == "x":            # X 对齐：与上一点同一个 X（竖线）
-                x = ref[0]
-                self.snap_pt = None
-                return (x, y)
-            if mode == "y":            # Y 对齐：与上一点同一个 Y（横线）
-                y = ref[1]
-                self.snap_pt = None
-                return (x, y)
-            if mode == "auto":         # 正交：就近吸附到横 / 竖
-                if abs(x - ref[0]) >= abs(y - ref[1]):
-                    y = ref[1]
-                else:
-                    x = ref[0]
-                self.snap_pt = None
-                return (x, y)
-        if geom:
-            p = self.geometry_snap(x, y)
-            self.snap_pt = p
-            if p is not None:
-                return p
-        self.snap_pt = None
-        return (round(x / SNAP_MM) * SNAP_MM, round(y / SNAP_MM) * SNAP_MM)
+    @staticmethod
+    def _consider_axes(axes, x, y, px, py, tol):
+        dx, dy = abs(px - x), abs(py - y)
+        # 同一坐标有多处端点时，辅助线从距离鼠标最近的一处开始。
+        for axis, delta, along in ((0, dx, dy), (1, dy, dx)):
+            if delta <= tol:
+                candidate = (delta, along, (px, py))
+                if axes[axis] is None or candidate < axes[axis]:
+                    axes[axis] = candidate
 
-    # ---------- 撤销 ----------
+    def snap_point(self, x, y, ref=None, ortho=False, geom=True):
+        self.snap_pt = None
+        self.snap_guides = []
+        lock = None
+        if ref is not None and self.tool in ("line", "move"):
+            lock = self.align
+            if not lock and (ortho or self.ortho):
+                lock = "y" if abs(x - ref[0]) >= abs(y - ref[1]) else "x"
+            if lock == "x":
+                x = ref[0]
+            elif lock == "y":
+                y = ref[1]
+
+        grid = (round(x / SNAP_MM) * SNAP_MM, round(y / SNAP_MM) * SNAP_MM)
+        if not geom:
+            return grid
+        axes = [None, None]
+        direct = self.geometry_snap(x, y, axes=axes)
+        if direct is not None and (lock != "x" or direct[0] == x) and (lock != "y" or direct[1] == y):
+            self.snap_pt = direct
+            return direct
+
+        if ref is not None and self.tool in ("line", "move"):
+            self._consider_axes(axes, x, y, *ref, self._tolerance())
+        # 正交或手动锁轴时只吸附自由方向，避免破坏指定方向。
+        result = [x, y] if lock else list(grid)
+        for i, candidate in enumerate(axes):
+            if candidate is None or lock == ("x", "y")[i]:
+                continue
+            source = candidate[2]
+            result[i] = source[i]
+            self.snap_guides.append(source)
+        if self.snap_guides:
+            self.snap_pt = tuple(result)
+        return tuple(result)
+
+    # ---------- 历史 ----------
     def _snapshot(self):
         return (json.loads(json.dumps(self.shapes)),
                 json.loads(json.dumps(self.dims)))
@@ -525,6 +546,9 @@ class CustomHoleCanvas(QGraphicsView):
         self._history = []
 
     def undo(self):
+        if self.tool == "move":
+            self.set_tool("select")
+            return
         if self.draft:
             self.draft.pop()
         elif self._history:
@@ -604,6 +628,9 @@ class CustomHoleCanvas(QGraphicsView):
         self.shapes = [self.shapes[i] for i in keep]
         new_dims = []
         for dim in self.dims:
+            if "a" not in dim or "b" not in dim:
+                new_dims.append(dim)
+                continue
             sa = dim["a"].get("shape")
             sb = dim["b"].get("shape")
             if (sa is not None and sa not in mapping) or \
@@ -703,6 +730,12 @@ class CustomHoleCanvas(QGraphicsView):
     def set_tool(self, tool):
         if self.outline_locked and tool not in ("select", "text", "dim"):
             return
+        if tool == "move" and not self._selection:
+            self.set_tool("select")
+            if callable(self.status_cb):
+                self.status_cb("移动：请先选择线段或图形，再点击移动。")
+            return
+        self._marquee = None
         self.tool = tool
         self.draft = []
         self.pending = None
@@ -718,12 +751,70 @@ class CustomHoleCanvas(QGraphicsView):
     def escape(self):
         """ESC：结束当前操作并回到选择模式（不清图形）。"""
         self.cancel_draft()
+        if self.tool == "select":
+            self.sel_shape = None
         self.sel_segment = None
         self.sel_dim = None
         self._drag = None
         self._drag_dim = None
         self.set_tool("select")
         return "已回到选择模式。"
+
+    @property
+    def sel_shape(self):
+        # 单图形参数编辑、修剪等操作只在恰好选中一个图形时可用。
+        return next(iter(self._selection)) if len(self._selection) == 1 else None
+
+    @sel_shape.setter
+    def sel_shape(self, index):
+        self._selection = set() if index is None else {index}
+
+    @staticmethod
+    def _box_hit(shape, box, crossing):
+        if shape.get("type") == "circle":
+            x, y, r = shape["cx"], shape["cy"], shape["r"]
+            if not crossing:
+                return box.contains(QRectF(x-r, y-r, 2*r, 2*r))
+            dx = max(box.left()-x, 0, x-box.right())
+            dy = max(box.top()-y, 0, y-box.bottom())
+            far_x = max(abs(x-box.left()), abs(x-box.right()))
+            far_y = max(abs(y-box.top()), abs(y-box.bottom()))
+            return dx*dx + dy*dy <= r*r <= far_x*far_x + far_y*far_y
+        pts, closed = shape_points(shape)
+        if not pts:
+            return False
+        if not crossing:
+            return all(box.contains(QPointF(*pt)) for pt in pts)
+        if any(box.contains(QPointF(*pt)) for pt in pts):
+            return True
+        corners = [box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()]
+        edges = [QLineF(a, b) for a, b in zip(corners, corners[1:] + corners[:1])]
+        for a, b in zip(pts, pts[1:] + (pts[:1] if closed else [])):
+            segment = QLineF(QPointF(*a), QPointF(*b))
+            if any(segment.intersects(edge)[0] == QLineF.IntersectionType.BoundedIntersection
+                   for edge in edges):
+                return True
+        return False
+
+    def _finish_marquee(self, end):
+        start, _ = self._marquee
+        self._marquee = None
+        self.viewport().update()
+        if (end - start).manhattanLength() < 4:
+            return
+        a, b = [QPointF(*self.to_mm(self.mapToScene(p))) for p in (start, end)]
+        box = QRectF(a, b).normalized()
+        crossing = end.x() < start.x()
+        self._selection = {i for i, shape in enumerate(self.shapes)
+                           if self._box_hit(shape, box, crossing)}
+        self.sel_segment = None
+        if self.selected_line_ends() is not None:
+            self.sel_segment = {"si": self.sel_shape, "gi": 0}
+        if callable(self.sel_changed_cb):
+            self.sel_changed_cb()
+        if callable(self.status_cb):
+            self.status_cb("框选了 %d 个图形，可拖动、移动、复制或删除。" % len(self._selection)
+                           if self._selection else "框内没有选中的图形。")
 
     def selected_index(self):
         if self.sel_shape is None or not (0 <= self.sel_shape < len(self.shapes)):
@@ -774,6 +865,8 @@ class CustomHoleCanvas(QGraphicsView):
             self.viewport().update()
             return "选择：没点到图形，请点击图形轮廓。"
         _d, si, gi, seg = hit
+        if len(self._selection) > 1 and si in self._selection:
+            return "已选中 %d 个图形，拖动可整体移动。" % len(self._selection)
         self.sel_shape = si
         self.sel_segment = None
         self.sel_dim = None
@@ -789,7 +882,7 @@ class CustomHoleCanvas(QGraphicsView):
         name = {"rect": "方块", "circle": "圆", "poly": "折线"}.get(
             self.shapes[si].get("type"), "图形")
         if self.sel_segment is not None:
-            return "已选中%s；点「修剪」后可点击要删除的一侧。" % name
+            return "已选中%s，可移动、复制（Ctrl+C）或用作修剪基准。" % name
         return "已选中%s。" % name
 
     def sel_segment_pts(self):
@@ -812,11 +905,12 @@ class CustomHoleCanvas(QGraphicsView):
             self.placing = None
             self.viewport().update()
             return "已删除选中标注。"
-        si = self.selected_index()
-        if si is None:
+        if not self._selection:
             return "删除：请先在「选择」模式下点选图形或标注。"
         self.push_history()
-        self._remove_shapes([si])
+        self._remove_shapes(self._selection)
+        if self.tool == "move":
+            self.set_tool("select")
         self.draft = []
         self.pending = None
         self.placing = None
@@ -1227,6 +1321,64 @@ class CustomHoleCanvas(QGraphicsView):
         return [c for c in chains if len(c) >= 2]
 
     # ---------- 变换 ----------
+    # 手绘窗口之间共享几何副本，不携带引用原图形下标的标注。
+    _copied_shapes = None
+    _paste_count = 0
+
+    def copy_selected(self):
+        if self.outline_locked or not self._selection:
+            return "复制：请先选择线段或图形。"
+        CustomHoleCanvas._copied_shapes = copy.deepcopy([self.shapes[i] for i in sorted(self._selection)])
+        CustomHoleCanvas._paste_count = 0
+        return "已复制，可按 Ctrl+V 粘贴。"
+
+    def paste_shape(self):
+        if self.outline_locked or self._copied_shapes is None:
+            return "粘贴：请先复制线段或图形。"
+        self.push_history()
+        CustomHoleCanvas._paste_count += 1
+        offset = self._paste_count * max(1, round(3 * self._tolerance()))
+        shapes = copy.deepcopy(self._copied_shapes)
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        cx, cy = self._group_center(shapes)
+        dx, dy = offset, -offset
+        if not visible.contains(self.to_scene(cx + dx, cy + dy)):
+            x, y = self.to_mm(visible.center())
+            dx, dy = x - cx, y - cy
+        start = len(self.shapes)
+        self.shapes.extend(translate_shape(shape, dx, dy) for shape in shapes)
+        self._selection = set(range(start, len(self.shapes)))
+        self.sel_segment = {"si": start, "gi": 0} if len(shapes) == 1 else None
+        self.set_tool("select")
+        return "已粘贴并选中副本，可拖动或点击「移动」精确定位。"
+
+    @staticmethod
+    def _group_center(shapes):
+        boxes = [shape_bbox(shape) for shape in shapes]
+        return tuple((min(b[i] for b in boxes) + max(b[i+2] for b in boxes)) / 2
+                     for i in (0, 1))
+
+    def _translate_selection(self, dx, dy):
+        for i in self._selection:
+            translate_shape(self.shapes[i], dx, dy)
+
+    def move_click(self, x, y):
+        if self.outline_locked or not self._selection:
+            self.set_tool("select")
+            return "请先选择要移动的线段或图形。"
+        if not self.draft:
+            self.draft = [(x, y)]
+            self.hover = (x, y)
+            self.viewport().update()
+            return "移动：请选择终点，Esc 取消。"
+        x0, y0 = self.draft[0]
+        dx, dy = x - x0, y - y0
+        if math.hypot(dx, dy) > 1e-9:
+            self.push_history()
+            self._translate_selection(dx, dy)
+        self.set_tool("select")
+        return "移动完成：ΔX %.2f mm，ΔY %.2f mm。" % (dx, dy)
+
     def move_selected_to(self, x, y):
         si = self.selected_index()
         if si is None:
@@ -2060,7 +2212,7 @@ class CustomHoleCanvas(QGraphicsView):
         x, y = self.to_mm(scene_pt)
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         ref = self.draft[-1] if self.draft else None
-        drawing = self.tool in ("line", "rect", "circle")
+        drawing = self.tool in ("line", "rect", "circle", "move")
         x, y = self.snap_point(x, y, ref, shift, geom=drawing)
         if callable(self.coord_cb) and drawing:
             self.coord_cb(x, y)
@@ -2109,10 +2261,18 @@ class CustomHoleCanvas(QGraphicsView):
                                       "moved": False, "mode": dim_mode}
                     msg = ("已选中标注文字：可自由拖动文字。" if dim_mode == "text"
                            else "已选中标注线：拖动时只沿正交方向移动。")
-            elif self.sel_shape is not None:
-                # 按住图形可直接拖动
-                self._drag = {"si": self.sel_shape, "last": (x, y),
-                              "moved": False}
+            elif self._selection:
+                self._drag = {"last": self.to_mm(scene_pt), "moved": False}
+            elif not self.outline_locked:
+                pos = event.position().toPoint()
+                self._marquee = (pos, pos)
+                msg = "向右拖动框选完整图形，向左拖动选中与框相交的图形。"
+            if callable(self.status_cb):
+                self.status_cb(msg)
+            event.accept()
+            return
+        if self.tool == "move":
+            msg = self.move_click(x, y)
             if callable(self.status_cb):
                 self.status_cb(msg)
             event.accept()
@@ -2192,26 +2352,30 @@ class CustomHoleCanvas(QGraphicsView):
                     self.viewport().update()
             event.accept()
             return
+        if self._marquee is not None:
+            self._marquee = (self._marquee[0], event.position().toPoint())
+            self.viewport().update()
+            event.accept()
+            return
         if self._drag is not None and self.tool == "select":
-            si = self._drag["si"]
-            if 0 <= si < len(self.shapes):
+            if self._selection:
                 last = self._drag["last"]
                 dx, dy = x - last[0], y - last[1]
                 if abs(dx) > 1e-9 or abs(dy) > 1e-9:
                     if not self._drag["moved"]:
                         self.push_history()
                         self._drag["moved"] = True
-                    translate_shape(self.shapes[si], dx, dy)
+                    self._translate_selection(dx, dy)
                     self._drag["last"] = (x, y)
                     if callable(self.coord_cb):
-                        cx, cy = shape_center(self.shapes[si])
+                        cx, cy = self._group_center(self.shapes[i] for i in self._selection)
                         self.coord_cb(cx, cy)
                     self.viewport().update()
             event.accept()
             return
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         ref = self.draft[-1] if self.draft else None
-        drawing = self.tool in ("line", "rect", "circle")
+        drawing = self.tool in ("line", "rect", "circle", "move")
         self.hover = self.snap_point(x, y, ref, shift, geom=drawing)
         # 标注模式：靠近可捕捉锚点时高亮提示
         if self.tool == "dim":
@@ -2231,6 +2395,16 @@ class CustomHoleCanvas(QGraphicsView):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._marquee is not None:
+                self._finish_marquee(event.position().toPoint())
+                event.accept()
+                return
+            if self._drag and not self._drag["moved"] and len(self._selection) > 1:
+                # 按住拖动时保留整组，单击松开时切回单图形编辑。
+                self.sel_shape = None
+                msg = self.select_at(*self._drag["last"])
+                if callable(self.status_cb):
+                    self.status_cb(msg)
             self._drag = None
             self._drag_dim = None
         if event.button() in (Qt.MouseButton.RightButton,
@@ -2367,7 +2541,7 @@ class CustomHoleCanvas(QGraphicsView):
         painter.setFont(QFont("Microsoft YaHei", 9))
         # 图形
         for si, sh in enumerate(self.shapes):
-            selected = (si == self.sel_shape)
+            selected = si in self._selection
             color = QColor("#e65100") if selected else QColor("#1565c0")
             pts = shape_outline(sh)
             if pts:
@@ -2390,12 +2564,34 @@ class CustomHoleCanvas(QGraphicsView):
                 painter.drawLine(QPointF(c.x() - 4, c.y()), QPointF(c.x() + 4, c.y()))
                 painter.drawLine(QPointF(c.x(), c.y() - 4), QPointF(c.x(), c.y() + 4))
                 painter.drawEllipse(c, 1.6, 1.6)
+        if self._marquee is not None:
+            start, end = self._marquee
+            crossing = end.x() < start.x()
+            color = QColor("#159267" if crossing else "#1976d2")
+            style = Qt.PenStyle.DashLine if crossing else Qt.PenStyle.SolidLine
+            painter.setPen(QPen(color, 0, style))
+            color.setAlpha(40)
+            painter.setBrush(color)
+            painter.drawRect(QRectF(self.mapToScene(start), self.mapToScene(end)).normalized())
         # 草稿 / 动态预览
         if self.draft and self.hover:
             pen = QPen(QColor("#ef6c00"), 0, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            if self.tool == "rect":
+            if self.tool == "move" and self._selection:
+                x0, y0 = self.draft[0]
+                dx, dy = self.hover[0] - x0, self.hover[1] - y0
+                for i in self._selection:
+                    pts, closed = shape_points(self.shapes[i])
+                    poly = QPolygonF([self.to_scene(x + dx, y + dy) for x, y in pts])
+                    if closed:
+                        painter.drawPolygon(poly)
+                    else:
+                        painter.drawPolyline(poly)
+                painter.drawLine(self.to_scene(x0, y0), self.to_scene(*self.hover))
+                self._draw_info_text(painter, "ΔX %.2f  ΔY %.2f" % (dx, dy),
+                                     self.to_scene(*self.hover))
+            elif self.tool == "rect":
                 x0, y0 = self.draft[0]
                 x1, y1 = self.hover
                 painter.setBrush(QBrush(QColor(239, 108, 0, 34)))
@@ -2417,8 +2613,11 @@ class CustomHoleCanvas(QGraphicsView):
                     painter.drawLine(self.to_scene(*pts[i]),
                                      self.to_scene(*pts[i + 1]))
         # 捕捉标记
-        if self.snap_pt and self.tool in ("line", "rect", "circle"):
+        if self.snap_pt and self.tool in ("line", "rect", "circle", "move"):
             p = self.to_scene(*self.snap_pt)
+            painter.setPen(QPen(QColor("#00acc1"), 0, Qt.PenStyle.DashLine))
+            for source in self.snap_guides:
+                painter.drawLine(self.to_scene(*source), p)
             painter.setPen(QPen(QColor("#00acc1"), 0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(p.x() - 3, p.y() - 3, 6, 6))
@@ -2534,6 +2733,7 @@ class CustomHoleDialog(QDialog):
                  kind="custom", shape_id=None, save_template=True,
                  title="绘制自定义孔", name_label="孔名称", *, outline_target="hole"):
         super().__init__(parent)
+        self.drawing = outline_target == "drawing"
         self.store = store
         self.result_name = ""
         self.result_points = []
@@ -2566,15 +2766,16 @@ class CustomHoleDialog(QDialog):
         self.tool_group.setExclusive(True)
         self.tool_btns = {}
         tools = (
-            ("select", "选择", "选择：点击图形或线段；输入 X / Y 可移动，"
+            ("select", "选择", "选择：从空白处向右框选完整图形，向左框选相交图形；"
                                "选中直线段可改起终点坐标"),
+            ("move", "移动", "先选中线段或图形，再依次点击移动起点和终点"),
             ("line", "直线", "直线：每次点击生成一段独立线段；回车 / 双击结束"),
             ("circle", "圆", "圆：先点圆心，再点圆周（可输入半径）"),
             ("rect", "方块", "方块：两次点击确定对角点（可输入起点 / 终点）"),
             ("text", "文字", "文字：点击画布落点后输入多行文字；双击文字可改字体 / 字号 / 颜色"),
             ("trim", "修剪", "修剪（剪刀）：点要删除的一侧，"
                              "以选中线为基准剪掉相交线段（只生效一次）"),
-            ("dim", "标注", "标注：自动识别顶点 / 边 / 圆心 / 圆周；选择线性 / 对齐 / "
+            ("dim", "标注", "标注：自动识别端点 / 圆心 / 圆周；选择线性 / 对齐 / "
                              "半径 / 直径，点两点后拖动鼠标定位置，双击数字改值"),
         )
         for key, label, tip in tools:
@@ -2610,8 +2811,14 @@ class CustomHoleDialog(QDialog):
         # 第二行：编辑操作（撤销 / 闭合 / 适应 / 删除 / 旋转 / 镜像 / 导入）
         ops = QHBoxLayout()
         self.btn_undo = _op_btn("undo", "撤销", "撤销上一步（响应设置里的撤销快捷键）")
+        self.btn_copy = _op_btn("copy", "复制", "复制选中的线段或图形（Ctrl+C）")
+        self.btn_paste = _op_btn("paste", "粘贴", "粘贴图形副本（Ctrl+V）")
+        self.btn_copy.clicked.connect(lambda: self._clipboard_action(False))
+        self.btn_paste.clicked.connect(lambda: self._clipboard_action(True))
         self.btn_close = _op_btn("close", "闭合线段",
                                  "把当前折线 / 选中的开口线与重叠线段合并成轮廓")
+        if self.drawing:
+            self.btn_close.hide()
         self.btn_fit = _op_btn("fit", "适应", "把图形中心移到坐标原点并铺满视图")
         self.btn_delete = _op_btn("trash", "删除", "删除选中的图形（Del）")
         self.btn_rotate = _op_btn("rotate", "旋转", "选中图形后输入角度旋转")
@@ -2622,7 +2829,7 @@ class CustomHoleDialog(QDialog):
         self.btn_import = _op_btn("import", "导入 DXF", "导入已有 DXF 图形")
         self.btn_import_gallery = _op_btn("gallery", "从图库导入",
                                           "从本地图库选择 DXF 图形")
-        for wgt in (self.btn_undo, self.btn_close, self.btn_fit, self.btn_delete,
+        for wgt in (self.btn_undo, self.btn_copy, self.btn_paste, self.btn_close, self.btn_fit, self.btn_delete,
                     self.btn_rotate, self.btn_mirror_h, self.btn_mirror_v,
                     self.btn_import, self.btn_import_gallery):
             ops.addWidget(wgt)
@@ -2708,7 +2915,7 @@ class CustomHoleDialog(QDialog):
                      "可开「正交」或「X / Y 对齐」只画横线 / 竖线。\n"
                      "选择：点中图形后输入 X / Y 移动；「图形设定」改尺寸；"
                      "选中直线段可直接改起点、终点坐标。\n"
-                     "标注：捕捉自动识别（顶点 / 边 / 圆心 / 圆周 / 孔位中心），"
+                     "标注：捕捉自动识别（端点 / 圆心 / 圆周 / 孔位中心），"
                      "选择线性 / 对齐 / 半径 / 直径后点两点，再拖动鼠标定位置；"
                      "双击数字改值即可驱动图形；选择模式下可拖标注线（正交）或数字（自由）。\n"
                      "修剪：先用「选择」点一条线，再点剪刀，点击要删除的一侧；"
@@ -2735,7 +2942,7 @@ class CustomHoleDialog(QDialog):
         root.addWidget(self.canvas, 1)
         root.addWidget(self.lbl_status)
         root.addLayout(form)
-        if not outline_locked:
+        if not outline_locked and not self.drawing:
             closure_tip = QLabel(i18n.tr({
                 "hole": "线段绘制完成后，需闭合线段才可打孔。",
                 "layout": "线段绘制完成后，需闭合线段才可生成图形。",
@@ -2798,9 +3005,9 @@ class CustomHoleDialog(QDialog):
         self.btn_dim_style.clicked.connect(self._dim_style_dialog)
 
         if outline_locked:
-            for key in ("line", "circle", "rect", "trim"):
+            for key in ("move", "line", "circle", "rect", "trim"):
                 self.tool_btns[key].hide()
-            for button in (self.btn_ortho, self.btn_align_x, self.btn_align_y,
+            for button in (self.btn_copy, self.btn_paste, self.btn_ortho, self.btn_align_x, self.btn_align_y,
                            self.btn_close, self.btn_rotate, self.btn_mirror_h,
                            self.btn_mirror_v, self.btn_import, self.btn_import_gallery):
                 button.hide()
@@ -3046,8 +3253,9 @@ class CustomHoleDialog(QDialog):
         self.canvas._sync_cursor()
         self._sync_inputs()
         hints = {
-            "select": "选择：点图形或线段；输入 X / Y 移动，或旋转 / 镜像。",
-            "line": "直线：每次点击生成一段独立线段；双击结束；可开正交 / X / Y 对齐。",
+            "select": "选择：从空白处向右框选完整图形，向左框选相交图形。选中后可整体移动、复制或删除。",
+            "move": "移动：请选择起点，再选择终点。Esc 取消。",
+            "line": "直线：捕捉端点，靠近端点所在的水平线或竖直线时自动对齐。双击结束。",
             "rect": "方块：点第一个角点后移动鼠标预览，再点对角点；也可输入 X / Y / 宽 / 高。",
             "circle": "圆：点圆心后移动鼠标预览半径，再点圆周；也可输入圆心 / 半径。",
             "text": "文字：点击画布落点后输入多行文字；选择模式下可拖动，双击可改字体 / 字号 / 颜色。",
@@ -3189,7 +3397,7 @@ class CustomHoleDialog(QDialog):
     def _import_dxf(self, path=None):
         if path is None:
             path, _ = QFileDialog.getOpenFileName(
-                self, "导入 DXF", project_import_location(self.store.db), "DXF (*.dxf)")
+                self, "导入 DXF", project_import_location(self.store.db) if self.store else "", "DXF (*.dxf)")
         if not path:
             return
         from .hole_panel import (cutout_dxf_scale, dxf_hole_contours, dxf_to_annotations,
@@ -3198,7 +3406,7 @@ class CustomHoleDialog(QDialog):
         def load():
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
-            record_import(path, "开孔图 · 自定义孔导入 DXF")
+            record_import(path, "绘图 · 导入 DXF" if self.drawing else "开孔图 · 自定义孔导入 DXF")
             scale = ((cutout_dxf_scale(text), "") if self.save_template
                      else dxf_unit_scale(dxf_units(text)))
             return text, scale
@@ -3216,6 +3424,20 @@ class CustomHoleDialog(QDialog):
             if not ok:
                 return
             factor = value
+        if self.drawing:
+            from .manual_dxf import load_graphic
+            try:
+                shapes, dims = run_import(self, "导入 DXF", "正在解析图形…",
+                                          lambda: load_graphic(path, factor))
+            except Exception as exc:
+                QMessageBox.warning(self, "导入 DXF", str(exc))
+                return
+            if not shapes and not dims:
+                QMessageBox.information(self, "导入 DXF", "没有找到可编辑的图形或文字。")
+                return
+            self._load_geometry(shapes, dims, path)
+            return
+
         def parse():
             holes = dxf_to_holes(text, factor, preserve_outline=self.save_template)
             rings = dxf_hole_contours(holes, exact_circles=self.save_template)
@@ -3260,6 +3482,9 @@ class CustomHoleDialog(QDialog):
                 "offset": offset, "text_off": toff,
                 "style": dict(ann.get("style") or {}),
             })
+        self._load_geometry(shapes, dims, path)
+
+    def _load_geometry(self, shapes, dims, path):
         self.canvas.push_history()
         self.canvas.shapes = shapes
         self.canvas.dims = dims
@@ -3268,7 +3493,7 @@ class CustomHoleDialog(QDialog):
         self.canvas.sel_shape = None
         self.canvas.fit_view()
         name = self.ed_name.text().strip()
-        if not name:
+        if not name and self.store:
             name = project_filename(self.store.db, os.path.splitext(os.path.basename(path))[0] or "导入孔")
             self.ed_name.setText(name)
         self._sync_inputs()
@@ -3284,7 +3509,19 @@ class CustomHoleDialog(QDialog):
             return
         self._import_dxf(paths[0])
 
+    def _clipboard_action(self, paste):
+        action = self.canvas.paste_shape if paste else self.canvas.copy_selected
+        self.lbl_status.setText(action())
+        self.canvas.setFocus()
+
     def keyPressEvent(self, event):
+        if not self.canvas.outline_locked:
+            for key, paste in ((QKeySequence.StandardKey.Copy, False),
+                               (QKeySequence.StandardKey.Paste, True)):
+                if event.matches(key):
+                    self._clipboard_action(paste)
+                    event.accept()
+                    return
         if event.key() == Qt.Key.Key_Escape:
             # ESC 只回到选择模式，不关闭对话框
             self._on_escape()
@@ -3317,6 +3554,14 @@ class CustomHoleDialog(QDialog):
         if not name:
             QMessageBox.warning(self, self.windowTitle(), "请填写名称。")
             return
+        if self.drawing:
+            self.canvas.commit_draft()
+            if not self.canvas.shapes and not self.canvas.dims:
+                QMessageBox.warning(self, self.windowTitle(), "请先绘制图形。")
+                return
+            self.result_name = name
+            super().accept()
+            return
         pts, w, h = self.canvas.outline()
         if not pts or w <= 0.1 or h <= 0.1:
             QMessageBox.warning(
@@ -3330,6 +3575,12 @@ class CustomHoleDialog(QDialog):
         self.result_h = h
         self.result_dims = self.canvas.export_dims()
         if self.save_template:
+            from .manual_dxf import save_new
+            try:
+                save_new(self, "hole")
+            except Exception as exc:
+                QMessageBox.warning(self, "保存孔位 DXF", str(exc))
+                return
             self.store.save_custom_shape(
                 name, w, h, pts, kind=self.shape_kind, dims=self.result_dims,
                 shape_id=self.shape_id)

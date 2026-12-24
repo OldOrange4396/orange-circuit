@@ -12,7 +12,7 @@ from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage
                            QPainter, QPainterPath, QPainterPathStroker, QPixmap, QPen, QPolygonF,
                            QTextLayout, QTextOption, QTransform)
 from PySide6.QtWidgets import (QGraphicsEffect, QGraphicsItem, QGraphicsScene,
-                               QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView,
+                               QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView,
                                QMenu, QMessageBox)
 
 from .color_dialog import choose_color
@@ -1012,9 +1012,16 @@ class DeviceItem(QGraphicsItem):
         self._pin_symbols_map = {}
         if isinstance(_raw, dict) and isinstance(_raw.get("pin_symbols"), dict):
             # 端子排：每个引脚一套独立图形（图形化编辑器逐个引脚编辑）
-            self._pin_symbols_map = {
-                k: normalize_symbol_origin(v) for k, v in _raw["pin_symbols"].items()
-                if isinstance(v, dict)}
+            symbols = _raw["pin_symbols"]
+            cache = getattr(scene_ref, "_reference_pin_symbols", None)
+            if cache is not None and id(symbols) in cache:
+                self._pin_symbols_map = cache[id(symbols)][1]
+            else:
+                self._pin_symbols_map = {
+                    k: normalize_symbol_origin(v) for k, v in symbols.items()
+                    if isinstance(v, dict)}
+                if cache is not None:
+                    cache[id(symbols)] = (symbols, self._pin_symbols_map)
         _raw_pin_template = None
         if isinstance(_raw, dict) and isinstance(_raw.get("pin_template"), dict) \
                 and isinstance(_raw["pin_template"].get("shapes"), list):
@@ -1356,6 +1363,39 @@ class DeviceItem(QGraphicsItem):
         self._geometry_mirror.scale(-1 if self._mirror_x else 1, -1 if self._mirror_y else 1)
         self._geometry_mirror.translate(-center.x(), -center.y())
 
+    def _transform_at_pin(self, change):
+        # 固定符号原始最上排最右引脚，连续旋转、镜像和重载都使用同一物理点。
+        scene = self.scene_ref
+        local = min((pin[2] for pin in self._pins),
+                    key=lambda pt: (round(pt.y(), 4), -pt.x()), default=None)
+        origin = self.pos()
+        if local is not None:
+            anchor = self.mapToScene(self._geometry_mirror.map(local))
+        change()
+        if local is not None:
+            shift = anchor - self.mapToScene(self._geometry_mirror.map(local))
+            # 精确补偿，避免二次网格吸附和导线重复跟随。
+            moving = getattr(scene, "_moving_selection", False)
+            if scene is not None:
+                scene._moving_selection = True
+            try:
+                self.setPos(origin + shift)
+            finally:
+                if scene is not None:
+                    scene._moving_selection = moving
+        if scene is not None and self.scene() is scene:
+            delta = self.pos() - origin
+            scene._device_moved(self.element["uid"], delta.x(), delta.y())
+            scene.invalidate_wire_crossings()
+            scene.mark_dirty()
+        self.update()
+
+    def rotate90(self):
+        def rotate():
+            self.setRotation((self.rotation() + 90.0) % 360.0)
+            self.element["rotation"] = self.rotation()
+        self._transform_at_pin(rotate)
+
     def apply_mirror(self, horizontal):
         """切换水平/垂直镜像并写回 element；水平镜像左右翻转，垂直镜像上下翻转。"""
         if horizontal:
@@ -1364,7 +1404,7 @@ class DeviceItem(QGraphicsItem):
         else:
             self._mirror_y = not self._mirror_y
             self.element["mirror_y"] = bool(self._mirror_y)
-        self._apply_mirror_transform()
+        self._transform_at_pin(self._apply_mirror_transform)
         self.refresh_remarks()
         self.update()
 
@@ -1867,8 +1907,6 @@ class DeviceItem(QGraphicsItem):
                     self._restore_move_snapshot(self._move_guard or [])
                     scene._point_cross_hint = QPointF(hit)
                     scene.update()
-                elif self.is_point:
-                    scene._connect_landed_pins(self)
             self._press_pos = None
             self._point_slide = None
             self._move_guard = None
@@ -2003,10 +2041,32 @@ class DeviceItem(QGraphicsItem):
                 return hit
         return None
 
+    def allows_single_contact(self):
+        """独立放置的插头点位、端子点位与单点插头都允许单点接线。"""
+        if len(self._pins) != 1:
+            return False
+        if self.is_point:
+            return True
+        connectors = self.device.get("connectors") or []
+        if self._connector_id is not None:
+            connectors = [c for c in connectors if c.get("id") == self._connector_id]
+        if connectors:
+            return sum(len(c.get("pins") or []) for c in connectors) == 1
+        return len(self._pins_all) == 1
+
+    def _cursor_pin_offset(self):
+        """按屏幕方向选择最上排最右侧的实际引脚，兼容旋转和镜像。"""
+        pins = self.pin_points()
+        if not pins:
+            return None
+        anchor = min((pt for _, pt, _ in pins), key=lambda pt: (round(pt.y(), 4), -pt.x()))
+        return anchor - self.pos()
+
     def _snap_drag_position(self, requested):
         """拖动时让引脚中心同高或同列，已接导线的约束优先。"""
         scene = self.scene_ref
-        value = self._clamp_to_frame(requested)
+        # 图框只界定出图范围，元件可移到框外。
+        value = QPointF(requested) if getattr(self, "_no_grid", False) else scene._snap(requested)
         if self.is_point and not getattr(self, "_no_grid", False):
             limits = self._point_slide if self._press_pos is not None else self._point_slide_bounds()
             if limits is not None:
@@ -2027,7 +2087,7 @@ class DeviceItem(QGraphicsItem):
                     elif (axis == "h" and limits[0] == [0, 0]
                           and abs(wanted.y() - anchor.y()) <= GRID / 2):
                         snapped.setY(anchor.y())
-                delta = self._clamp_to_frame(snapped - offset, snap_to_grid=False) - origin
+                delta = snapped - offset - origin
                 if self._press_pos is not None and scene is not None:
                     raw = requested - origin
                     normal = ((limits[0] == [0, 0] and abs(raw.x()) > 1.2)
@@ -2047,31 +2107,40 @@ class DeviceItem(QGraphicsItem):
             return value
 
         x_match, y_match = scene._drag_pin_matches(self, requested)
-        snapped = self._clamp_to_frame(QPointF(
+        snapped = QPointF(
             requested.x() + x_match[1].x() - x_match[0].x() if x_match else value.x(),
-            requested.y() + y_match[1].y() - y_match[0].y() if y_match else value.y()),
-            snap_to_grid=False)
+            requested.y() + y_match[1].y() - y_match[0].y() if y_match else value.y())
+        snapped = self._limit_wire_travel(snapped)
         scene._show_drag_pin_guides(x_match, y_match, snapped - requested)
         return snapped
 
-    def _clamp_to_frame(self, value, *, snap_to_grid=True):
-        """网格捕捉 + 限制在图框内。柜内/柜外不做硬约束，允许跨区拖动。
-
-        未接线的单引脚点位同样按网格步进。
-        """
-        p = value
-        scene = self.scene_ref
-        if not snap_to_grid or getattr(self, "_no_grid", False):
-            x, y = p.x(), p.y()
-        else:
-            x = round(p.x() / GRID) * GRID
-            y = round(p.y() / GRID) * GRID
-        half_w, half_h = self._w / 2, self._h / 2
-        inner = scene.frame_inner if scene else None
-        if inner is not None:
-            x = max(inner.left() + half_w + 4, min(x, inner.right() - half_w - 4))
-            y = max(inner.top() + half_h + 4, min(y, inner.bottom() - half_h - 4))
-        return QPointF(x, y)
+    def _limit_wire_travel(self, target):
+        """以按下时的直线为基准，避免引脚越过另一端或把导线压成零长度。"""
+        if self._press_pos is None or not self._move_guard or self.is_point:
+            return target
+        uid = self.element["uid"]
+        delta = target - self._press_pos
+        for saved in self._move_guard:
+            wire, path = saved["data"], saved["before"]
+            if len(path) != 2 or wire.get("aux_base") or wire.get("diagonal"):
+                continue
+            a = (wire.get("a") or {}).get("el") == uid
+            b = (wire.get("b") or {}).get("el") == uid
+            if a == b:
+                continue
+            span = path[1] - path[0] if a else path[0] - path[1]
+            for axis in (0, 1):
+                length = span.x() if axis == 0 else span.y()
+                if abs(length) <= 0.01:
+                    continue
+                limit = math.copysign(max(0.0, abs(length) - GRID), length)
+                distance = delta.x() if axis == 0 else delta.y()
+                if (distance - limit) * length > 0:
+                    if axis == 0:
+                        delta.setX(limit)
+                    else:
+                        delta.setY(limit)
+        return self._press_pos + delta
 
     def paint(self, painter, option, widget=None):
         languages = getattr(self.scene_ref, "drawing_languages", None)
@@ -2433,12 +2502,31 @@ class DeviceItem(QGraphicsItem):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
 
-    def _plug_counts(self):
-        """按插头 model 统计点位数：{model: n}（用于 {count} 占位符）。"""
-        counts = {}
-        for _lb, md, _pt, _pid in self._pins_all:
-            counts[md] = counts.get(md, 0) + 1
-        return counts
+    def _label_connector(self, pid, model):
+        """说明跟随放置的插头。旧图按引脚归属匹配，型号仅在唯一时可用。"""
+        connectors = self.device.get("connectors") or ()
+        if self._connector_id is not None:
+            for conn in connectors:
+                if conn.get("id") == self._connector_id:
+                    return conn
+        if pid is not None:
+            owners = [c for c in connectors if any(
+                str(p.get("id")) == str(pid) for p in c.get("pins") or ())]
+            if len(owners) == 1:
+                return owners[0]
+            if owners:
+                connectors = owners
+        if model:
+            connectors = [c for c in connectors if c.get("model") == model]
+        return connectors[0] if len(connectors) == 1 else {}
+
+    def _label_plug_fields(self, pid, model):
+        conn = self._label_connector(pid, model)
+        number = conn.get("plug_no") or ""
+        if self.category == "terminal":
+            number = self._terminal_seq() or number
+        return (conn.get("model") or model or "", conn.get("model_wire") or "",
+                number, len(conn.get("pins") or self._pins_all))
 
     def _pin_meta(self, pid):
         """返回引脚类型、定义和备注。"""
@@ -2483,27 +2571,12 @@ class DeviceItem(QGraphicsItem):
                      for p in (tmpl.get("pins") or [])]
         if not tmpl_pins:
             return covered
-        counts = self._plug_counts()
-        pin_map = self._pin_label_map()   # {pin:引脚ID} 映射只算一次，供各标签复用
-        wire_by_model = {}
-        plug_no_by_model = {}
-        for c in self.device.get("connectors", []):
-            m = c.get("model") or ""
-            if m and c.get("model_wire"):
-                wire_by_model.setdefault(m, c.get("model_wire"))
-            if m and c.get("plug_no"):
-                plug_no_by_model.setdefault(m, c.get("plug_no"))
+        pin_map = self._pin_label_map()
         for i, (label, md, pt, pid) in enumerate(self._pins):
             key = pid if pid is not None else f"idx:{i}"
             if only_key is not None and key != only_key:
                 continue
-            plug_name = md or self._connector_model or ""
-            wire_name = wire_by_model.get(md, "") if md else self._connector_model_wire
-            plug_no = plug_no_by_model.get(md, "") if md else self._connector_plug_no
-            if self.category == "terminal":
-                # 端子排：说明里的插头序号就是该片端子的端子序号
-                plug_no = self._terminal_seq() or plug_no
-            n = counts.get(md, len(self._pins))
+            plug_name, wire_name, plug_no, n = self._label_plug_fields(pid, md)
             pin_def, pin_desc, pin_remark = self._pin_meta(pid)
             for l in labels:
                 raw = normalize_label_template(l.get("text", "{pin}"))
@@ -2581,19 +2654,10 @@ class DeviceItem(QGraphicsItem):
                   if isinstance(l, dict) and l.get("scope") == "part"]
         if not labels:
             return
-        counts = self._plug_counts()
-        md = self._pins_all[0][1] if self._pins_all else ""
-        plug_name = md or self._connector_model or ""
-        wire_name = self._connector_model_wire or ""
-        plug_no = self._connector_plug_no or ""
-        if self.category == "terminal":
-            plug_no = self._terminal_seq() or plug_no
-        for c in self.device.get("connectors", []):
-            if md and c.get("model") == md:
-                wire_name = c.get("model_wire") or wire_name
-                plug_no = c.get("plug_no") or plug_no
-                break
-        n = counts.get(md, len(self._pins_all))
+        visible = self._pins or self._pins_all
+        md = visible[0][1] if visible else ""
+        owner_pid = visible[0][3] if visible else None
+        plug_name, wire_name, plug_no, n = self._label_plug_fields(owner_pid, md)
         # 单引脚实例（从设备中调用单个引脚）：部件说明同样支持 {pin} 显示引脚序号
         pin_label = self._pins[0][0] if len(self._pins) == 1 else ""
         pin_id = self._pins[0][3] if len(self._pins) == 1 else None
@@ -3253,12 +3317,20 @@ def wire_direction_spans(points):
     return runs
 
 
+def _annotation_fraction(a, b):
+    """按几何方向从左或从上取 40%，与画线方向无关。"""
+    forward = a.x() <= b.x() if abs(b.x()-a.x()) >= abs(b.y()-a.y()) else a.y() <= b.y()
+    return 0.4 if forward else 0.6
+
+
 def wire_annotation_mid(points):
-    """取最长线段的中点，作为线标的默认落点。"""
-    ends = max(zip(points, points[1:]),
+    ends = max(wire_direction_spans(points),
                key=lambda pair: (pair[1] - pair[0]).manhattanLength(),
                default=None)
-    return (ends[0] + ends[1]) / 2.0 if ends is not None else None
+    if ends is None:
+        return None
+    a, b = ends
+    return a + (b-a) * _annotation_fraction(a, b)
 
 
 def wire_bundles(wire_dicts, *, include_geometric_contacts=True):
@@ -3672,7 +3744,7 @@ class WireAnnotItem(QGraphicsItem):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(box)
         # 标记短杠穿过导线，位置固定不随文字拖动。
-        painter.setPen(QPen(_faded(INK(_annot_color(ANNOT_SLASH_COLOR_KEY, "#212121"))), 1.3))
+        painter.setPen(QPen(_faded(INK(_annot_color(ANNOT_SLASH_COLOR_KEY, theme.WIRE_LABEL_BLUE))), 1.3))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(self._slash_path())
         # 文字（字体/颜色均由“线号标注”设置组控制）
@@ -3680,7 +3752,7 @@ class WireAnnotItem(QGraphicsItem):
         fm = QFontMetricsF(self._font)
         th = fm.height()
         top = self._text_rect.top()
-        painter.setPen(QPen(_faded(INK(_annot_color(ANNOT_TEXT_COLOR_KEY, "#212121")))))
+        painter.setPen(QPen(_faded(INK(_annot_color(ANNOT_TEXT_COLOR_KEY, theme.WIRE_LABEL_BLUE)))))
         for i, t in enumerate(self._lines):
             painter.drawText(QRectF(self._text_rect.left(), top + th * i,
                                     self._text_rect.width(), th),
@@ -3720,6 +3792,7 @@ class WireItem(QGraphicsItem):
         self._pan_lock_axis = ""      # 单连接点平移的方向锁："h"/"v"/""（不限）
         self._pan_saved_points = None # 整体平移：按下时的 wire["points"] 快照
         self._seg_drag = None         # 分段中点拖动：{"k": 段索引, "vertical": 是否垂直段}
+        self.setAcceptHoverEvents(True)
         self._end_drag = None         # 自由端点拖动：端点、原路径和接入点
         self._marker = None           # 跨接点标记（独立可选子图元，随导线移动）
         self._annot_items = []        # 线号标注（独立可选子图元，一根线可有多个）
@@ -3916,7 +3989,13 @@ class WireItem(QGraphicsItem):
         my_dir = self.wire.get("arc_dir") or "v"
         out = []
         seen = set()
-        for it in scene.items():
+        bounds = getattr(scene, "_reference_wire_bounds", None)
+        if bounds is not None:
+            area = self.sceneBoundingRect().adjusted(-4, -4, 4, 4)
+            candidates = (wire for rect, wire in bounds if rect.intersects(area))
+        else:
+            candidates = scene.items()
+        for it in candidates:
             if it is self or not isinstance(it, WireItem) or not it._points:
                 continue
             other_dir = it.wire.get("arc_dir") or "v"
@@ -4437,7 +4516,16 @@ class WireItem(QGraphicsItem):
         my_uid = str(self.wire.get("uid", ""))
         my_style = self._style_key()
         cuts = []
-        for it in scene.items():
+        bounds = getattr(scene, "_reference_wire_bounds", None)
+        if bounds is not None:
+            # 完全重复的段必定经过本段中点附近，保留原有端点及样式精确判定。
+            mid = (lo + hi) / 2
+            x, y = (coord, mid) if vertical else (mid, coord)
+            area = QRectF(x-2, y-2, 4, 4)
+            candidates = (wire for rect, wire in bounds if rect.intersects(area))
+        else:
+            candidates = scene.items()
+        for it in candidates:
             if it is self or not isinstance(it, WireItem) or len(it._points) < 2:
                 continue
             hsegs, vsegs = it._collect_segments(it._points)
@@ -4479,7 +4567,7 @@ class WireItem(QGraphicsItem):
         _paint_position_lock(painter, mid)
 
     def _annotation_mid(self):
-        """线标基准点：最长线段中点（45° 斜杠画在这里）；无可画线段时返回 None。"""
+        """线标基准点：最长直段的 40% 位置；无可画线段时返回 None。"""
         return wire_annotation_mid(self._points)
 
     def safe_annotation_point(self, near=None):
@@ -4515,13 +4603,16 @@ class WireItem(QGraphicsItem):
                 minimum = 8.0 if near is None else 2 * margin
                 if right - left < minimum:
                     continue
-                center = length / 2
-                preferred = center if near is None else (near-a).manhattanLength()
-                offset = ((left + right) / 2 if near is None
-                          else min(right-margin, max(left+margin, preferred)))
+                if near is None:
+                    preferred = length * _annotation_fraction(a, b)
+                    pad = min(4.0, (right-left) / 2)
+                    offset = min(right-pad, max(left+pad, preferred))
+                    score = (right-left >= 2 * margin, length, -abs(offset-preferred))
+                else:
+                    preferred = (near-a).manhattanLength()
+                    offset = min(right-margin, max(left+margin, preferred))
+                    score = (True, 0, -abs(offset-preferred))
                 point = a + (b-a) * (offset / length)
-                score = ((right-left >= 2 * margin, right-left, -abs(offset-center)) if near is None
-                         else (True, 0, -(point-near).manhattanLength()))
                 candidates.append((score, point))
         return max(candidates, key=lambda row: row[0], default=None)
 
@@ -4563,11 +4654,12 @@ class WireItem(QGraphicsItem):
         des = des or str(self.wire.get("annot_prefix") or "").strip()
         if not des:
             return []
-        fb_color, fb_width = self._annot_bundle_defaults()
-        if not raw_color:
-            raw_color = fb_color
-        if width_val in (None, ""):
-            width_val = fb_width
+        if not raw_color or width_val in (None, ""):
+            fb_color, fb_width = self._annot_bundle_defaults()
+            if not raw_color:
+                raw_color = fb_color
+            if width_val in (None, ""):
+                width_val = fb_width
         if QColor(raw_color).isValid():
             color_text = wire_color_name(raw_color)
         else:
@@ -4662,7 +4754,11 @@ class WireItem(QGraphicsItem):
             k = 0.3
         if self.wire.get("uid") not in self.scene_ref._find_wire_uids:
             color = _find_gray(color, stroke=True)
-        return _with_opacity(color, max(0.0, min(1.0, k)))
+            alpha = max(0.0, min(1.0, k))
+        else:
+            # 同连通家族但未被选中的分支/主线：略亮于非连接灰线，弱于选中焦点线
+            alpha = max(min(1.0, k + 0.12), 0.38)
+        return _with_opacity(color, alpha)
 
     def _stroke_color(self):
         if self.wire.get("uid") in getattr(self.scene_ref, "_find_wire_uids", set()):
@@ -4688,12 +4784,16 @@ class WireItem(QGraphicsItem):
         except (TypeError, ValueError):
             width = 1.6
         line_type = self.wire.get("line_type") or "solid"
-        # 查找模式命中的导线：整根画成绿色点画线（含相连支路），便于与普通导线区分
+        # 查找模式命中的导线：选中导线加粗并带外光晕突出显示，同家族未选中导线变细变暗
         found = (self.wire.get("uid") in getattr(self.scene_ref, "_find_wire_uids", set()))
+        found_focus = found and not self._find_dimmed()
         if found:
             style = (Qt.PenStyle.DashLine if getattr(self.scene_ref, "_find_unannotated", False)
                      else Qt.PenStyle.DashDotLine)
-            pen = QPen(self._dimmed_color(color), max(width, 2.0), style)
+            if found_focus:
+                pen = QPen(QColor(color), max(width, 3.0), style)
+            else:
+                pen = QPen(self._dimmed_color(color), max(min(width, 1.6), 1.4), style)
         elif self.isSelected():
             pen = QPen(INK("#1565c0"), max(width, 2.6))
             apply_line_style(pen, "dash" if line_type == "solid" else line_type,
@@ -4701,6 +4801,13 @@ class WireItem(QGraphicsItem):
         else:
             pen = QPen(self._dimmed_color(color), width)
             apply_line_style(pen, line_type, self.wire.get("line_spacing"))
+        if found_focus:
+            halo_pen = QPen(_with_opacity(color, 0.26), max(width, 3.0) + 3.6, Qt.PenStyle.SolidLine)
+            halo_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            halo_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(halo_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self._path)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -4850,7 +4957,7 @@ class WireItem(QGraphicsItem):
         if self.isSelected() and not self.wire.get("locked"):
             painter.setPen(QPen(QColor("#ffffff"), 1.0))
             painter.setBrush(QBrush(INK("#1565c0")))
-            for _start, _end, mid, _vertical, _bend in self._draggable_segments():
+            for _start, _end, mid, _vertical in self._draggable_segments():
                 painter.drawRect(QRectF(mid.x() - 3.5, mid.y() - 3.5, 7.0, 7.0))
             # 自由端点：空心圆手柄（拖动可移动线头）
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -4896,18 +5003,10 @@ class WireItem(QGraphicsItem):
     def _has_connected_end(self):
         """是否至少有一端处于连接状态。
 
-        覆盖三种来源（端点接点位/引脚同样算连接）：
-          - `end_conn` 持久连接端（含宿主被删除、几何已对不上的历史标记）；
-          - 连接点（junction，贴另一根导线且持久标记匹配）；
-          - 端点接在设备引脚/点位上（`_end_kind == "pin"`，含端子排/多页/
-            单体/分离各类型引脚，以及辅助接线的引脚端）。
-        用于“一端连接 → 中间段不允许法向位移”的判定。
+        已删除宿主留下的历史标记不能锁住自由端。
         """
-        for k in ("a", "b"):
-            if self.conn_flag(k) is True:
-                return True
-            if self._end_kind(k) == "junction":
-                return True
+        if any(self._end_kind(k) == "junction" for k in ("a", "b")):
+            return True
         return self._has_pin_access()
 
     def _pin_ends(self):
@@ -5106,66 +5205,52 @@ class WireItem(QGraphicsItem):
             spans.append((k, k + 1, vertical))
 
         ka, kb = self._end_kind("a"), self._end_kind("b")
-        constrained = wire_has_pin_access(self) or (ka and kb)
-        multi_bend = len(spans) >= 3
-        if multi_bend and self.scene_ref is not None:
-            taps = [*taps, *self.scene_ref._wire_junction_points(self)]
+        if self.wire.get("aux_base"):
+            return []
         out = []
         for start, end, vertical in spans:
             p0, p1 = pts[start], pts[end]
             first, last = start == 0, end == len(pts) - 1
-            if multi_bend:
-                if (first and ka) or (last and (kb or self.wire.get("aux_base"))):
-                    continue
-            elif constrained:
+            if (first and ka == "pin") or (last and kb == "pin"):
                 continue
             if self._seg_has_tap(p0, p1, pins) or self._seg_has_tap(p0, p1, taps):
                 continue
-            out.append((start, end, (p0 + p1) / 2, vertical, multi_bend))
+            out.append((start, end, (p0 + p1) / 2, vertical))
         return out
 
+    @staticmethod
+    def _segment_cursor(seg):
+        return Qt.CursorShape.SizeHorCursor if seg["vertical"] else Qt.CursorShape.SizeVerCursor
 
-    def _seg_touches_junction(self, k):
-        """段 k 是否贴着连接端（首/尾顶点为连接点）。
+    def hoverMoveEvent(self, event):
+        seg = None
+        if self.isSelected() and self.scene_ref is not None and self.scene_ref.mode == "select":
+            seg = self._segment_mid_at(event.scenePos())
+        if seg:
+            self.setCursor(self._segment_cursor(seg))
+        elif self.hasCursor():
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
 
-        贴着连接点的段不做“段自身平移”（那会把折线拉变形/把连接点拉离宿主），
-        而是整条导线沿宿主方向滑移；判定只看该段的两个顶点是否为连接端，
-        与具体段号无关。
-        """
-        if k < 0 or k + 1 >= len(self._points):
-            return False
-        if self._end_kind("a") == "junction" and k == 0:
-            return True
-        if self._end_kind("b") == "junction" and k + 1 == len(self._points) - 1:
-            return True
-        return False
-
-    def _segment_drag_info(self, start, end, vertical, multi_bend):
-        info = {"k": start, "vertical": vertical}
-        if end != start + 1:
-            info["end"] = end
-        if multi_bend:
-            info["bend"] = True
-        return info
+    def hoverLeaveEvent(self, event):
+        self.unsetCursor()
+        super().hoverLeaveEvent(event)
 
     def _segment_mid_at(self, pos, tol=7.0):
-        for start, end, mid, vertical, multi_bend in self._draggable_segments():
+        for start, end, mid, vertical in self._draggable_segments():
             if math.hypot(pos.x() - mid.x(), pos.y() - mid.y()) <= tol:
-                return self._segment_drag_info(start, end, vertical, multi_bend)
+                return {"k": start, "end": end, "vertical": vertical}
         return None
 
-    def _selected_bend_horizontal_at(self, pos, tol=7.0):
+    def _selected_segment_at(self, pos, tol=7.0):
         if not self.isSelected():
             return None
-        for start, end, _mid, vertical, multi_bend in self._draggable_segments():
-            if vertical or not multi_bend or start == 0 or end == len(self._points) - 1:
-                continue
+        for start, end, _mid, vertical in self._draggable_segments():
             p0, p1 = self._points[start], self._points[end]
-            if (min(p0.x(), p1.x()) < pos.x() < max(p0.x(), p1.x())
-                    and abs(pos.y() - p0.y()) <= tol):
-                return self._segment_drag_info(start, end, vertical, multi_bend)
+            if (_pt_seg_dist(pos, p0, p1) <= tol
+                    and min((pos - p0).manhattanLength(), (pos - p1).manhattanLength()) > tol):
+                return {"k": start, "end": end, "vertical": vertical}
         return None
-
 
     def _free_endpoints(self):
         """可拖动的自由端点 [(polyline 索引, QPointF)]。
@@ -5212,13 +5297,57 @@ class WireItem(QGraphicsItem):
             if hit is not None:
                 pins.append(hit["pos"])
         for k, i in (("a", 0), ("b", len(pts) - 1)):
-            if self.conn_flag(k) is not True:
+            if self._end_kind(k) != "junction":
                 continue
             pt = pts[i]
             if self._at_break(self, pt) or any(_same_pt(pt, pin, 1.2) for pin in pins):
                 continue
             if math.hypot(pos.x() - pt.x(), pos.y() - pt.y()) <= tol:
                 return i
+        return None
+
+    def _new_drag_contact(self, path, previous, *, moving=()):
+        """允许线段内部交叉，禁止拖动产生新的端点、折点搭接。"""
+        if self.scene_ref is None or len(path) < 2:
+            return False
+        for other in self.scene_ref.items():
+            if not isinstance(other, WireItem) or other is self or other in moving:
+                continue
+            fixed = other._points
+            if not fixed:
+                continue
+            for i, point in enumerate(path):
+                if _dist_to_polyline(fixed, point) > 1.2:
+                    continue
+                end = "a" if i == 0 else "b" if i == len(path)-1 else None
+                if end and self._conn_matches(end, other):
+                    original = previous[0 if end == "a" else -1]
+                    if _dist_to_polyline(fixed, original) <= 1.2:
+                        continue
+                if not any(_same_pt(point, old, 0.1) for old in previous):
+                    return True
+            for i, point in enumerate(fixed):
+                if _dist_to_polyline(path, point) > 1.2 or _dist_to_polyline(previous, point) <= 1.2:
+                    continue
+                end = "a" if i == 0 else "b" if i == len(fixed)-1 else None
+                if end and other._conn_matches(end, self):
+                    continue
+                return True
+        return False
+
+    def _skip_wire_landing(self, target, origin, horizontal):
+        """自由端正好压线时沿伸缩方向跳到下一空格，不更改连接关系。"""
+        if self.scene_ref is None or _same_pt(target, origin, 0.1):
+            return target
+        direction = target.x() - origin.x() if horizontal else target.y() - origin.y()
+        step = math.copysign(GRID, direction)
+        delta = QPointF(step, 0) if horizontal else QPointF(0, step)
+        others = [w._points for w in self.scene_ref.items()
+                  if isinstance(w, WireItem) and w is not self and w._points]
+        for _ in range(8):
+            if not any(_dist_to_polyline(pts, target) <= 1.2 for pts in others):
+                return target
+            target = target + delta
         return None
 
     def _apply_endpoint_drag(self, pos):
@@ -5246,6 +5375,9 @@ class WireItem(QGraphicsItem):
                 QPointF(0, 1 if old_end.y() > pivot.y() else -1))
             if QPointF.dotProduct(end - pivot, by_axis) < minimum:
                 end = pivot + by_axis * minimum
+            end = self._skip_wire_landing(end, old_end, horizontal)
+            if end is None or QPointF.dotProduct(end - pivot, by_axis) < minimum:
+                return False
         if any(_pt_seg_dist(anchor, pivot, end) > 0.8 for anchor in anchors):
             return False
         points[-1] = end
@@ -5254,6 +5386,8 @@ class WireItem(QGraphicsItem):
         if _same_pt(end, self._end_pos(key), 0.01):
             return False
         scene = self.scene_ref
+        if self._new_drag_contact(points, initial):
+            return False
         if _path_has_self_overlap(points) and not _path_has_self_overlap(initial):
             return False
         if scene is not None and any(
@@ -5701,7 +5835,18 @@ class WireItem(QGraphicsItem):
     def _follow_attached_ends(self, old_path, *, moving_wires=()):
         """宿主移动后，已有接入端随宿主更新，分支远端保持原位。"""
         scene = self.scene_ref
-        if scene is None or len(old_path) < 2 or len(self._points) != len(old_path):
+        if scene is None or len(old_path) < 2:
+            return True
+        # 延伸到宿主末端时会自动补折点，点数变化也必须检查新搭接与重叠。
+        if (len(self._points) < 2 or self._new_drag_contact(self._points, old_path, moving=moving_wires)
+                or _path_has_self_overlap(self._points)
+                or any(isinstance(other, WireItem) and other is not self
+                       and other not in moving_wires
+                       and _has_collinear_overlap(self._points, other._points)
+                       for other in scene.items())):
+            self._set_path_points(old_path)
+            return False
+        if len(self._points) != len(old_path):
             return True
         snapshots = {}
         blocked_at = None
@@ -5743,8 +5888,12 @@ class WireItem(QGraphicsItem):
                     break
             if changed:
                 snapshots[branch] = [list(p) for p in branch.wire.get("points") or []]
+                before = list(branch._points)
                 branch.wire["points"] = points
                 branch.refresh()
+                if (len(branch._points) < 2 or
+                        branch._new_drag_contact(branch._points, before, moving=moving_wires)):
+                    blocked_at = old
         changed_wires = [self, *snapshots]
         wires = [w for w in scene.items() if isinstance(w, WireItem)]
         overlap = any(_path_has_self_overlap(w._points)
@@ -5752,8 +5901,7 @@ class WireItem(QGraphicsItem):
                              for other in wires)
                       for w in changed_wires)
         if overlap or blocked_at is not None:
-            self.wire["points"] = [[p.x(), p.y()] for p in old_path]
-            self.refresh()
+            self._set_path_points(old_path)
             for branch, points in snapshots.items():
                 branch.wire["points"] = points
                 branch.refresh()
@@ -5815,7 +5963,10 @@ class WireItem(QGraphicsItem):
         xr = self.wire.get("cross_ref_pos")
         self._translate_saved(dx, dy, pts, list(xr) if xr else None)
 
-    def _move_inner_bend_segment(self, pos):
+    def _apply_seg_drag(self, pos):
+        """直线和折线共用同一套法向拖动、连接跟随及碰撞检查。"""
+        if self.wire.get("locked"):
+            return
         drag = self._seg_drag
         k = drag["k"]
         axis = QPointF(1, 0) if drag["vertical"] else QPointF(0, 1)
@@ -5837,81 +5988,82 @@ class WireItem(QGraphicsItem):
             points[index] += delta
         if points == old_path or _path_has_self_overlap(points):
             return
+        # 折角处的分支与折角同步伸缩。先计算全部新位置，避免拿新主线
+        # 与尚未移动的旧分支做重叠判断，也避免失败时只移动一半。
         scene = self.scene_ref
-        if scene is not None and any(
-                isinstance(other, WireItem) and other is not self
-                and _has_collinear_overlap(points, other._points)
-                and not _has_collinear_overlap(old_path, other._points)
-                for other in scene.items()):
-            return
-        self._set_path_points(points)
-        self._follow_attached_ends(old_path)
+        wires = [w for w in scene.items() if isinstance(w, WireItem)] if scene else []
+        paths = {self: points}
+        for key, idx in (("a", 0), ("b", len(points) - 1)):
+            if not k <= idx <= end or self._end_kind(key) != "junction":
+                continue
+            hosts = [w for w in wires if w is not self and len(w._points) >= 2
+                     and self._conn_matches(key, w)
+                     and _dist_to_polyline(w._points, old_path[idx]) <= 1.2
+                     and not self._at_break(w, old_path[idx])]
+            if len(hosts) != 1:
+                return
+            host = hosts[0]
+            if self._at_break(host, points[idx]):
+                return
+            # 两根线的端头拼成折角时，伸缩另一根线，不能留下短尾。
+            for side, tip, neighbor in (("a", 0, 1), ("b", -1, -2)):
+                if not _same_pt(host._points[tip], old_path[idx], 1.2):
+                    continue
+                if (host.wire.get("locked") or host.wire.get("aux_base")
+                        or host._end_kind(side) == "pin" or host._end_pin_hit(side)):
+                    return
+                arm = host._points[tip] - host._points[neighbor]
+                if (abs(QPointF.dotProduct(arm, axis)) < 0.5
+                        or QPointF.dotProduct(arm, points[idx]-host._points[neighbor]) <= 0):
+                    return
+                paths.setdefault(host, list(host._points))[tip] = points[idx]
+                break
+            else:
+                # 真正的 T 接只沿原宿主直段滑动。
+                if not any(_pt_seg_dist(old_path[idx], a, b) <= 1.2
+                           and _pt_seg_dist(points[idx], a, b) <= 1.2
+                           for a, b in wire_direction_spans(host._points)):
+                    return
+        shift = points[k] - old_path[k]
+        for branch in wires:
+            if branch is self or len(branch._points) < 2:
+                continue
+            for key, idx, adjacent in (("a", 0, 1), ("b", -1, -2)):
+                tip = branch._points[idx]
+                if (not branch._conn_matches(key, self)
+                        or self._at_break(branch, tip) or self._at_break(self, tip)):
+                    continue
+                if _pt_seg_dist(tip, old_path[k], old_path[end]) > 1.2:
+                    # 相邻段缩短时不能越过留在该段上的连接点。
+                    if (_dist_to_polyline(old_path, tip) <= 1.2
+                            and _dist_to_polyline(points, tip) > 1.2):
+                        return
+                    continue
+                if branch.wire.get("locked") or branch.wire.get(key):
+                    return
+                path = paths.setdefault(branch, list(branch._points))
+                arm = tip - path[adjacent]
+                if (abs(QPointF.dotProduct(arm, axis)) < 0.5
+                        or QPointF.dotProduct(arm, arm + shift) <= 0):
+                    return
+                path[idx] = tip + shift
+        for wire, path in paths.items():
+            if wire is not self:
+                # 跟随伸缩的支线仍须覆盖其余固定接入点。
+                anchors = [*wire._tap_points(), *scene._wire_junction_points(wire)]
+                if any(_dist_to_polyline(path, pt) > 1.2
+                       and not any(_same_pt(pt, old, 1.2) and new != old
+                                   for old, new in zip(wire._points, path))
+                       for pt in anchors):
+                    return
+            if (_path_has_self_overlap(path)
+                    or wire._new_drag_contact(path, wire._points, moving=paths)
+                    or any(other is not wire and _has_collinear_overlap(
+                        path, paths.get(other, other._points)) for other in wires)):
+                return
+        for wire, path in paths.items():
+            wire._set_path_points(path)
 
-
-    def _apply_seg_drag(self, pos):
-        """拖动段中点：只沿该段法向移动（统一规则，与段号/段方向无关）。
-
-        竖直段 → 只改 x；水平段 → 只改 y。另一个坐标直接丢弃，
-        因此横向拖竖直段不会产生任何位移，反之亦然。
-        贴着连接点的段不走这里（见 mousePressEvent：整条沿宿主滑移）。
-        """
-        if self.wire.get("locked"):
-            return
-        k = self._seg_drag["k"]
-        if self._seg_drag.get("bend") or "end" in self._seg_drag:
-            self._move_inner_bend_segment(pos)
-            return
-        if wire_has_pin_access(self):
-            scene = self.scene_ref
-            if scene is not None:
-                scene._edge_hint = (QPointF(self._lock_anchor()),
-                                    i18n.tr("导线已接元件点位，整条锁定"))
-                scene.update()
-            return
-        old_path = [QPointF(p) for p in self._points]
-        k = self._seg_drag["k"]
-        vertical = self._seg_drag["vertical"]
-        if k + 1 >= len(self._points):
-            return
-        p0, p1 = self._points[k], self._points[k + 1]
-        scene = self.scene_ref
-        sp = self._snap(pos)
-        # 法向：竖段沿 x、横段沿 y
-        coord = sp.x() if vertical else sp.y()
-        # 任意一端已连接（end_conn / 连接点 / 设备引脚与点位）的导线：
-        # 中间段不允许做法向位移（会掰弯连接端），整次位移拒绝并给可见提示；
-        # 需要延长时拖自由端（轴向）即可。两端都悬空才允许段中点沿法向移动。
-        cur = p0.x() if vertical else p0.y()
-        if self._has_connected_end() and abs(coord - cur) >= 0.6:
-            if scene is not None:
-                scene._edge_hint = (QPointF(sp),
-                                    i18n.tr("导线一端已连接，不能做法向移动"))
-                scene.update()
-            return
-        axis = 0 if vertical else 1
-        cand = []
-        changed = False
-        for wp in self.wire.get("points") or []:
-            q = list(wp)
-            if ((abs(wp[0] - p0.x()) < 0.6 and abs(wp[1] - p0.y()) < 0.6)
-                    or (abs(wp[0] - p1.x()) < 0.6 and abs(wp[1] - p1.y()) < 0.6)):
-                q[axis] = coord
-                changed = True
-            cand.append(q)
-        if changed and len(cand) >= 2:
-            # 拖段中点 = 主动改形状：该段两端顶点上的持久连接标记作废。
-            # （贴着连接点的段不会走到这里，见 mousePressEvent：改为整条沿宿主滑移）
-            keys = []
-            if k == 0:
-                keys.append("a")
-            if k + 1 == len(self._points) - 1:
-                keys.append("b")
-            self._invalidate_end_conn(*keys)
-            # 不再做线束重叠保护：允许与其它导线重叠
-            if scene is not None:
-                scene.set_overlap_preview([])
-            self._set_path_points(self._candidate_path(cand))
-        self._follow_attached_ends(old_path)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -5934,7 +6086,7 @@ class WireItem(QGraphicsItem):
         if self.isSelected() and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             handle = self._segment_mid_at(pos, 4.0)
         cross = self.crossing_at(pos, 8.0)
-        if cross is not None and not (handle and handle.get("bend")):
+        if cross is not None and handle is None:
             scene.clearSelection()
             self.setSelected(True)
             self._sel_crossing = cross["key"]
@@ -5971,24 +6123,13 @@ class WireItem(QGraphicsItem):
             scene.clearSelection()
             self.setSelected(True)
             return
-        # 1.5) 命中段中点 → 段拖动
-        #   统一规则：段中点只能沿该段法向移动（竖段→只改 x，横段→只改 y）；
-        #   贴着连接点的段不拆形状，改为“整条导线沿宿主方向滑移”，连接点跟着走。
-        seg = self._segment_mid_at(pos, 7.0) or self._selected_bend_horizontal_at(pos)
+        seg = self._segment_mid_at(pos, 7.0) or self._selected_segment_at(pos)
         if seg is not None:
-            if self._seg_touches_junction(seg["k"]):
-                self._pan_lock_axis = self._pan_axis(self._end_kind("a"),
-                                                    self._end_kind("b"))
-                self._pan_press_pos = pos
-                self._pan_group = [self]
-                self._pan_saved_group = {
-                    id(self): ([list(p) for p in self.wire.get("points") or []],
-                               list(self.wire.get("cross_ref_pos"))
-                               if self.wire.get("cross_ref_pos") else None,
-                               self._tap_anchors_state(), list(self.wire.get("annot_marks") or []))}
-            else:
-                self._seg_drag = dict(seg, origin=QPointF(pos),
-                                      points=[QPointF(p) for p in self._points])
+            self._seg_drag = dict(seg, origin=QPointF(pos),
+                                  points=[QPointF(p) for p in self._points])
+            self.setCursor(self._segment_cursor(seg))
+            if event.widget() is not None:
+                event.widget().setCursor(self.cursor())
             event.accept()
             scene.clearSelection()
             self.setSelected(True)
@@ -6084,14 +6225,15 @@ class WireItem(QGraphicsItem):
             self.update()
         if (self._pan_press_pos is not None
                 or self._seg_drag is not None or self._end_drag is not None):
-            if scene is not None and self._end_drag is not None:
-                key, original, _ = self._end_drag
-                scene.reconnect_cut_end(self, key, original[0 if key == "a" else -1])
             self._pan_press_pos = None
             self._pan_lock_axis = ""
             self._pan_saved_points = None
             self._pan_group = None
             self._pan_saved_group = None
+            if self._seg_drag is not None:
+                self.unsetCursor()
+                if event.widget() is not None:
+                    event.widget().unsetCursor()
             self._seg_drag = None
             self._end_drag = None
             scene = self.scene_ref
@@ -8058,7 +8200,10 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
     wire_annotate_requested = Signal(object, object)  # 线号标注：导线项 + 点击/线标场景坐标
     wire_branch_annotate_requested = Signal(object, object)  # 线号分支标注：导线项 + 点击坐标
     wire_break_requested = Signal(object, object)  # 中断点工具：导线项 + 点击场景坐标
+    inline_wire_number_needed = Signal(object, str)
     wire_split_done = Signal(object, object)       # 手动断开完成：(分段列表, 原线号)
+    trim_rejected = Signal(str)
+    glue_target_chosen = Signal(object, object, object)
     wire_glue_requested = Signal(object)           # 粘合线束工具：点击的导线项
     terminal_point_requested = Signal(object)  # 端子排放置模式点击图纸 → 放置下一个端子点位
     mode_changed = Signal(str)             # 模式切换 → "select" / "place" / "line" / "crossref" / "crossblock" / "find"
@@ -8082,6 +8227,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         self._bg_cfg = canvas_background.load("schematic")
         self.page_name = ""
         self.page_id = None           # 当前页面 id（主窗口注入）
+        self._glue_choice = None
+        self._glue_hover = None
         self.mode = "select"       # "select" / "place" / "line"
         self.selected_cross_table = None
         # 文字工具子模式：normal=普通备注 / xref=交叉引用备注（三工具共享）
@@ -8150,10 +8297,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # 防止选中触发的联动槽（交叉引用刷新、辅助接线清理等）误删图元。
         self._select_only_running = False
         # 多选 WireItem 整体平移
-        # 待打断导线：再次单击已选中导线时延后到 release 且未拖动才执行
         self._last_wire_click = None
-        self._pending_split = None
-        self._pending_split_pos = QPointF()
         # 手动断开批次：break_junction 期间收集分段，结束后一次性通知主窗口弹窗
         self._split_batch = None
         # 查找模式命中导线的 uid 集合（命中的导线画成绿色，便于辨认）
@@ -8304,6 +8448,9 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
     def invalidate_wire_crossings(self):
         """任一导线几何变化后，让所有导线的交叉缓存失效并重绘（避免缺口错位导致线段消失）。"""
         self._pin_conn_cache = None
+        if self._loading and hasattr(self, "_reference_pin_symbols"):
+            # 只读整页重建的导线均自带待计算标记，首次绘制前无需逐条重置整页。
+            return
         for it in self.items():
             if isinstance(it, WireItem):
                 it._crossings_dirty = True
@@ -8490,6 +8637,10 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         """
         self.select_cross_table(None)
         self.mode = mode
+        self._glue_choice = None
+        self._glue_hover = None
+        if mode != "wire_trim":
+            self._trim_boundary_uid = None
         if mode != "repeat_connect":
             self._repeat_samples = []
             self._repeat_anchor = None
@@ -8540,7 +8691,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         self.mode_changed.emit(mode)
 
     # ---------- 元件放置与维护 ----------
-    def place_device(self, part, device, pos, pins_subset=None):
+    def place_device(self, part, device, pos, pins_subset=None, *, from_list=False):
         """pins_subset: list of pin_id 表示本实例只渲染/连线这些引脚；None 表示全部。
 
         去重：同一个 part_id 在当前图纸只能放一次。已存在时高亮已放实例并返回 None。
@@ -8548,6 +8699,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # 网格最小距离：零部件位置一律吸附到网格，不允许随意放置
         # 单引脚实例例外：引脚要精确落在鼠标位置（吸附到导线时可能不是网格点）
         single_pin = pins_subset is not None and len(pins_subset) == 1
+        cursor = QPointF(pos)
         if not single_pin:
             pos = QPointF(round(pos.x() / GRID) * GRID, round(pos.y() / GRID) * GRID)
         import json as _json
@@ -8612,16 +8764,29 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             element[REMARKS] = {part["_placement_remark"]: None}
         item = DeviceItem(part, device, element, scene_ref=self)
         connect_on_place = item.is_point or item._variant in ("terminal", "multipage")
-        before = self.page_state() if connect_on_place and self.undo_callback is not None else None
+        before = self.page_state() if (connect_on_place or from_list) and self.undo_callback is not None else None
         self.addItem(item)
-        item.setPos(item._clamp_to_frame(pos))
-        if single_pin:
+        item.setPos(pos)
+        if from_list and not single_pin:
+            offset = item._cursor_pin_offset()
+            if offset is not None:
+                found = (self._nearest_wire_point(cursor, tol=GRID / 2)
+                         if len(item._pins) == 1 else None)
+                target = found[0] if found else self._snap(cursor)
+                item._no_grid = True
+                try:
+                    item.setPos(target - offset)
+                finally:
+                    item._no_grid = False
+        elif single_pin:
             # 自动放置（端子排 / 单引脚）时，让该引脚精确落在目标点：
             # 鼠标移动时已算好的吸附点（导线/同高/同列）优先，落点立即贴线，无需再微调。
             # 没有预览吸附点时（如从元件列表直接拖放）也要落到网格上：
             # 靠近导线 → 吸附到该导线的网格交点；否则普通网格点。
-            target = (QPointF(self._place_snap) if self._place_snap is not None
-                      else self._snap_point_landing(QPointF(pos)))
+            # 列表拖放不经过放置预览，禁止复用上一次悬停的坐标。
+            use_preview = (not from_list and self._place_snap is not None
+                           and self._place_snap == pos)
+            target = QPointF(pos) if use_preview else self._snap_point_landing(cursor)
             sp_dir = item.pin_scene_pos(pins_subset[0])
             if sp_dir is not None:
                 sp = sp_dir[0]
@@ -8646,7 +8811,18 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         self._place_align_guide_v = None
         self.set_pending_device(None, None)
         self.mark_dirty()
-        connected = connect_on_place and self._connect_landed_pins(item)
+        connected = False
+        if item.is_point:
+            connected = self._connect_landed_pins(item)
+        elif from_list:
+            contacts = self._landing_contacts(item)
+            if len(contacts) == 1:
+                connected = self.connect_pin_to_wire(*contacts[0], record_undo=False)
+            elif len(contacts) == 2 and all(_same_pt(h["pos"], self._snap(h["pos"]), 0.01)
+                                            for h, _ in contacts):
+                connected = self._insert_on_wire(self._insertion_plan(contacts), before)
+        elif connect_on_place and item.allows_single_contact():
+            connected = self._connect_landed_pins(item)
         if connected:
             self.push_page_undo(before, i18n.tr("放置元件"))
         elif self.undo_callback is not None:
@@ -8692,13 +8868,14 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # 线标（WireAnnotItem）单独删除：只清掉该处标注，不删除导线本身
         annot_marks = [it for it in sel if isinstance(it, WireAnnotItem)]
         removed_branches = set()
+        removed_des = set()
         for mark in annot_marks:
             owner = getattr(mark, "owner", None)
             if owner is None or owner.scene() is not self:
                 continue
+            old_des = str(owner.wire.get("wire_designation") or "").strip()
             lst = owner.wire.get("annot_marks")
             if isinstance(lst, list):
-                # 显式线标：只移除被选中的那一处，线号仍保留在导线上
                 idx = getattr(mark, "mark_index", None)
                 if idx is None or not (0 <= idx < len(lst)):
                     idx = None
@@ -8720,31 +8897,63 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     offs = owner.wire.get("annot_offsets")
                     if isinstance(offs, list) and 0 <= idx < len(offs):
                         offs.pop(idx)   # 位置偏移与线标一一对应，同时移除
-                if not lst and owner.wire.get("branch_parent"):
-                    removed_branches.add(owner.wire.get("wire_designation"))
+                if not lst:
+                    if old_des:
+                        removed_des.add(old_des)
+                    clear_wire_designation(owner.wire, restore_parent=False)
                 owner.refresh()
             else:
-                if owner.wire.get("branch_parent"):
-                    removed_branches.add(owner.wire.get("wire_designation"))
-                else:
-                    clear_wire_designation(owner.wire)
+                if old_des:
+                    removed_des.add(old_des)
+                clear_wire_designation(owner.wire, restore_parent=False)
                 owner.refresh()      # 刷新后标注子图元会被移除
             if mark.scene() is not None:
                 self.removeItem(mark)
             changed = True
-        if removed_branches:
-            wires = [it for it in self.items() if isinstance(it, WireItem)]
-            for it in wires:
-                parent = it.wire.get("branch_parent")
-                if parent and it.wire.get("wire_designation") in removed_branches:
-                    parent_wire = next((other.wire for other in wires
-                                        if other.wire.get("wire_designation") == parent), None)
-                    clear_wire_designation(it.wire, parent_wire)
-                    getattr(self, "_find_branch_uids", set()).discard(it.wire.get("uid"))
-                    getattr(self, "_find_branch_depths", {}).pop(it.wire.get("uid"), None)
-                    it.refresh()
         # 本次删除的所有导线 uid（含因元件被删而连带删除的导线），删除后清理其辅助接线
         removed_wire_uids = {it.wire.get("uid") for it in sel if isinstance(it, WireItem)}
+        for it in sel:
+            if isinstance(it, WireItem):
+                d = str(it.wire.get("wire_designation") or "").strip()
+                if d:
+                    removed_des.add(d)
+        # 主线号被删后，当前页上所有以它为祖先的子线号（含多级子线如 GND/5 -> GND/5/8）一并清除，不保留孤立子线号
+        if removed_des:
+            remaining_wires = [
+                it for it in self.items()
+                if isinstance(it, WireItem) and it.wire.get("uid") not in removed_wire_uids
+            ]
+            still_present = {
+                str(it.wire.get("wire_designation") or "").strip()
+                for it in remaining_wires
+                if str(it.wire.get("wire_designation") or "").strip()
+            }
+            dead = {d for d in removed_des if d not in still_present}
+            if dead:
+                expanded = set(dead)
+                grown = True
+                while grown:
+                    grown = False
+                    for it in remaining_wires:
+                        w = it.wire
+                        wdes = str(w.get("wire_designation") or "").strip()
+                        wp = str(w.get("branch_parent") or "").strip()
+                        if wp in expanded or any(wdes.startswith(p + "/") for p in expanded):
+                            if wdes and wdes not in expanded:
+                                expanded.add(wdes)
+                                grown = True
+                for it in remaining_wires:
+                    w = it.wire
+                    wdes = str(w.get("wire_designation") or "").strip()
+                    wp = str(w.get("branch_parent") or "").strip()
+                    if (wdes in expanded or wp in expanded
+                            or any(wdes.startswith(p + "/") for p in expanded)):
+                        clear_wire_designation(w, restore_parent=False)
+                        getattr(self, "_find_branch_uids", set()).discard(w.get("uid"))
+                        getattr(self, "_find_branch_depths", {}).pop(w.get("uid"), None)
+                        it.refresh()
+                        changed = True
+        self._last_cleared_wire_designations = set(removed_des)
         # 跨接点标记单独删除：只清掉导线上的跨接名，保留导线本身
         markers = [it for it in sel if isinstance(it, CrossRefPointItem)]
         for m in markers:
@@ -8875,6 +9084,25 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     continue
                 for it, key, peer in ((left, a, right), (right, b, left)):
                     it.wire.setdefault("end_conn", {})[key] = peer.wire["uid"]
+        # 先保留贯通的主线，再释放失去宿主的支线端点。
+        self._clear_orphan_wire_ends()
+
+    def _clear_orphan_wire_ends(self):
+        """在删除或完整载入后清理失效端口，不通过几何重合创建新连接。"""
+        wires = [it for it in self.items() if isinstance(it, WireItem)]
+        live = {it.wire.get("uid") for it in wires}
+        for wire in wires:
+            for key in ("a", "b"):
+                if not wire.conn_flag(key):
+                    continue
+                host = wire.conn_host(key)
+                # 旧版只记录布尔值，没有宿主编号，需核实端点是否仍有连接。
+                orphan = host not in live if host else not wire._end_kind(key)
+                if orphan:
+                    wire._invalidate_end_conn(key)
+                    wire._crossings_dirty = True
+                    wire.update()
+
 
     def addItem_back_from_dict(self, element_dict, resolve_part):
         """从序列化的 element dict 重新创建 DeviceItem（供 undo/redo 使用）。"""
@@ -8912,13 +9140,13 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             # 框选只做选中：不允许在选中联动中整页重建（会表现为“元件全部消失”）
             return
         self._loading = True
+        self.clear_erc_highlight()
         self.select_cross_table(None)
         self._pin_conn_cache = None
         # 重建后的图元即使 UID 相同，也不能继续重建前的点击或拖动。
         self._mouse_snap_before = None
         self._mouse_drag_markers = None
         self._last_wire_click = None
-        self._pending_split = None
         self._selection_drag = None
         self._selection_drag_blocked = False
         self._point_group_drag = None
@@ -8967,7 +9195,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # 切页保留画线 / 跨接 / 查找 / 标注模式（待放置元件跨页则取消）；
         # 必须走 set_mode 以同步光标与工具栏按钮状态，不能只改 self.mode。
         if self.mode in (*WIRE_DRAW_MODES, "crossref", "crossblock", "find", "annotate",
-                         "branch_annot", "wire_break", "wire_glue"):
+                         "branch_annot", "wire_break", "wire_glue", "wire_trim"):
             self.set_mode(self.mode)
         else:
             self.set_mode("select")
@@ -8976,6 +9204,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             self.set_read_only(True)   # 载入后同样套用只读（新建图元默认可拖动）
         # 清理历史遗留的“宿主已删除”辅助接线
         self.prune_aux_wires()
+        self._clear_orphan_wire_ends()
         self._refresh_aux_wires()
         self.page_changed.emit()
 
@@ -9025,7 +9254,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     wires.append(continuations[0])
         return wires
 
-    def serialize_wires(self):
+    def serialize_wires(self, *, copy_records=False):
         """保存导线数据；同时写入实际折线几何 _geom。
 
         引脚到引脚的导线 wire["points"] 为空（几何由引脚位置推算），
@@ -9035,7 +9264,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         for it in self.items():
             if not isinstance(it, WireItem):
                 continue
-            w = it.wire
+            w = dict(it.wire) if copy_records else it.wire
             stored = w.get("points") or []
             if len(it._points) >= 2 and (w.get("a") or w.get("b")
                                          or len(stored) != len(it._points)):
@@ -9053,6 +9282,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 self.removeItem(it)
         for wd in reversed(wire_dicts or []):
             self.addWire_from_dict(_copy.deepcopy(wd))
+        self._clear_orphan_wire_ends()
         self._refresh_aux_wires()
         self.invalidate_wire_crossings()
         self.update()
@@ -9099,6 +9329,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         self.undo_callback({
             "op": "page_snapshot", "label": i18n.tr(label),
             "page_id": before.get("page_id"),
+            "related_pages": before.pop("_inline_pages", None),
+            "reference_parts": before.pop("_reference_parts", None),
             "before": before, "after": after,
         })
         return True
@@ -9111,6 +9343,68 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             if isinstance(it, DeviceItem) and it.element.get("uid") == uid:
                 return it
         return None
+
+    def clear_erc_highlight(self):
+        """清除原理图画布上临时的 ERC 故障定位红框。"""
+        for box in list(getattr(self, "_erc_highlight_items", ()) or ()):
+            try:
+                if box.scene() is self:
+                    self.removeItem(box)
+            except RuntimeError:
+                pass
+        self._erc_highlight_items = []
+
+    def show_erc_highlight(self, *, el_uids=(), pin_ids=(), wire_uids=(), points=()):
+        """在故障点位、器件或导线周围绘制高亮红框，返回所有红框的联合区域 QRectF（或 None）。"""
+        self.clear_erc_highlight()
+        rects = []
+        covered_els = set()
+
+        for el_uid, pin_id in (pin_ids or ()):
+            dev = self.find_device_item(el_uid)
+            if dev is None:
+                continue
+            res = dev.pin_scene_pos(pin_id)
+            if res is not None:
+                pt = res[0]
+                rects.append(QRectF(pt.x() - 18.0, pt.y() - 18.0, 36.0, 36.0))
+                covered_els.add(el_uid)
+
+        for el_uid in (el_uids or ()):
+            if el_uid in covered_els:
+                continue
+            dev = self.find_device_item(el_uid)
+            if dev is not None:
+                rects.append(dev.sceneBoundingRect().adjusted(-10.0, -10.0, 10.0, 10.0))
+
+        wanted_wires = set(wire_uids or ())
+        if wanted_wires:
+            for it in self.items():
+                if isinstance(it, WireItem) and it.wire.get("uid") in wanted_wires:
+                    rects.append(it.sceneBoundingRect().adjusted(-8.0, -8.0, 8.0, 8.0))
+
+        for pt in (points or ()):
+            if len(pt) >= 2:
+                rects.append(QRectF(float(pt[0]) - 18.0, float(pt[1]) - 18.0, 36.0, 36.0))
+
+        if not rects:
+            return None
+
+        pen = QPen(QColor("#ff1744"), 2.6, Qt.PenStyle.DashLine)
+        brush = QBrush(QColor(255, 23, 68, 36))
+        union_rect = QRectF()
+        created = []
+        for r in rects:
+            box = QGraphicsRectItem(r)
+            box.setPen(pen)
+            box.setBrush(brush)
+            box.setZValue(9500)
+            box.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.addItem(box)
+            created.append(box)
+            union_rect = r if union_rect.isNull() else union_rect.united(r)
+        self._erc_highlight_items = created
+        return union_rect
 
     def select_uids(self, uids):
         """按 uid 还原撤销/重做后的选中态。"""
@@ -9649,6 +9943,92 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                         best = (d, hit)
         return best[1] if best else None
 
+    def begin_wire_trim(self, boundary):
+        if (self.read_only or boundary.scene() is not self or boundary.wire.get("aux_base")
+                or len(boundary._points) < 2):
+            return False
+        self._trim_boundary_uid = boundary.wire["uid"]
+        self.set_mode("wire_trim")
+        return True
+
+    @staticmethod
+    def _trim_paths(points, boundary, pos):
+        """沿导线从空头找第一个剪切边界，折点不算连接点。"""
+        from PySide6.QtCore import QLineF
+        click = _nearest_on_polyline(points, pos)
+        for key, path in (("a", points), ("b", points[::-1])):
+            for i, (a, b) in enumerate(zip(path, path[1:]), 1):
+                line = QLineF(a, b)
+                hits = []
+                for c, d in zip(boundary, boundary[1:]):
+                    kind, p = line.intersects(QLineF(c, d))
+                    if kind == QLineF.IntersectionType.BoundedIntersection:
+                        hits.append(p)
+                if not hits:
+                    continue
+                cut = min(hits, key=lambda p: (p-a).manhattanLength())
+                removed = path[:i] + [cut]
+                if _same_pt(cut, click, 0.1) or _dist_to_polyline(removed, click) > 0.1:
+                    break
+                kept = [cut] + path[i+1:] if _same_pt(cut, b, 0.01) else [cut] + path[i:]
+                return key, removed, kept if key == "a" else kept[::-1]
+        return None
+
+    def trim_wire_at(self, pos):
+        if self.read_only or self.mode != "wire_trim":
+            return False
+        boundary = self.find_wire_item(self._trim_boundary_uid)
+        target = self._wire_at(pos)
+        if (not boundary or not target or target is boundary or target.wire.get("locked")
+                or target.wire.get("aux_base") or len(target._points) < 2):
+            return False
+        paths = self._trim_paths(target._points, boundary._points, pos)
+        if not paths:
+            return False
+        key, removed, kept = paths
+        data = target.wire
+        whole = len(kept) < 2
+        def loses(p):
+            return (_dist_to_polyline(removed, p) <= 1.5
+                    and (whole or not _same_pt(p, removed[-1], 0.1)))
+
+        # 两个方向的连接都要检查：支线也可能把本线记录为宿主。
+        if (data.get(key) or target.conn_flag(key) or target._at_cross_connection(target._end_pos(key))
+                or any(loses(p) for p in self._wire_junction_points(target))):
+            return False
+        cross = target._cross_ref_pt()
+        if cross is not None and loses(cross):
+            return False
+        for aux in self.collect_aux_dependents({data["uid"]}):
+            base = aux.wire.get("aux_base") or {}
+            if base.get("uid") == data["uid"] and (whole or not base.get("pos")
+                    or loses(QPointF(*base["pos"]))):
+                return False
+        if whole:
+            other = "b" if key == "a" else "a"
+            if data.get(other) or target._at_cross_connection(target._end_pos(other)):
+                return False
+            self.remove_wire(data["uid"])
+        else:
+            before = self.page_state()
+            marks = data.get("annot_marks") or []
+            indices = [i for i, m in enumerate(marks) if not loses(QPointF(*m[:2]))]
+            if len(indices) != len(marks):
+                data["annot_marks"] = [marks[i] for i in indices]
+                offsets = data.get("annot_offsets") or []
+                data["annot_offsets"] = [offsets[i] for i in indices if i < len(offsets)]
+            if data.get("break_marks"):
+                data["break_marks"] = [m for m in data["break_marks"] if not loses(QPointF(*m[:2]))]
+            target._set_path_points(kept, annotation_source=([], []))
+            self._pin_conn_cache = None
+            self.invalidate_wire_crossings()
+            self.mark_dirty()
+            self.push_page_undo(before, i18n.tr("剪切导线"))
+            self.elements_changed.emit()
+        self.clearSelection()
+        self.set_mode("select")
+        return True
+
     def _wire_at(self, pos, tol=10.0):
         """命中已有连线（用于 T 型并线/沿用同一网络）。"""
         best = None
@@ -9889,6 +10269,50 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             return QPointF(pt.x(), round(pt.y() / GRID) * GRID)
         return QPointF(round(pt.x() / GRID) * GRID, round(pt.y() / GRID) * GRID)
 
+    def _update_placement_snap(self, pos):
+        """预览与最终点击使用同一套吸附计算，始终以本次事件位置为准。"""
+        self._mouse_pos = QPointF(pos)
+        single = self.pending_pins is not None and len(self.pending_pins) == 1
+        self._place_align_guide = None
+        self._place_align_guide_v = None
+        if self.mode == "terminal_place" or single:
+            # 双向对齐监测：同时查找同高（y）与同列（x）的附近引脚
+            other, other_x = self._placement_alignment(self._mouse_pos)
+            guide_y = other.y() if other is not None else None
+            guide_x = other_x.x() if other_x is not None else None
+            # 导线吸附：垂直段 → 高度对齐到同高引脚；水平段 → x 对齐到同列引脚
+            found = self._nearest_wire_point(self._mouse_pos, 12.0)
+            if found is not None:
+                fp, fitem = found[0], found[1]
+                orient = fitem.segment_orientation_at(fp)
+                aligned = None
+                if guide_y is not None and orient == "v":
+                    aligned = QPointF(fp.x(), guide_y)
+                elif guide_x is not None and orient == "h":
+                    aligned = QPointF(guide_x, fp.y())
+                if aligned is not None and fitem.segment_orientation_at(aligned, tol=0.01) == orient:
+                    snap = aligned
+                else:
+                    # 与导线一致的网格：沿导线方向取整，垂直方向保持导线坐标
+                    snap = self._snap_wire_point(fitem, fp)
+            else:
+                snap = self._snap(self._mouse_pos)
+                if guide_x is not None:
+                    snap.setX(guide_x)
+                if guide_y is not None:
+                    snap.setY(guide_y)
+            self._place_snap = snap
+            if other is not None and abs(snap.y() - guide_y) <= 0.01:
+                # 虚线区间至少覆盖同高引脚、当前鼠标与最终吸附点
+                xs = [self._mouse_pos.x(), other.x(), snap.x()]
+                self._place_align_guide = (guide_y, min(xs), max(xs))
+            if other_x is not None and abs(snap.x() - guide_x) <= 0.01:
+                # 竖向虚线区间至少覆盖同列引脚、当前鼠标与最终吸附点
+                ys = [self._mouse_pos.y(), other_x.y(), snap.y()]
+                self._place_align_guide_v = (guide_x, min(ys), max(ys))
+        else:
+            self._place_snap = None
+
     def _snap_point_landing(self, pos, tol=12.0):
         """单点位落点吸附：靠近导线 → 该导线上的网格交点；否则普通网格点。
 
@@ -9948,8 +10372,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
     def finalize_device_move(self):
         """元件拖动结束：清吸附框、整理连接点并刷新交叉缓存。
 
-        拖动一律不自动接入导线：点位与多引脚插头/整件都必须由用户手动点击建立
-        接入关系（已接入点位只在拖动中沿宿主单轴网格滑动并更新辅助接线锚点，不拆线）。
+        图内移动仅保留既有连接，新增接线由元件右键菜单触发。
         """
         self._drag_snap = None
         self._align_guide = None
@@ -9976,8 +10399,176 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 return True
         return False
 
+    def _landing_contacts(self, item, *, manual=False):
+        """Count all touching pins before filtering occupied or ambiguous contacts."""
+        wires = [w for w in self.items() if isinstance(w, WireItem)]
+        hosts = [w for w in wires if not w.wire.get("aux_base") and len(w._points) >= 2]
+        contacts = []
+        for key, pos, direction in item.pin_points():
+            hit = dict(item=item, key=key, pos=pos, dir=direction)
+            matches = [w for w in hosts if _dist_to_polyline(w._points, pos) <= 0.15]
+            if not matches:
+                continue
+            if (len(matches) != 1 or len(contacts) >= 2 or matches[0].wire.get("locked")
+                    or matches[0]._at_break(matches[0], pos)
+                    or any(_wire_ref_pin(w.wire, hit) for w in wires)):
+                return []
+            contacts.append((hit, matches[0]))
+        if len(contacts) == 1 and not manual and not item.allows_single_contact():
+            return []
+        return contacts
+
+    def _insertion_plan(self, contacts):
+        if len(contacts) != 2:
+            return None
+        (first, host), (last, other) = contacts
+        if host is not other or host.wire.get("diagonal"):
+            return None
+        points = host._points
+        for idx, (a, b) in enumerate(zip(points, points[1:]), 1):
+            if a.x() != b.x() and a.y() != b.y():
+                continue
+            if any(_dist_to_polyline([a, b], h["pos"]) > 0.15 for h in (first, last)):
+                continue
+            left, right = sorted((first, last), key=lambda h: (h["pos"] - a).manhattanLength())
+            gap = [left["pos"], right["pos"]]
+            if (_same_pt(*gap) or _same_pt(points[0], gap[0]) or _same_pt(points[-1], gap[1])
+                    or any(_dist_to_polyline(gap, q) <= 0.15 for q in self._wire_junction_points(host))):
+                return None
+            for wire in self.items():
+                if not isinstance(wire, WireItem):
+                    continue
+                base = wire.wire.get("aux_base") or {}
+                if (base.get("uid") == host.wire["uid"] and wire._points
+                        and _dist_to_polyline(gap, wire._points[-1]) <= 0.15):
+                    return None
+            return host, idx, left, right
+        return None
+
+    def inline_network(self, seed):
+        """实际电气连通组。编号相同或有父子编号关系不代表仍然相连。"""
+        resolver = getattr(self, "inline_network_resolver", None)
+        if resolver:
+            return resolver(seed)
+        return list(seed._connected_wires()), {}
+
+    def set_inline_number(self, seed, number, before, *, network=None):
+        """清除断开侧的旧主号、子号和标注，再为整侧创建一个主标注。"""
+        items, remote = network or self.inline_network(seed)
+        net = seed.wire.get("net_id") or uuid.uuid4().hex
+
+        def assign(wire):
+            clear_wire_designation(wire, restore_parent=False)
+            wire.update(net_id=net, wire_designation=number, annot_marks=[])
+            if number and not wire.get("aux_base"):
+                wire.update(annot_color="白", annot_width=ANNOT_DEFAULT_WIDTH)
+
+        changes = []
+        for pid, (page, ids) in remote.items():
+            old = {"elements": page["elements"], "wires": copy.deepcopy(page["wires"])}
+            for wire in page["wires"]:
+                if wire.get("uid") in ids:
+                    assign(wire)
+            self.db.set_page_wires(pid, page["wires"])
+            changes.append(dict(page_id=pid, before=old,
+                                after=dict(elements=page["elements"], wires=page["wires"])))
+        if changes and before is not None:
+            before["_inline_pages"] = changes
+        for item in items:
+            assign(item.wire)
+        if number:
+            point = seed.safe_annotation_point()
+            target = seed
+            if point is None:
+                choices = [(place[0], it, place[1]) for it in items
+                           if not it.wire.get("aux_base") and (place := it.annotation_placement())]
+                if choices:
+                    _, target, point = max(choices, key=lambda c: c[0])
+                else:
+                    point = seed._annotation_mid()
+            if point is not None:
+                target.wire["annot_marks"] = [[point.x(), point.y()]]
+        for item in items:
+            item.refresh()
+        self.mark_dirty()
+        self.update()
+
+    def _insert_on_wire(self, plan, before):
+        if not plan:
+            return False
+        host, idx, left, right = plan
+        if not self._split_wire_at(host, left["pos"], idx, insertion=(left, right), undo_state=before):
+            return False
+        self._pin_conn_cache = None
+        self.invalidate_wire_crossings()
+        self.mark_dirty()
+        self.update()
+        return True
+
+    def _detached_contacts(self, item, only_pin=None):
+        """只恢复重合且由更换引脚断开的线头，不把经过元件的普通导线并入。"""
+        if self.read_only or not isinstance(item, DeviceItem) or item.scene() is not self:
+            return []
+        pins = list(item.pin_points())
+        matches = []
+        for w in self.items():
+            if not isinstance(w, WireItem) or w.wire.get("locked") or w.wire.get("aux_base"):
+                continue
+            for end in w.wire.get("pin_detached") or ():
+                if end not in ("a", "b") or w.wire.get(end) or w.conn_flag(end):
+                    continue
+                p = w._end_pos(end)
+                if p is None or w._at_break(w, p) or w._end_has_junction(p) or w._at_cross_connection(p):
+                    continue
+                keys = [key for key, pos, _ in pins if _same_pt(p, pos, 0.8)]
+                if len(keys) == 1 and (only_pin is None or only_pin == keys[0]):
+                    matches.append((w, end, keys[0]))
+        return matches
+
+    def _restore_detached_contacts(self, item, matches):
+        before = self.page_state()
+        paths = {}
+        for wire, end, key in matches:
+            paths.setdefault(wire, list(wire._points))
+            wire.wire[end] = {"el": item.element["uid"], "pin": key}
+            remaining = [k for k in wire.wire["pin_detached"] if k != end]
+            if remaining:
+                wire.wire["pin_detached"] = remaining
+            else:
+                wire.wire.pop("pin_detached", None)
+        for wire, path in paths.items():
+            wire._set_path_points(path)
+        self._pin_conn_cache = None
+        self.invalidate_wire_crossings()
+        self.mark_dirty()
+        self.push_page_undo(before, i18n.tr("连接到线束"))
+        self.elements_changed.emit()
+        self.update()
+
+    def connect_component_to_wire(self, item):
+        if self.read_only or item.scene() is not self:
+            return False
+        detached = self._detached_contacts(item)
+        if detached:
+            self._restore_detached_contacts(item, detached)
+            return True
+        contacts = self._landing_contacts(item, manual=True)
+        if len(contacts) == 1:
+            if not self.connect_pin_to_wire(*contacts[0]):
+                return False
+            self.mark_dirty()
+            return True
+        plan = self._insertion_plan(contacts)
+        if not plan:
+            return False
+        before = self.page_state()
+        if not self._insert_on_wire(plan, before):
+            return False
+        self.push_page_undo(before, i18n.tr("连接到线束"))
+        return True
+
     def _connect_landed_pins(self, item):
-        """放置或拖动结束后，只接入圆心实际落在导线上的未接引脚。"""
+        """放置时只接入圆心实际落在导线上的未接引脚。"""
         connected = False
         for key, pos, direction in item.pin_points():
             pin = {"item": item, "key": key, "pos": pos, "dir": direction}
@@ -9993,7 +10584,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             self.invalidate_wire_crossings()
         return connected
 
-    def connect_pin_to_wire(self, hit, wire):
+    def connect_pin_to_wire(self, hit, wire, *, record_undo=True):
         """自由线端直接接入符号引脚，线中段或单点位使用辅助接线。"""
         if hit is None or wire is None or wire.scene() is not self:
             return False
@@ -10003,10 +10594,11 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         key = self._free_wire_terminal(wire, pos, ignore_pin=target_pin)
         if key is not None and (isinstance(item, CrossBlockItem)
                                 or isinstance(item, DeviceItem) and not item.is_point):
-            before = self.page_state()
+            before = self.page_state() if record_undo else None
             path = list(wire._points)
             path[0 if key == "a" else -1] = pos
             wire.wire[key] = {"el": item.element["uid"], "pin": hit["key"]}
+            self._pin_conn_cache = None
             wire._set_path_points(ortho_points(path))
             self.invalidate_wire_crossings()
             self.mark_dirty()
@@ -10017,7 +10609,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             return False
         pin = dict(hit)
         pin["pos"] = QPointF(pos)
-        made = self._add_aux_wire(pin, wire, target)
+        made = self._add_aux_wire(pin, wire, target, record_undo=record_undo)
         if made is None:
             return False
         self._pin_conn_cache = None
@@ -10553,72 +11145,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 best = (d, j)
         return best[1] if best else None
 
-    def reconnect_cut_end(self, wire, key, original):
-        """断口端拖到已有连接点时，持久记录接入的宿主。"""
-        point = wire._end_pos(key)
-        if point is None or _same_pt(original, point, 0.01) or not wire._at_break(wire, original):
-            return
-        group = (wire.wire.get("break_junction_ends") or {}).get(key)
-        if group:
-            mates = []
-            for item in self.items():
-                if not isinstance(item, WireItem) or item is wire or not item._at_break(item, point):
-                    continue
-                end = _endpoint_key(item._points, point.x(), point.y())
-                if end is not None and (item.wire.get("break_junction_ends") or {}).get(end) == group:
-                    mates.append((item, end))
-            if mates:
-                host, host_end = mates[0]
-                self._restore_reconnected_end(host, host_end, point, wire)
-                for item, end in mates[1:]:
-                    self._restore_reconnected_end(item, end, point, host)
-                self._restore_reconnected_end(wire, key, original, host)
-                self.invalidate_wire_crossings()
-                self.mark_dirty()
-                return
-        junction = self.junction_at(point, 0.8)
-        host = None
-        if junction is not None:
-            for candidate, _ in junction["through"]:
-                if candidate is wire or candidate._at_break(candidate, point):
-                    continue
-                if any(branch is not wire and branch is not candidate
-                       and not branch._at_break(branch, point) and branch._conn_matches(end, candidate)
-                       for branch, end in junction["ends"]):
-                    host = candidate
-                    break
-        if host is None:
-            # 断口移回后，原来的 T 也可能只剩两段端点相接的 L 形。
-            ends = [(item, end) for item in self.items() if isinstance(item, WireItem) and item is not wire
-                    and not item._at_break(item, point)
-                    and (end := _endpoint_key(item._points, point.x(), point.y())) is not None]
-            host = next((item for item, end in ends if item._conn_matches(end, wire)), None)
-            if host is None and len(ends) >= 2:
-                host = next((candidate for candidate, _ in ends if any(
-                    branch is not candidate and branch._conn_matches(end, candidate)
-                    for branch, end in ends)), None)
-            if host is None and len(ends) == 1:
-                host, host_end = ends[0]
-                if not host.wire.get(host_end) and not host.conn_flag(host_end):
-                    host.wire.setdefault("end_conn", {})[host_end] = wire.wire["uid"]
-                    host.refresh()
-        if host is None:
-            return
-        self._restore_reconnected_end(wire, key, original, host)
-        self.invalidate_wire_crossings()
-        self.mark_dirty()
-
-    def _restore_reconnected_end(self, wire, key, break_point, host):
-        self._restore_glued_breaks(wire, break_point)
-        labels = dict(wire.wire.get("break_junction_ends") or {})
-        labels.pop(key, None)
-        if labels:
-            wire.wire["break_junction_ends"] = labels
-        else:
-            wire.wire.pop("break_junction_ends", None)
-        wire.wire.setdefault("end_conn", {})[key] = host.wire["uid"]
-        wire.refresh()
-
     def break_target(self, wire, pos, tol=GRID):
         """打断落点吸附：连接点 > 导线端点 > 线上最近的网格点。
 
@@ -10912,34 +11438,106 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 self.wire_split_done.emit(segs, original)
         return done
 
-    def _glue_plan(self, w1, w2):
-        """只允许两根导线的未连接末端在同一位置粘合。"""
-        if w1 is None or w2 is None or w1 is w2:
-            return None
-        if w1.wire.get("diagonal") or w2.wire.get("diagonal"):
-            return None
-        if w1.scene() is not self or w2.scene() is not self:
-            return None
-        for k1 in ("a", "b"):
-            if not self._glue_free_end(w1, k1, w2):
-                continue
-            p = w1._end_pos(k1)
-            if p is None:
-                continue
-            for k2 in ("a", "b"):
-                if not self._glue_free_end(w2, k2, w1):
+    def glue_plans(self, w1, w2):
+        """只延伸自由端。返回两端的键和交点，键为 None 表示该线作为 T 形主线。"""
+        if self.read_only or w1 is w2 or any(
+                w is None or w.scene() is not self or len(w._points) < 2
+                or w.wire.get("diagonal") or w.wire.get("locked") or w.wire.get("aux_base")
+                for w in (w1, w2)):
+            return []
+
+        def ends(w, other):
+            for key, tip, inner in (("a", w._points[0], w._points[1]),
+                                    ("b", w._points[-1], w._points[-2])):
+                if (self._glue_free_end(w, key, other) and not w._end_has_junction(tip)
+                        and not w._at_cross_connection(tip)):
+                    yield key, tip, tip - inner
+
+        def reaches(p, direction, join):
+            delta = join - p
+            return (abs(direction.x()*delta.y() - direction.y()*delta.x()) < 1e-6
+                    and QPointF.dotProduct(delta, direction) >= 0
+                    and not self._wire_overlap_blocked([p, join]))
+
+        plans = []
+        for branch, host in ((w1, w2), (w2, w1)):
+            for key, p, direction in ends(branch, host):
+                for a, b in zip(host._points, host._points[1:]):
+                    if direction.x() and a.x() == b.x():
+                        join = QPointF(a.x(), p.y())
+                    elif direction.y() and a.y() == b.y():
+                        join = QPointF(p.x(), a.y())
+                    else:
+                        continue
+                    if (_pt_seg_dist(join, a, b) > 0.01 or _endpoint_key(host._points, join.x(), join.y())
+                            or not reaches(p, direction, join) or host._at_break(host, join)
+                            or self._other_free_end_at(w1, w2, join)):
+                        continue
+                    keys = (key, None) if branch is w1 else (None, key)
+                    plans.append(((join-p).manhattanLength(), (*keys, join)))
+
+        for k1, p, d in ends(w1, w2):
+            for k2, q, e in ends(w2, w1):
+                if d.x() and e.y():
+                    join = QPointF(q.x(), p.y())
+                elif d.y() and e.x():
+                    join = QPointF(p.x(), q.y())
+                else:
+                    join = QPointF(q)  # 平行时只有同轴且相向才可粘合
+                    if QPointF.dotProduct(d, e) >= 0:
+                        continue
+                if (not reaches(p, d, join) or not reaches(q, e, join)
+                        or self._other_free_end_at(w1, w2, join)):
                     continue
-                q = w2._end_pos(k2)
-                if q is None or not _same_pt(p, q, 0.8):
-                    continue
-                if self._other_free_end_at(w1, w2, p):
-                    continue        # 三根及以上线头共点
                 first = w1._points if k1 == "b" else w1._points[::-1]
                 second = w2._points if k2 == "a" else w2._points[::-1]
-                if _path_has_self_overlap(ortho_points([*first, *second])):
-                    continue
-                return k1, k2, QPointF(p)
-        return None
+                if not _path_has_self_overlap(ortho_points([*first, join, *second])):
+                    plans.append(((join-p).manhattanLength() + (join-q).manhattanLength(),
+                                  (k1, k2, join)))
+        # 同一折点可能同时命中相邻两段，只画一个候选标记。
+        unique = {}
+        for _, plan in sorted(plans, key=lambda entry: entry[0]):
+            p = plan[2]
+            unique.setdefault((p.x(), p.y()), plan)
+        return list(unique.values())
+
+    def begin_glue_choice(self, w1, w2, plans):
+        self.set_mode("wire_glue")
+        self._glue_choice = (w1.wire["uid"], w2.wire["uid"], plans)
+        self.clearSelection()
+        w1.setSelected(True)
+        w2.setSelected(True)
+        self.update()
+
+    def _glue_hit(self, pos):
+        plans = self._glue_choice[2]
+        plan = min(plans, key=lambda entry: QPointF.dotProduct(entry[2]-pos, entry[2]-pos))
+        delta = plan[2] - pos
+        return plan if math.hypot(delta.x(), delta.y()) * self._view_scale() <= 12 else None
+
+    def _draw_glue_choice(self, painter):
+        uid1, uid2, plans = self._glue_choice
+        wires = self.find_wire_item(uid1), self.find_wire_item(uid2)
+        if None in wires:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        scale = self._view_scale()
+        for plan in plans:
+            hover = plan == self._glue_hover
+            color = QColor("#ffb52e" if hover else "#22d9ff")
+            p = plan[2]
+            painter.setPen(QPen(color, (3 if hover else 2)/scale, Qt.PenStyle.DashLine))
+            for w, key in zip(wires, plan[:2]):
+                if key is not None and (tip := w._end_pos(key)) is not None:
+                    painter.drawLine(tip, p)
+            painter.setPen(QPen(QColor("#102332"), 1.5/scale))
+            painter.setBrush(color)
+            radius = (9 if hover else 7)/scale
+            painter.drawEllipse(p, radius, radius)
+            painter.setBrush(QColor("#102332"))
+            painter.drawEllipse(p, 2/scale, 2/scale)
+        painter.restore()
 
     def _glue_free_end(self, w, k, other):
         """中断产生的自由端允许显式粘合，已接引脚或宿主的端点不参与。"""
@@ -10965,31 +11563,50 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         return False
 
     def can_glue(self, w1, w2):
-        return self._glue_plan(w1, w2) is not None
+        return bool(self.glue_plans(w1, w2))
 
-    def glue_wires(self, w1, w2, designation=None):
-        """把两个重合的未连接末端接成整线，并清除被接回的断口。"""
-        plan = self._glue_plan(w1, w2)
-        if plan is None:
+    @staticmethod
+    def glue_priority(w):
+        return (min(p.y() for p in w._points), min(p.x() for p in w._points),
+                str(w.wire["uid"]))
+
+    def glue_wires(self, w1, w2, designation=None, *, plan=None):
+        """按图面从上到下、同高从左到右选线号，避免受选择顺序影响。"""
+        plans = self.glue_plans(w1, w2)
+        if plan is None and len(plans) == 1:
+            plan = plans[0]
+        if plan not in plans:
             return False
         key1, key2, join = plan
-        chosen = str(designation or "").strip()
-        src = w2 if str(w2.wire.get("wire_designation") or "").strip() == chosen else w1
-        style = {key: src.wire.get(key) for key in ("annot_color", "annot_width")} if chosen else {}
-        if not self._merge_endpoint_pair(w1, key1, w2, key2, strict=False):
-            return False
-        self._restore_glued_breaks(w1, join, w2)
-        self._remap_wire_refs(w2, [w1])
-        if chosen:
-            self._apply_designation_group(w1, chosen, color=style.get("annot_color") or "",
-                                          width=style.get("annot_width") or "")
-        elif designation is None:
-            self.unify_connected_designations()
+        ordered = sorted((w1, w2), key=self.glue_priority)
+        src = next((w for w in ordered if str(w.wire.get("wire_designation") or "").strip()), ordered[0])
+        chosen = str((src.wire.get("wire_designation") if designation is None else designation) or "").strip()
+        style = {key: src.wire.get(key) for key in ("annot_color", "annot_width")}
+        net = src.wire.get("net_id") or w1.wire.get("net_id") or w2.wire.get("net_id") or uuid.uuid4().hex
+        if key1 is None or key2 is None:
+            host, branch, key = (w1, w2, key2) if key1 is None else (w2, w1, key1)
+            path = list(branch._points)
+            path[0 if key == "a" else -1] = join
+            branch.wire.setdefault("end_conn", {})[key] = host.wire["uid"]
+            branch._set_path_points(path, annotation_source=([], []))
+            self._restore_glued_breaks(branch, join)
+            host.refresh()
         else:
-            w1.wire["wire_designation"] = ""
-            w1.wire.pop("annot_marks", None)
-            w1.wire.pop("annot_offsets", None)
-        w1.refresh()
+            if not self._merge_endpoint_pair(w1, key1, w2, key2, strict=False, join=join):
+                return False
+            self._restore_glued_breaks(w1, join, w2)
+            self._remap_wire_refs(w2, [w1])
+        for wire in w1._connected_wires():
+            if wire not in (w1, w2) and (wire.wire.get("aux_base") or wire.wire.get("branch_parent")):
+                continue
+            wire.wire.update(net_id=net, wire_designation=chosen)
+            if not chosen:
+                wire.wire.pop("annot_marks", None)
+                wire.wire.pop("annot_offsets", None)
+            for field, value in style.items():
+                if value and not wire.wire.get(field):
+                    wire.wire[field] = value
+            wire.refresh()
         self.invalidate_wire_crossings()
         self._pin_conn_cache = None
         self.mark_dirty()
@@ -11158,7 +11775,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 return i + 1
         return None
 
-    def _merge_endpoint_pair(self, w1, k1, w2, k2, strict=True):
+    def _merge_endpoint_pair(self, w1, k1, w2, k2, strict=True, *, join=None):
         """两根线在公共端点（均为自由端）处接成一根折线；w1 保留、w2 删除。
 
         strict=True 时额外拒绝“合并后与第三条线共线重叠”（整理端点关系时用）；
@@ -11180,7 +11797,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         seq2 = second if k2 == "a" else second[::-1]
         # 存储折点不含引脚坐标。合并两段引脚引线时，共用的线尾可能是
         # 唯一的存储点，必须用包含两端引脚的实际路径判定是否成线。
-        path = ortho_points([*seq1, *seq2])
+        path = ortho_points([*seq1, join, *seq2] if join is not None else [*seq1, *seq2])
         if len(path) < 2 or _path_has_self_overlap(path):
             return False
         pts = self._simplify_point_list([(p.x(), p.y()) for p in path])
@@ -11320,7 +11937,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 return h
         return None
 
-    def device_branch_scope(self, selected, position, *, network_parent=None):
+    def device_branch_scope(self, selected, position, *, network_parent=None, junction_choices=None,
+                            through_repairs=None):
         """Resolve the clicked branch at a numbered electrical connection."""
         wires = [item for item in self.items() if isinstance(item, WireItem)
                  and len(item._points) >= 2 and not item.wire.get("aux_base")]
@@ -11337,6 +11955,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         endpoints = {(point.x(), point.y()) for _, path in paths for point in (path[0], path[-1])}
         nodes, loads, edges = {}, set(), []
         device_terminals = set()
+        pin_nodes = set()
         joined_ends = set()
         bent_edges = set()
         cross_entries = {}
@@ -11388,6 +12007,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 inherited_cross = (cross is not None and _same_pt(point, cross, 0.8)
                                    and inherited and inherited == item.wire.get("cross_ref"))
                 ref = item.wire.get(end) if end else None
+                if isinstance(ref, dict) and ref.get("el"):
+                    pin_nodes.add(node)
                 if isinstance(ref, dict) and str(ref.get("el")) in device_uids:
                     device_terminals.add(node)
                 block = blocks.get(str(ref.get("el"))) if isinstance(ref, dict) else None
@@ -11421,6 +12042,23 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     picked = index
         if picked is None:
             return None
+
+        # 多个自由端因拖动而重合时，和画布的实心接点一样，必须有
+        # 指向同组导线的持久连接。普通两段续接不额外产生分支边界。
+        detached = {}
+        for node, incident in nodes.items():
+            if (len(incident) < 3 or node in joined_ends or node in pin_nodes
+                    or node in loads):
+                continue
+            for i in tuple(incident):
+                item, a, b, start, end = edges[i]
+                isolated = (node[0], node[1], frozenset((id(item.wire),)))
+                if isolated == node:
+                    continue
+                edges[i] = (item, isolated if a == node else a, isolated if b == node else b,
+                            start, end)
+                detached.setdefault(isolated, {})[i] = incident.pop(i)
+        nodes.update(detached)
 
         def opposite(edge, node):
             _, a, b, _, _ = edges[edge]
@@ -11518,8 +12156,103 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
 
         ends = [follow(node, joined_ends, pass_connections=True) for node in edges[picked][1:3]]
 
-        # 选中下游岔路时，先沿支路回溯到有线号依据的接点，再从那里向下游取范围。
-        # 中间同号岔点只负责导通，不能盖过已标注或从跨页接点引入的父线。
+        if junction_choices is not None:
+            sides = [follow(node, pin_nodes) for node in edges[picked][1:3]]
+            if all(side is not None and side[0] not in pin_nodes and len(nodes[side[0]]) >= 3
+                   for side in sides) and sides[0][0] != sides[1][0]:
+                declared = selected.wire.get("branch_parent")
+                for root, downstream in (sides, sides[::-1]):
+                    junction, incoming, root_route = root
+                    terminal, _, end_route = downstream
+                    names = {edges[i][0].wire.get("wire_designation") for i in nodes[junction]
+                             if i != incoming} - {None, ""}
+                    if declared and declared in names:
+                        names = {declared}
+                    parents = {name for name in names if not ((line_family(name) - {name}) & names)}
+                    parent = next(iter(parents)) if len(parents) == 1 else (
+                        network_parent if not parents else None)
+                    scope = None
+                    if parent:
+                        result = downstream_scope(parent, junction, incoming, {picked, *root_route, *end_route})
+                        if result is not None:
+                            scope = branch_result(parent, result[0], terminal)
+                    junction_choices.append((QPointF(junction[0], junction[1]), scope))
+                return None
+
+        # 末端到第一个电气分支接点的路径由连通图决定。折点、绘制方向、
+        # 直通段是否与引线共用记录都不参与判断。只向接点外查找父号。
+        for root, downstream in (ends, ends[::-1]):
+            if root is None or downstream is None:
+                continue
+            junction, incoming, root_route = root
+            terminal, _, end_route = downstream
+            if len(nodes[junction]) < 3 or len(nodes[terminal]) != 1:
+                continue
+            route = {picked, *root_route, *end_route}
+            if any(edges[i][0].wire.get("locked") for i in route):
+                return None
+            lead = {edges[i][0] for i in route}
+            peers = [i for i in nodes[junction] if i != incoming]
+            through = {edges[i][0] for i in peers}
+            names = {item.wire.get("wire_designation") for item in through} - {None, ""}
+            declared = {item.wire.get("branch_parent") for item in through} - {None, ""}
+            lead_parent = {item.wire.get("branch_parent") for item in lead} - {None, ""}
+            # 旧版误标时，接点外也可能已被写入同一子号。保留独立线标和
+            # 已明确指定的下级分支，不把它们当作误标修复。
+            # 跨页继承的子线号本身可作为新分支的父号，不能按历史误标回退一级。
+            inherited_lead = (len(names) == 1 and all(
+                item.wire.get("wire_designation") in names
+                and item.wire.get("cross_annot_inherited")
+                and not item.wire.get("annot_marks") for item in lead))
+            old_child = (not inherited_lead and len(declared) == 1 and len(names) == 1
+                         and (not lead_parent or lead_parent == declared)
+                         and not any(item.wire.get("branch_child_end")
+                                     or (item not in lead and item.wire.get("annot_marks"))
+                                     for item in through))
+            source = None
+            if not names or old_child:
+                sources = {}
+                seen_edges = set(route)
+                pending = [(junction, i) for i in peers]
+                for node, i in pending:
+                    if i in seen_edges:
+                        continue
+                    seen_edges.add(i)
+                    item = edges[i][0]
+                    wire = item.wire
+                    name = wire.get("wire_designation")
+                    if name and name not in names:
+                        if not declared or name in declared:
+                            sources[name] = wire
+                        continue
+                    if (wire.get("locked") or wire.get("cross_ref") or wire.get("branch_child_end")
+                            or (item not in lead and wire.get("annot_marks"))):
+                        continue
+                    through.add(item)
+                    far = opposite(i, node)
+                    if far != junction and far not in device_terminals:
+                        pending.extend((far, j) for j in nodes[far] if j not in seen_edges)
+                if len(sources) == 1:
+                    parent, source = next(iter(sources.items()))
+                    names = {parent}
+                elif not names:
+                    names = lead_parent or ({network_parent} if network_parent else set())
+            parents = {name for name in names if not ((line_family(name) - {name}) & names)}
+            if len(parents) != 1:
+                return None
+            parent = next(iter(parents))
+            if lead_parent and lead_parent != {parent} and not inherited_lead:
+                return None
+            result = downstream_scope(parent, junction, incoming, route)
+            if result is None or result[0] != route:
+                return None
+            if through_repairs is not None and source is not None:
+                through_repairs.extend((item, source) for item in through
+                                       if not item.wire.get("locked") and not item.wire.get("cross_ref")
+                                       and not item.wire.get("branch_child_end"))
+            return branch_result(parent, route, terminal)
+
+        # 其余情况沿支路回溯到有线号依据的接点。
         selected_name = selected.wire.get("wire_designation")
         declared_parent = selected.wire.get("branch_parent")
         searchable = line_family(selected_name) | {None, ""}
@@ -11666,10 +12399,10 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             right.refresh()
         return pieces
 
-    def _split_wire_at(self, w, p, idx=None, manual=False):
+    def _split_wire_at(self, w, p, idx=None, manual=False, *, insertion=None, undo_state=None):
         """把导线 w 在 p 处断成两根独立的导线（p 在路径内部）。
 
-        manual=True 时表示用户在已选中的线上再次点击 → 生成“中断点”，
+        manual=True 时表示用户明确执行打断命令，生成“中断点”，
         两段都记录中断点百分比，线束图据此把电缆分段。
         """
         if w.scene() is not self or w.wire.get("locked"):
@@ -11679,11 +12412,22 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             idx = self._path_point_index(w, p)
         if idx is None or idx <= 0 or idx >= len(full):
             return False
-        if not _same_pt(full[idx], p):
-            full.insert(idx, QPointF(p))
-        if idx >= len(full) - 1:
-            return False
-        part1, part2 = full[:idx + 1], full[idx:]
+        inner_a = inner_b = None
+        if insertion:
+            left, right = insertion
+            part1, part2 = full[:idx], full[idx:]
+            if not _same_pt(part1[-1], left["pos"], 0.15):
+                part1.append(left["pos"])
+            if not _same_pt(part2[0], right["pos"], 0.15):
+                part2.insert(0, right["pos"])
+            inner_b = {"el": left["item"].element["uid"], "pin": left["key"]}
+            inner_a = {"el": right["item"].element["uid"], "pin": right["key"]}
+        else:
+            if not _same_pt(full[idx], p):
+                full.insert(idx, QPointF(p))
+            if idx >= len(full) - 1:
+                return False
+            part1, part2 = full[:idx + 1], full[idx:]
         if len(part1) < 2 or len(part2) < 2:
             return False
         pe_a = w._pin_end(w.wire.get("a"))
@@ -11768,6 +12512,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             if ref_b is not None and body:
                 body = body[:-1]
             data = dict(attrs)
+            data.pop("_geom", None)
             data["uid"] = uuid.uuid4().hex
             data["a"] = dict(ref_a) if isinstance(ref_a, dict) else None
             data["b"] = dict(ref_b) if isinstance(ref_b, dict) else None
@@ -11783,8 +12528,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     data["cross_ref_pos"] = list(xr_pos)
             return WireItem(data, scene_ref=self)
 
-        it1 = _make(part1, a_ref, None, p1_has_xr, marks1, offs1)
-        it2 = _make(part2, None, b_ref, not p1_has_xr, marks2, offs2)
+        it1 = _make(part1, a_ref, inner_b, p1_has_xr, marks1, offs1)
+        it2 = _make(part2, inner_a, b_ref, not p1_has_xr, marks2, offs2)
         # 持久连接标记只属于原线它自己那一侧的端头：另一侧是断口，
         # 若照抄过来会被当成“已接入”，断口端就不画悬空小叉、还会凭空多出连接点。
         for it, own_key in ((it1, "a"), (it2, "b")):
@@ -11833,7 +12578,15 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 it.wire["break_marks"] = [list(m) for m in marks]
         # 中断断开后各段不得继续共用原线号：原线号只留在“原来带线标”的那一段，
         # 其余段先清空，由主窗口弹出“分段重设线号”窗口让用户逐段填写。
-        if manual:
+        if insertion:
+            for segment in (it1, it2):
+                if not segment.wire.get("net_id"):
+                    segment.wire["net_id"] = uuid.uuid4().hex
+                marks = segment.wire.get("annot_marks")
+                if marks:
+                    segment.wire["annot_marks"] = [
+                        list(segment.nearest_on_path(QPointF(*m[:2])).toTuple()) for m in marks]
+        if manual or insertion:
             if old_des:
                 keep, drop = (it1, it2) if keep_first else (it2, it1)
                 if not str(keep.wire.get("wire_designation") or "").strip():
@@ -11858,6 +12611,29 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         self.removeItem(w)
         it1.refresh()
         it2.refresh()
+        if insertion and old_des:
+            network = self.inline_network(drop)
+            if keep not in network[0]:
+                # 本段没有主标注时，实际主标注可能在同侧续线或跨页线上。
+                if not all_marks:
+                    def has_label(record):
+                        return (record.get("wire_designation") == old_des
+                                and bool(record.get("annot_marks")))
+                    local, remote = network
+                    if (any(has_label(it.wire) for it in local)
+                            or any(has_label(row) for page, ids in remote.values()
+                                   for row in page["wires"] if row.get("uid") in ids)):
+                        keep, drop = drop, keep
+                        keep.wire["wire_designation"] = old_des
+                        keep.wire["net_id"], drop.wire["net_id"] = (
+                            drop.wire["net_id"], keep.wire["net_id"])
+                        for field in ("annot_width", "annot_color"):
+                            if field in drop.wire:
+                                keep.wire[field] = drop.wire[field]
+                        keep.refresh()
+                        network = self.inline_network(drop)
+                self.set_inline_number(drop, "", undo_state, network=network)
+                self.inline_wire_number_needed.emit(drop, old_des)
         if manual:
             if self._split_batch is not None:
                 self._split_batch.append(([it1, it2], old_des))
@@ -11968,7 +12744,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
 
     def wait_for_repeat_sample(self):
         self.clearSelection()
-        self._pending_split = None
         self._last_wire_click = None
         self.set_mode("repeat_connect_pick")
 
@@ -12627,6 +13402,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 painter.drawLine(p1, p2)
         # 并线连接点：同一位置有 ≥2 根导线端点 → 画实心连接点
         self._draw_junction_dots(painter)
+        if self._glue_choice:
+            self._draw_glue_choice(painter)
         if self.mode == "repeat_connect":
             if self._repeat_preview and self._repeat_preview[0]:
                 paths, valid = self._repeat_preview
@@ -13289,12 +14066,13 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 if hit is not None:
                     # 只有点中圆点并且圆心落在导线上，才询问是否直接接入。
                     item = hit["item"]
+                    detached = self._detached_contacts(item, hit["key"])
                     radius = item._pin_radius() if isinstance(item, DeviceItem) else item.pin_radius
                     contact = (self._wire_at(hit["pos"], 0.15)
                                if math.hypot(pos.x() - hit["pos"].x(),
                                              pos.y() - hit["pos"].y()) <= radius else None)
-                    if (contact is not None and len(contact._points) >= 2
-                            and not self._pin_connected(hit, contact)):
+                    if detached or (contact is not None and len(contact._points) >= 2
+                                    and not self._pin_connected(hit, contact)):
                         message = ("点位 “{key}” 与一根导线重叠但尚未连接，\n"
                                    "是否将该点位连接到这根导线上？"
                                    if isinstance(item, DeviceItem) and item.is_point else
@@ -13306,6 +14084,11 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                             QMessageBox.StandardButton.Yes
                             | QMessageBox.StandardButton.No,
                             QMessageBox.StandardButton.Yes)
+                        if detached:
+                            if ans == QMessageBox.StandardButton.Yes:
+                                self._restore_detached_contacts(item, detached)
+                            event.accept()
+                            return
                         if ans == QMessageBox.StandardButton.Yes:
                             self.connect_pin_to_wire(hit, contact)
                             self.update()
@@ -13351,17 +14134,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # 右键不拦截：交给 SchematicView 处理拖动平移图纸，不打断画线
         if mode == "place":
             if event.button() == Qt.MouseButton.LeftButton:
-                pos = event.scenePos()
-                snap = self._place_snap if self._place_snap is not None else QPointF(pos)
-                if self._place_snap is None:
-                    snap = QPointF(round(pos.x() / GRID) * GRID,
-                                   round(pos.y() / GRID) * GRID)
-                    if self._place_align_guide is not None:
-                        # 同高吸附：y 对齐到附近引脚中心
-                        snap.setY(self._place_align_guide[0])
-                    if self._place_align_guide_v is not None:
-                        # 同列吸附：x 对齐到附近引脚中心
-                        snap.setX(self._place_align_guide_v[0])
+                self._update_placement_snap(event.scenePos())
+                snap = self._place_snap if self._place_snap is not None else self._snap(event.scenePos())
                 self.place_device(self.pending_part, self.pending_device,
                                   QPointF(snap), pins_subset=self.pending_pins)
                 event.accept()
@@ -13391,16 +14165,8 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         # ---------- terminal_place 模式：点击图纸放置下一个端子点位 ----------
         if mode == "terminal_place":
             if event.button() == Qt.MouseButton.LeftButton:
-                pos = self._place_snap
-                if pos is None:
-                    # 没有导线吸附点 → 网格吸附；附近有同高/同列引脚则对齐到该位置
-                    pos = QPointF(round(event.scenePos().x() / GRID) * GRID,
-                                  round(event.scenePos().y() / GRID) * GRID)
-                    if self._place_align_guide is not None:
-                        pos.setY(self._place_align_guide[0])
-                    if self._place_align_guide_v is not None:
-                        pos.setX(self._place_align_guide_v[0])
-                self.terminal_point_requested.emit(QPointF(pos))
+                self._update_placement_snap(event.scenePos())
+                self.terminal_point_requested.emit(QPointF(self._place_snap))
                 event.accept()
                 return
             # 右键不拦截：交给 SchematicView 拖动平移图纸；命中已有图元也不影响
@@ -13457,7 +14223,22 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 return
             # 右键不拦截：交给 SchematicView 拖动平移图纸；点击空白不退出
 
-        # ---------- wire_glue 模式：依次点击两根同直线且有重叠的导线 → 粘合成一根 ----------
+        if mode == "wire_trim" and event.button() == Qt.MouseButton.LeftButton:
+            if not self.trim_wire_at(event.scenePos()):
+                self.trim_rejected.emit(i18n.tr("只能剪切与边界线相交的悬空侧，不能剪掉已有连接"))
+            event.accept()
+            return
+
+        if self._glue_choice and event.button() == Qt.MouseButton.LeftButton:
+            plan = self._glue_hit(event.scenePos())
+            if plan is not None:
+                uid1, uid2, _ = self._glue_choice
+                self.set_mode("select")
+                self.glue_target_chosen.emit(self.find_wire_item(uid1), self.find_wire_item(uid2), plan)
+            event.accept()
+            return
+
+        # 粘合模式下依次拾取两根线
         if mode == "wire_glue":
             if event.button() == Qt.MouseButton.LeftButton:
                 hit = self._wire_at(event.scenePos(), 10.0)
@@ -13550,7 +14331,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             hit = self.itemAt(pos, QTransform())
             if isinstance(hit, CrossBlockItem) and (hit.pin_at(pos, hit.pin_radius + 2)
                                                    or hit.pin_remark_table_at(hit.mapFromScene(pos))):
-                self._pending_split = None
                 self._last_wire_click = None
                 super().mousePressEvent(event)
                 return
@@ -13562,7 +14342,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                         and (hit in items or self._device_pin_at(pos) in owners)
                         and any(isinstance(owner, DeviceItem) and owner._point_move_wires()
                                 for owner in owners)):
-                    self._pending_split = None
                     self._last_wire_click = None
                     if all(isinstance(item, DeviceItem) and item.is_point for item in items):
                         lead = hit if hit in items else self._device_pin_at(pos)
@@ -13580,7 +14359,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                         or (isinstance(hit, CrossRefNoteItem)
                             and self.find_device_item(hit.owner_uid) in owners)
                         or any(_dist_to_polyline(w._points, pos) <= 6.0 for w in wires))):
-                    self._pending_split = None
                     self._last_wire_click = None
                     anchor = hit.pin_points()[0][1] if isinstance(hit, CrossBlockItem) else None
                     self._selection_drag = self._selection_move_snapshot(
@@ -13598,24 +14376,10 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                     wire.update()
                     event.accept()
                     return
-            # 再次点击已选中的导线 → 在该位置生成中断点（线束图据此分段）。
-            # 不能在这里立即打断：这次 press 也可能是“拖动已有导线”的起点，
-            # 立即打断会被误判成创建新图元。先记下待打断位置，只有 release 前
-            # 鼠标几乎没移动（真单击）才执行；拖动只移动该线/该段，不创建任何图元。
+            # 选择模式只记录重复接线的参考位置，打断必须显式调用工具。
             hit_wire = self._wire_at(pos, 8.0)
-            last = self._last_wire_click
-            self._pending_split = None
-            if (hit_wire is not None and last is not None
-                    and last[0] == hit_wire.wire.get("uid")
-                    and hit_wire.isSelected()
-                    and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-                    and abs(pos.x() - last[1]) < 40 and abs(pos.y() - last[2]) < 40):
-                self._last_wire_click = None
-                self._pending_split = hit_wire
-                self._pending_split_pos = QPointF(pos)
-            else:
-                self._last_wire_click = ((hit_wire.wire.get("uid"), pos.x(), pos.y())
-                                         if hit_wire is not None else None)
+            self._last_wire_click = ((hit_wire.wire.get("uid"), pos.x(), pos.y())
+                                     if hit_wire is not None else None)
             # 多选 WireItem 整体平移：已有 >=2 个 WireItem 被选中，鼠标在这些选中 WireItem 路径附近且没命中任何折点
             selected_wires = [it for it in self.selectedItems() if isinstance(it, WireItem)]
             # Ctrl 只负责多选，不启动整体平移
@@ -13640,7 +14404,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                                 blocked._lock_feedback(pos)
                             event.accept()
                             return
-                        self._pending_split = None
                         self._last_wire_click = None
                         self._selection_drag = self._selection_move_snapshot(pos, [], [], selected_wires)
                         self._selection_drag_blocked = self._selection_drag is None
@@ -13771,15 +14534,17 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._glue_choice:
+            hover = self._glue_hit(event.scenePos())
+            if hover != self._glue_hover:
+                self._glue_hover = hover
+                self.update()
+            event.accept()
+            return
         if (self.mode == "select" and self._mouse_snap_before is not None
                 and event.buttons() & Qt.MouseButton.LeftButton
                 and self._mouse_drag_markers is None):
             self._mouse_drag_markers = self._move_marker_conflicts()
-        # 待打断导线：一旦鼠标拖动超过阈值，取消打断（拖动只移动导线）
-        if self._pending_split is not None:
-            delta = event.scenePos() - self._pending_split_pos
-            if abs(delta.x()) > 4 or abs(delta.y()) > 4:
-                self._pending_split = None
         if self.mode == "repeat_connect":
             if not self._repeat_samples or any(w.scene() is not self for w in self._repeat_samples):
                 self.set_mode("select")
@@ -13808,47 +14573,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
             super().mouseMoveEvent(event)
             return
         if self.mode in ("place", "terminal_place"):
-            self._mouse_pos = event.scenePos()
-            single = self.pending_pins is not None and len(self.pending_pins) == 1
-            self._place_align_guide = None
-            self._place_align_guide_v = None
-            if self.mode == "terminal_place" or single:
-                # 双向对齐监测：同时查找同高（y）与同列（x）的附近引脚
-                other, other_x = self._placement_alignment(self._mouse_pos)
-                guide_y = other.y() if other is not None else None
-                guide_x = other_x.x() if other_x is not None else None
-                # 导线吸附：垂直段 → 高度对齐到同高引脚；水平段 → x 对齐到同列引脚
-                found = self._nearest_wire_point(self._mouse_pos, 12.0)
-                if found is not None:
-                    fp, fitem = found[0], found[1]
-                    orient = fitem.segment_orientation_at(fp)
-                    aligned = None
-                    if guide_y is not None and orient == "v":
-                        aligned = QPointF(fp.x(), guide_y)
-                    elif guide_x is not None and orient == "h":
-                        aligned = QPointF(guide_x, fp.y())
-                    if aligned is not None and fitem.segment_orientation_at(aligned, tol=0.01) == orient:
-                        snap = aligned
-                    else:
-                        # 与导线一致的网格：沿导线方向取整，垂直方向保持导线坐标
-                        snap = self._snap_wire_point(fitem, fp)
-                else:
-                    snap = self._snap(self._mouse_pos)
-                    if guide_x is not None:
-                        snap.setX(guide_x)
-                    if guide_y is not None:
-                        snap.setY(guide_y)
-                self._place_snap = snap
-                if other is not None and abs(snap.y() - guide_y) <= 0.01:
-                    # 虚线区间至少覆盖同高引脚、当前鼠标与最终吸附点
-                    xs = [self._mouse_pos.x(), other.x(), snap.x()]
-                    self._place_align_guide = (guide_y, min(xs), max(xs))
-                if other_x is not None and abs(snap.x() - guide_x) <= 0.01:
-                    # 竖向虚线区间至少覆盖同列引脚、当前鼠标与最终吸附点
-                    ys = [self._mouse_pos.y(), other_x.y(), snap.y()]
-                    self._place_align_guide_v = (guide_x, min(ys), max(ys))
-            else:
-                self._place_snap = None
+            self._update_placement_snap(event.scenePos())
             self.update()
             super().mouseMoveEvent(event)
             return
@@ -13938,12 +14663,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 for limit, (low, high) in zip(limits, bounds):
                     limit[0] = max(limit[0], low)
                     limit[1] = min(limit[1], high)
-            if self.frame_inner is not None:
-                top_left = item._clamp_to_frame(self.frame_inner.topLeft(), snap_to_grid=False) - original
-                bottom_right = item._clamp_to_frame(self.frame_inner.bottomRight(), snap_to_grid=False) - original
-                for limit, low, high in zip(limits, top_left.toTuple(), bottom_right.toTuple()):
-                    limit[0] = max(limit[0], min(0.0, low))
-                    limit[1] = min(limit[1], max(0.0, high))
             affected.update((row["uid"], row["data"]) for row in self._device_move_snapshot(uid))
         return (QPointF(start), lead.pin_points()[0][1], positions, limits, affected)
 
@@ -14405,14 +15124,12 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         if getattr(self, "_selection_drag_blocked", False):
             self._selection_drag_blocked = False
             self._selection_drag = None
-            self._pending_split = None
             event.accept()
             return
         if getattr(self, "_selection_drag", None) is not None:
             label = "移动图元" if self._selection_drag[1] else "移动导线"
             whole_network = self._selection_drag[3]
             self._selection_drag = None
-            self._pending_split = None
             self._edge_hint = None
             self.update()
             self._commit_move(before, i18n.tr(label), markers, whole_network=whole_network)
@@ -14428,14 +15145,6 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
         if self._edge_hint is not None:
             self._edge_hint = None
             self.update()
-        # 真正单击（未拖动）才在已选中导线上生成中断点；拖动不创建任何图元
-        pending, self._pending_split = self._pending_split, None
-        if pending is not None and self.mode == "select":
-            if pending.scene() is self and self._split_wire_at(
-                    pending, self._pending_split_pos, manual=True):
-                self.push_page_undo(before, i18n.tr("打断导线"))
-                event.accept()
-                return
         if self._shape_start is not None:
             # 矩形 / 椭圆拖拽结束：生成图形，保持当前工具模式便于连续绘制
             p1 = self._shape_start
@@ -14508,7 +15217,7 @@ class SchematicScene(QGraphicsScene, DrawingGraphics):
                 return
             if self.mode in ("place", "crossref", "crossblock", "find", "text",
                              "annotate", "branch_annot", "terminal_place", "arrow",
-                             "wire_break", "wire_glue"):
+                             "wire_break", "wire_glue", "wire_trim"):
                 self.set_mode("select")
                 event.accept()
                 return
@@ -14607,6 +15316,15 @@ class SchematicView(QGraphicsView):
         mode = getattr(scene, "mode", "select")
         if mode == "crossref":
             cur = _cross_ref_cursor()
+        elif mode == "wire_trim":
+            from .drawing_icons import mode_icon
+            pm = QPixmap(24, 24)
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            for color, width in (("#171717", 3.6), ("#ffffff", 1.6)):
+                mode_icon(mode, color, stroke_width=width).paint(painter, 0, 0, 24, 24)
+            painter.end()
+            cur = QCursor(pm, 13, 12)
         elif mode in ("annotate", "branch_annot"):
             cur = _annot_cursor()
         elif mode == "terminal_place":
@@ -14794,6 +15512,10 @@ class SchematicView(QGraphicsView):
             if scene.read_only:
                 return True
             menu = QMenu(self)
+            contacts = scene._landing_contacts(item, manual=True)
+            connect = menu.addAction(i18n.tr("连接到线束"), lambda: scene.connect_component_to_wire(item))
+            connect.setEnabled(bool(scene._detached_contacts(item)) or len(contacts) == 1
+                               or bool(scene._insertion_plan(contacts)))
             if item._variant in ("split", "multipage"):
                 uid = item.element.get("uid")
                 menu.addAction(i18n.tr("添加交叉引用"),

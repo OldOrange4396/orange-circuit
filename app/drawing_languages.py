@@ -122,7 +122,8 @@ class DrawingLanguages:
         old_translation = entries.get(old_source)
         return old_translation + old_suffix + model_suffix if old_translation else None
 
-    def export_xlsx(self, path, *, pages=None, page_cabinets=None, include_all=False):
+    def export_xlsx(self, path, *, pages=None, page_cabinets=None, include_all=False,
+                    report=None, run_bg=None):
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font
         from .i18n import tr
@@ -137,7 +138,9 @@ class DrawingLanguages:
         alignment = Alignment(vertical="top", wrap_text=True)
         count = 0
         used_titles = set()
-        for (category, page_id), (page_name, entries) in drawings.items():
+        for number, ((category, page_id), (page_name, entries)) in enumerate(drawings.items()):
+            if report:
+                report(10 + 70 * number // len(drawings), f"正在生成工作表 {number + 1}/{len(drawings)}…")
             cabinet = page_cabinets.get(page_id, "") if category == "schematic" else ""
             page_label = " / ".join(filter(None, (cabinet, page_name)))
             title = "-".join(filter(None, (CATEGORIES[category], cabinet, page_name)))
@@ -174,7 +177,12 @@ class DrawingLanguages:
                 cell.font = Font(bold=True)
                 sheet.column_dimensions[cell.column_letter].width = 60 if cell.column == 1 else 45
             sheet.auto_filter.ref = sheet.dimensions
-        book.save(path)
+        if report:
+            report(85, "正在保存 Excel…")
+        if run_bg:
+            run_bg(lambda: book.save(path))
+        else:
+            book.save(path)
         return count
 
     def import_xlsx(self, path):

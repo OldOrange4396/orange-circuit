@@ -12,8 +12,6 @@
     "data_dir": "data",              # SQLite 与迁移备份
     "db_path": "data/library.db"
     "upload_dir": "uploads"
-    "max_upload_mb": 120
-    "max_attachment_mb": 5            # 单个零部件附件上限；超限客户端预检 + 服务端 413
     "session_minutes": 720
     "https": {"enabled": true, "cert": "server.crt", "key": "server.key"}
     "smtp": {"host": "smtp.163.com", "port": 465, "ssl": true,
@@ -93,9 +91,6 @@ ADMIN_GALLERY_PATH = os.path.join(ROOT, "admin_gallery.html")
 MANUAL_INDEX_PATH = os.path.join(ROOT, "manual.html")   # /manual 使用说明静态单页
 LEGACY_USERS_PATH = os.path.join(ROOT, "users.json")
 LEGACY_LIBS_PATH = os.path.join(ROOT, "libraries.json")
-MAX_BYTES = 120 * 1024 * 1024          # 单文件上限 120MB
-MAX_GALLERY_BYTES = 60 * 1024 * 1024   # 在线图库单图 / 单包上限
-MIN_MODEL_UPLOAD_BYTES = 50 * 1024 * 1024
 # 后台上传的首页展示图：单张上限与允许的类型（SVG 一律拒绝）
 SITE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 SITE_IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -251,10 +246,9 @@ CONFIG_DEFAULTS = {
     "trust_proxy": True,
     # 新上传设备库的默认状态：pending 待审核 / approved 直接公开 / hidden 下架
     "upload_default_status": "pending",
-    # 在线图库：上传后的默认状态与单文件体积上限
+    # 在线图库：上传后的默认状态
     "gallery_upload_status": "pending",
     "gallery_dir": "gallery_uploads",
-    "max_gallery_mb": 60,
     "host": "0.0.0.0",
     "port": 8765,
     # 对外访问地址（如 https://orangecircuit.cloud）；留空则按请求 Host 推导
@@ -268,9 +262,6 @@ CONFIG_DEFAULTS = {
     "avatar_dir": "avatars",
     "images_dir": "images",
     "log_dir": "logs",
-    "max_upload_mb": 120,
-    # 单个零部件附件的体积上限；超过即在客户端预检拦下，服务端同样返回 413
-    "max_attachment_mb": 5,
     "session_minutes": 720,
     "https": {"enabled": True, "cert": "server.crt", "key": "server.key"},
     "smtp": {
@@ -1873,9 +1864,9 @@ def _resolve(value, default):
 
 def load_config():
     """读取 config.json；首次启动自动生成一份模板并提示如何填写。"""
-    global _CONFIG, MAX_BYTES, SESSION_MINUTES, PORT, HOST
+    global _CONFIG, SESSION_MINUTES, PORT, HOST
     global DATA_DIR, DB_PATH, UPLOAD_DIR, PREVIEW_DIR, AVATAR_DIR, IMAGES_DIR
-    global BACKUP_DIR, LOG_DIR, GALLERY_DIR, MAX_GALLERY_BYTES
+    global BACKUP_DIR, LOG_DIR, GALLERY_DIR
     cfg = dict(CONFIG_DEFAULTS)
     created = False
     try:
@@ -1912,14 +1903,6 @@ def load_config():
     BACKUP_DIR = _resolve((cfg.get("backup") or {}).get("dir"), "backups")
     LOG_DIR = _resolve(cfg.get("log_dir"), "logs")
     GALLERY_DIR = _resolve(cfg.get("gallery_dir"), "gallery_uploads")
-    try:
-        MAX_GALLERY_BYTES = max(1, int(cfg.get("max_gallery_mb") or 60)) * 1024 * 1024
-    except (TypeError, ValueError):
-        MAX_GALLERY_BYTES = 60 * 1024 * 1024
-    try:
-        MAX_BYTES = max(1, int(cfg.get("max_upload_mb") or 120)) * 1024 * 1024
-    except (TypeError, ValueError):
-        MAX_BYTES = 120 * 1024 * 1024
     try:
         SESSION_MINUTES = max(10, int(cfg.get("session_minutes") or 720))
     except (TypeError, ValueError):
@@ -3229,7 +3212,7 @@ def parse_device_db(data):
     """把整库原样上传的 .ocdb（SQLite）解析成与 .oclib 同构的 payload。
 
     只读 devices / connectors / pins / attachments，设备按 id 升序；
-    附件与插头图片转 base64，供预览/单件下载与附件上限校验使用。
+    附件与插头图片转 base64，供预览与单件下载使用。
     """
     tmp = None
     try:
@@ -3355,53 +3338,6 @@ def library_ext(filename):
     """存储文件名对应的下载扩展名（只允许 .oclib / .ocdb）。"""
     ext = os.path.splitext(str(filename or ""))[1].lower()
     return ext if ext in (".oclib", ".ocdb") else ".oclib"
-
-
-def attachment_limit_mb():
-    """单个零部件附件的上限（MB）；配置非法时回退 5MB。"""
-    try:
-        value = float(config().get("max_attachment_mb") or 5)
-    except (TypeError, ValueError):
-        value = 5.0
-    return value if value > 0 else 5.0
-
-
-def attachment_title(filename):
-    """附件的人话名称（与客户端一致）：布局图 / STP 网格 / 手绘轮廓 / 普通附件。"""
-    name = str(filename or "")
-    if name.startswith("__cabinet_layout__"):
-        return "柜内布局图"
-    if name.startswith("__stp_mesh__"):
-        return "STP 网格"
-    if name.startswith("__layout_geom__"):
-        return "手绘轮廓"
-    return "附件「%s」" % (name or "未命名附件")
-
-
-def check_attachment_limits(payload):
-    """服务端兜底校验：单个零部件附件超限时抛出人话 ValueError。"""
-    limit_mb = attachment_limit_mb()
-    limit_bytes = int(limit_mb * 1024 * 1024)
-    for dev in payload.get("devices") or []:
-        if not isinstance(dev, dict):
-            continue
-        dev_name = str(dev.get("name") or "").strip() or "未命名零部件"
-        for att in dev.get("attachments") or []:
-            if not isinstance(att, dict):
-                continue
-            b64 = str(att.get("data_b64") or "")
-            approx = len(b64) * 3 // 4
-            if approx <= limit_bytes:
-                continue
-            try:
-                size = len(base64.b64decode(b64))
-            except Exception:
-                size = approx
-            if size > limit_bytes:
-                raise ValueError(
-                    "零部件「%s」的%s %.1fMB，超过 %gMB 上限，请压缩或替换后再上传"
-                    % (dev_name, attachment_title(att.get("filename")),
-                       size / 1048576.0, limit_mb))
 
 
 def library_file(entry):
@@ -5117,8 +5053,6 @@ class Handler(BaseHTTPRequestHandler):
             # 客户端用来判断是否展示注册入口；无需登录
             self._json({"ok": True,
                         "register_open": bool(config().get("register_open", False)),
-                        "max_attachment_mb": attachment_limit_mb(),
-                        "max_gallery_mb": max(1, int(config().get("max_gallery_mb") or 60)),
                         "site_name": site_name(),
                         "site_name_en": site_name_en()})
             return
@@ -5744,18 +5678,27 @@ class Handler(BaseHTTPRequestHandler):
         self._error(HTTPStatus.NOT_FOUND, "未知地址")
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        # base64 编码后体积约为原文件的 1.34 倍，按比例放宽
-        limit = int(MAX_BYTES * 1.5) + 1024 * 1024
-        if urlsplit(self.path).path == "/api/gallery/upload":
-            # 预览图另有 3 MiB 上限，也会随文件做 Base64 编码。
-            model_payload = MIN_MODEL_UPLOAD_BYTES + 3 * 1024 * 1024
-            limit = max(limit, 4 * ((model_payload + 2) // 3) + 1024 * 1024)
-        if length <= 0 or length > limit:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        upload = urlsplit(self.path).path in ("/api/upload", "/api/gallery/upload")
+        if upload and not self._require_login(True):
+            self.close_connection = True
+            return None
+        # Only authenticated library/gallery uploads accept arbitrary file sizes.
+        if length <= 0 or (not upload and length > 181 * 1024 * 1024):
             self._error(HTTPStatus.BAD_REQUEST, "请求体为空或过大")
             return None
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            # Grow with bytes actually received, never preallocate a client-declared size.
+            body = bytearray()
+            while len(body) < length:
+                chunk = self.rfile.read(min(length - len(body), 1024 * 1024))
+                if not chunk:
+                    raise ValueError("请求体不完整")
+                body.extend(chunk)
+            payload = json.loads(body.decode("utf-8"))
         except Exception:
             self._error(HTTPStatus.BAD_REQUEST, "请求格式错误")
             return None
@@ -5820,9 +5763,10 @@ class Handler(BaseHTTPRequestHandler):
                 STORE.gallery_delete(item["id"])
                 self._json({"ok": True})
                 return
-            raw_b64 = str(payload.get("data_b64") or "")
+            raw_b64 = str(payload.pop("data_b64", "") or "")
             try:
                 raw = base64.b64decode(raw_b64.encode("ascii"), validate=False)
+                del raw_b64
             except Exception:
                 self._error(HTTPStatus.BAD_REQUEST, "文件内容格式错误")
                 return
@@ -5833,14 +5777,6 @@ class Handler(BaseHTTPRequestHandler):
             ext = gallery_ext_of(name)
             if ext not in GALLERY_FILE_EXTS and ext != ".zip":
                 self._error(HTTPStatus.BAD_REQUEST, "图库只支持上传 DXF、STP、图片或图库 ZIP。")
-                return
-            upload_limit = MAX_GALLERY_BYTES
-            if ext in (".stp", ".step", ".stl"):
-                upload_limit = max(upload_limit, MIN_MODEL_UPLOAD_BYTES)
-            if len(raw) > upload_limit:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                            "单个文件超过 %d MB 上限"
-                            % max(1, upload_limit // (1024 * 1024)))
                 return
             type_key = "pack" if ext == ".zip" else gallery_entry_type(name)
             source = str(payload.get("source") or "客户端上传")[:200]
@@ -6399,26 +6335,17 @@ class Handler(BaseHTTPRequestHandler):
                             "仅支持 %s 文件" % " / ".join(ALLOWED_EXT))
                 return
             try:
-                data = base64.b64decode(payload.get("data_b64") or "")
+                data = base64.b64decode(payload.pop("data_b64", "") or "")
             except Exception:
                 self._error(HTTPStatus.BAD_REQUEST, "文件内容解析失败")
                 return
             if not data:
                 self._error(HTTPStatus.BAD_REQUEST, "文件内容为空")
                 return
-            if len(data) > MAX_BYTES:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "文件超过 120MB")
-                return
             try:
                 parsed, parts = parse_library(data)
             except ValueError as exc:
                 self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-            try:
-                check_attachment_limits(parsed)
-            except ValueError as exc:
-                # 超限不落盘、不登记：客户端预检之外的服务端兜底
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
                 return
             note = clean_note(payload.get("note"))
             library_name = clean_library_name(payload.get("library_name"))

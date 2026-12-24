@@ -55,6 +55,12 @@ class BranchTree(QTreeWidget):
         super().__init__(parent)
         self.viewport().setObjectName("branchTreeViewport")
         self._sidebar_hover_row = QRect()
+        self.itemExpanded.connect(self._on_fractional_relayout)
+        self.itemCollapsed.connect(self._on_fractional_relayout)
+
+    def _on_fractional_relayout(self, *_):
+        if self._has_fractional_sidebar_scale():
+            self.viewport().update()
 
     def use_sidebar_style(self, *, compact_device_leaves=False):
         self.setProperty("sidebarTree", True)
@@ -63,8 +69,6 @@ class BranchTree(QTreeWidget):
             self.setItemDelegate(_DeviceLeafDelegate(self))
 
     def _has_fractional_sidebar_scale(self):
-        if not self.property("sidebarTree"):
-            return False
         ratio = self.viewport().devicePixelRatioF()
         return abs(ratio - round(ratio)) > 1e-6
 

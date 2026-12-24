@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 from . import i18n, theme
 from .layout_state import remember_header, remember_splitter
-from .import_progress import ImportProgress, run_import
+from .import_progress import ExportProgress, ImportProgress, run_import
 from .export_target import check_export_target, export_error_message
 from .gallery import (TYPE_DIRS, TYPE_LABELS, TYPE_ORDER, GalleryLibrary, gallery, is_protected_folder,
                       human_size, human_time, thumbnail_bytes, type_of_name)
@@ -505,6 +505,13 @@ class GalleryDialog(QDialog):
     def _double_click(self, item):
         if self.pick_mode:
             self._accept_pick()
+            return
+        entry = self._rows[item.row()]
+        if entry["type"] == "dxf":
+            from .manual_dxf import edit_drawing
+            if edit_drawing(self, path=entry["path"]):
+                self.refresh()
+                self._select_id(entry["id"])
 
     def _accept_pick(self):
         if not self.selected_items():
@@ -599,7 +606,9 @@ class GalleryDialog(QDialog):
             path += ".zip"
         try:
             check_export_target(path, replace=True)
-            n = self.lib.export_zip(path)
+            with ExportProgress(self, "导出图库 ZIP") as progress:
+                progress.stage(2, "正在扫描图库…")
+                n = progress.run_stage(lambda report: self.lib.export_zip(path, report=report))
         except Exception as exc:
             QMessageBox.warning(self, "导出图库", export_error_message(exc, path))
             return

@@ -13,7 +13,10 @@
 
 #define MyAppName "橘子电气"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #include "..\build\release_assets\version.iss"
+#endif
+#ifndef MyGallery
+  #define MyGallery "..\图库"
 #endif
 #define MyAppPublisher "老橘"
 #define MyAppURL "https://orangecircuit.cloud"
@@ -40,6 +43,8 @@
 AppId={{7C2E4B1A-3F5D-4A9B-9C61-2E8D7A5F4C10}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -57,6 +62,7 @@ UsePreviousAppDir=yes
 PrivilegesRequired=lowest
 CloseApplications=yes
 RestartApplications=no
+ChangesAssociations=yes
 
 ; 在线更新时由更新器以 /SILENT 调用，不需要用户重复点“下一步”
 AllowNoIcons=yes
@@ -88,15 +94,22 @@ Source: "..\app\assets\libredwg\*"; DestDir: "{app}\app\assets\libredwg"; Flags:
 Source: "..\release\安装说明.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\build\release_assets\默认设置.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\设备库网页\logo.png"; DestDir: "{app}\设备库网页"; Flags: ignoreversion
+; 官方模板随安装包更新，即使现有副本较新或是只读文件也覆盖。
+Source: "..\release\模板项目.ocdb"; DestDir: "{app}\模板项目"; Flags: ignoreversion overwritereadonly
 
 ; ----------------------------------------------------------------------------
 ; 2. 用户数据：升级时只在文件不存在时放入种子副本；卸载时随程序删除
 ;    - 发行版设备库随软件更新，首次启动时应用会合并到通用设备库
-;    - 图库：整个文件夹及其内容
+;    - 图库：排除各类型的自动导入目录和本地索引
 ; ----------------------------------------------------------------------------
-Source: "..\build\release_assets\通用设备库-发行版.ocdb"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\图库\*"; DestDir: "{app}\图库"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist; Excludes: ".gitkeep,图库信息.json"
-Source: "..\release\模板项目.ocdb"; DestDir: "{app}\模板项目"; Flags: onlyifdoesntexist skipifsourcedoesntexist
+Source: "..\build\release_assets\library\通用设备库-发行版.ocdb"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyGallery}\*"; DestDir: "{app}\图库"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist; Excludes: ".gitkeep,图库信息.json,软件导入,软件导入\*"
+
+; SQLite 的旧日志只属于前一个官方模板，不能与新模板一起打开。
+[InstallDelete]
+Type: files; Name: "{app}\模板项目\模板项目.ocdb-wal"
+Type: files; Name: "{app}\模板项目\模板项目.ocdb-shm"
+Type: files; Name: "{app}\模板项目\模板项目.ocdb-journal"
 
 ; ----------------------------------------------------------------------------
 ; 3. 数据目录：首装自动创建，升级保留原内容，卸载不删除
@@ -121,6 +134,14 @@ Type: files; Name: "{app}\通用设备库.ocdb"
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+; 关联 .ocdb 工程文件到橘子电气（当前用户 HKCU，无需管理员权限）
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\.ocdb"; ValueType: string; ValueName: ""; ValueData: "OrangeCircuit.Project"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\OrangeCircuit.Project"; ValueType: string; ValueName: ""; ValueData: "橘子电气工程文件"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\OrangeCircuit.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
+Root: HKCU; Subkey: "Software\Classes\OrangeCircuit.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 ; 静默更新（/SILENT）时不自动拉起程序，避免刚装完又占住文件
 [Run]

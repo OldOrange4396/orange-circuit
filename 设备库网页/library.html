@@ -1061,7 +1061,7 @@
             </svg>
           </div>
           <h2>把我的设备库拖到这里，或 <b>点击选择文件</b></h2>
-          <p>支持 <b>.oclib</b>，单个文件不超过 120MB；上传后自动列出里面的零部件，所有人都能单独下载</p>
+          <p>支持 <b>.oclib</b>；上传后自动列出里面的零部件，所有人都能单独下载</p>
           <div class="hint">在软件中「设备库 → 导出设备库…」生成 .oclib 文件后上传即可</div>
           <input type="file" id="fileInput" multiple accept=".oclib,.json">
         </div>
@@ -1274,7 +1274,6 @@
   const userAv   = document.getElementById('userAv');
   const userAvIni= document.getElementById('userAvIni');
   const userAvImg= document.getElementById('userAvImg');
-  const MAX_BYTES = 120 * 1024 * 1024;
   const ALLOW_EXT = ['.oclib','.json'];
   const AVATAR_MAX = 2 * 1024 * 1024;
   const AVATAR_EXT = ['.jpg','.jpeg','.png','.webp'];
@@ -1730,7 +1729,6 @@
 
   function upload(file){
     return new Promise(async (resolve, reject) => {
-      if (file.size > MAX_BYTES){ reject(new Error(`${file.name} 超过 120MB`)); return; }
       if (!ALLOW_EXT.includes(extOf(file.name))){
         reject(new Error(`${file.name} 类型不支持，仅支持 .oclib`)); return;
       }

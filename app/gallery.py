@@ -22,19 +22,21 @@ import threading
 import time
 import zipfile
 
+from .gallery_package import IMPORT_FOLDER, is_package_path
+
 from PySide6.QtCore import QBuffer, QByteArray, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QImage, QImageReader, QPainter, QPen,
                            QPixmap)
 
 GALLERY_DIR_NAME = "图库"
 META_NAME = "图库信息.json"
-IMPORT_FOLDER = "软件导入"
+MANUAL_FOLDER = "手动绘制"
 SCREENSHOT_FOLDER = "截取的图片"
 
 
 def is_protected_folder(category):
     return str(category).split("/")[-1].casefold() in {
-        IMPORT_FOLDER.casefold(), SCREENSHOT_FOLDER.casefold()}
+        MANUAL_FOLDER.casefold(), IMPORT_FOLDER.casefold(), SCREENSHOT_FOLDER.casefold()}
 
 
 MANIFEST_NAME = "manifest.json"
@@ -227,7 +229,7 @@ def _cache_path(item, w, h, *, dark=False):
     ).hexdigest()
     if type_of_name(item.get("path") or "") == "dxf":
         # 文字度量变更后使旧缩略图失效。
-        key += "-dxf-v5-" + ("dark" if dark else "light")
+        key += "-dxf-v6-" + ("dark" if dark else "light")
     return os.path.join(base, key + ".png")
 
 
@@ -493,6 +495,7 @@ class GalleryLibrary:
         os.makedirs(self.root, exist_ok=True)
         for name in TYPE_DIRS.values():
             os.makedirs(os.path.join(self.root, name, IMPORT_FOLDER), exist_ok=True)
+        os.makedirs(self._category_path("dxf", MANUAL_FOLDER), exist_ok=True)
         os.makedirs(self._category_path("image", SCREENSHOT_FOLDER), exist_ok=True)
 
     def _meta_path(self):
@@ -522,7 +525,7 @@ class GalleryLibrary:
             st = os.stat(path)
         except OSError:
             return ""
-        key = (path, st.st_size, int(st.st_mtime))
+        key = (path, st.st_size, st.st_mtime_ns)
         if key in self._hash_cache:
             return self._hash_cache[key]
         try:
@@ -558,7 +561,7 @@ class GalleryLibrary:
             size, mtime = 0, 0.0
         meta = self._meta.get(rel) or {}
         if meta and (int(meta.get("size") or -1) != size
-                     or abs(float(meta.get("mtime") or 0) - mtime) > 0.01):
+                     or float(meta.get("mtime") or 0) != mtime):
             # 文件被替换：旧哈希失效，来源保留
             meta = {"source": meta.get("source") or "", "created": meta.get("created")}
             self._meta[rel] = meta
@@ -734,14 +737,34 @@ class GalleryLibrary:
         return self.add_bytes(name, data, source="图片素材库 · 截图",
                               category=(SCREENSHOT_FOLDER,), software_import=False)
 
+    def existing_file(self, path):
+        root = os.path.normcase(os.path.realpath(self.root))
+        resolved = os.path.realpath(path)
+        if os.path.normcase(resolved).startswith(root + os.sep) and os.path.isfile(resolved):
+            with self._lock:
+                return self._item_from_path(resolved)
+
+    def save_manual(self, name, data):
+        with self._lock:
+            folder = self._category_path("dxf", MANUAL_FOLDER)
+            os.makedirs(folder, exist_ok=True)
+            stem = safe_name(name)[:110]
+            path = os.path.join(folder, self._unique_dest(folder, stem.removesuffix(".dxf") + ".dxf"))
+            with open(path, "xb") as stream:
+                stream.write(data)
+            return path
+
     def add_file(self, path, source="", move=False, category=()):
         """把外部文件复制（move=True 时移动）进图库；返回 (item, duplicate)。"""
         path = os.path.abspath(str(path or ""))
         if not os.path.isfile(path):
             raise OSError("文件不存在：%s" % path)
+        existing = self.existing_file(path)
+        if existing:
+            return existing, True
         item, duplicate = self.add_bytes(os.path.basename(path),
                                          _read_bytes(path), source=source, category=category)
-        if move and not duplicate:
+        if move and not duplicate and item["size"] == os.path.getsize(path):
             try:
                 os.remove(path)
             except OSError:
@@ -859,9 +882,13 @@ class GalleryLibrary:
         return True
 
     # ----- 打包分享 -----
-    def export_zip(self, zip_path, item_ids=None, with_thumbs=False):
+    def package_items(self):
+        """整库导出、上传和封面都不使用软件自动收集的文件。"""
+        return [item for item in self.scan() if is_package_path(item["rel"])]
+
+    def export_zip(self, zip_path, item_ids=None, with_thumbs=False, *, report=None):
         """导出图库 ZIP；with_thumbs=True 时附带 `_thumbs/` 预览图（分享用）。"""
-        items = self.scan()
+        items = self.package_items()
         if item_ids:
             wanted = {str(x).replace("\\", "/") for x in item_ids}
             items = [it for it in items if it["rel"] in wanted]
@@ -873,7 +900,9 @@ class GalleryLibrary:
             "items": [],
         }
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for it in items:
+            for index, it in enumerate(items):
+                if report:
+                    report(5 + 90 * index // len(items), f"正在打包图库 {index + 1}/{len(items)}…")
                 try:
                     raw = _read_bytes(it["path"])
                 except OSError:

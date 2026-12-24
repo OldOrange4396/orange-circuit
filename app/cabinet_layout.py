@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QGraphicsView)
 
 from .color_dialog import choose_color
+from .import_progress import ExportProgress
 from .export_target import check_export_target, export_error_message
 from .branch_tree import refresh_status_red
 from . import canvas_background, category_presentation, drawing_icons, i18n, theme, work_timer
@@ -146,6 +147,78 @@ def device_layout_dims(device):
             float((device or {}).get("layout_h") or 0))
 
 
+def _box_model(size):
+    from .step_io import pack_model
+    w, h, d = size
+    vertices = [(x, y, z) for z in (0, d) for x, y in ((0, 0), (w, 0), (w, h), (0, h))]
+    faces = []
+    for a, b, c, e in ((3,2,1,0), (4,5,6,7), (0,1,5,4),
+                       (1,2,6,5), (2,3,7,6), (3,0,4,7)):
+        faces.extend(((a,b,c), (a,c,e)))
+    mesh = dict(verts=vertices, faces=faces, size=size, w_install=0, layout_box=True)
+    from .gallery import _encode_png
+    from .layout_projection import mesh_layout_image
+    png = _encode_png(mesh_layout_image(mesh, w, h))
+    return size, [("__stp_mesh__box.json", pack_model(mesh, b"")[0]),
+                  ("__cabinet_layout____stp__box.png", png)]
+
+
+def _choose_layout_model(parent, dev):
+    from pathlib import Path
+    from .gallery_ui import pick_gallery_files
+    from .project_filenames import project_import_location
+    from .eplan_dialog import _step_layout
+
+    msg = QMessageBox(parent)
+    msg.setWindowTitle("创建三维模型")
+    msg.setText("「%s」没有三维模型，是否创建并同步到对应零部件？" % dev.get("name", ""))
+    if dev.get("id") and parent.db._is_global(parent.db.device_definition_edit_target(dev["id"])):
+        msg.setInformativeText("将同步到关联的通用库零部件，不覆盖已有三维模型。")
+    role = QMessageBox.ButtonRole.ActionRole
+    box = msg.addButton("输入长宽高", role)
+    external = msg.addButton("从外部导入", role)
+    gallery = msg.addButton("从图库导入", role)
+    skip = msg.addButton("暂不创建", QMessageBox.ButtonRole.RejectRole)
+    msg.setDefaultButton(skip)
+    msg.exec()
+    choice = msg.clickedButton()
+    if choice is box:
+        dlg = QDialog(parent)
+        dlg.setWindowTitle("创建长方体（毫米）")
+        form = QFormLayout(dlg)
+        fields = []
+        for label, value in zip(("长（水平）", "宽（竖直）", "高（安装深度）"),
+                                (*device_layout_dims(dev), dev.get("layout_d"))):
+            spin = QDoubleSpinBox()
+            spin.setRange(0.01, 100000)
+            spin.setValue(float(value or 10))
+            spin.setSuffix(" mm")
+            fields.append(spin)
+            form.addRow(label, spin)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() == QDialog.Accepted:
+            return _box_model(tuple(field.value() for field in fields))
+        return None
+    if choice is gallery:
+        paths = pick_gallery_files(parent, multi=False, types=("stp",), title="从图库导入三维模型")
+        path = paths[0] if paths else None
+    elif choice is external:
+        path, _ = QFileDialog.getOpenFileName(parent, "选择 STP 文件",
+                    project_import_location(parent.db), "STP/STEP (*.stp *.step)")
+    else:
+        return None
+    if path:
+        try:
+            file = Path(path)
+            return _step_layout(parent, file.name, file.read_bytes(), title="导入 STP")
+        except Exception as exc:
+            QMessageBox.warning(parent, "导入 STP", "无法导入三维模型：%s" % exc)
+    return None
+
+
 def _device_for_layout(db, device_id):
     device = db.get_device_full(device_id)
     if not device or all(value > 0 for value in device_layout_dims(device)):
@@ -163,14 +236,14 @@ def _device_for_layout(db, device_id):
     return device
 
 
-def placement_error(device, conf):
+def placement_error(device, conf, *, check_size=True):
     """拖入前的检查；返回空字符串表示允许放置。"""
     if not conf or not conf.get("has_panel"):
         return "该面没有安装板：请先在「板面设置」里勾选“该面有安装板”。"
     if float(conf.get("panel_w") or 0) <= 0 or float(conf.get("panel_h") or 0) <= 0:
         return "该面安装板尺寸未填写：请先填写柜内面板宽高。"
     # 端子排例外：单节宽度/高度可在拖入时手动输入，但仍必须来自设备或手动填写
-    if (device or {}).get("category") == "terminal":
+    if not check_size or (device or {}).get("category") == "terminal":
         return ""
     w, h = device_layout_dims(device)
     if w <= 0 or h <= 0:
@@ -919,7 +992,7 @@ class _DeviceTree(QTreeWidget):
     def startDrag(self, actions):
         item = self.currentItem()
         pid = item.data(0, Qt.ItemDataRole.UserRole) if item else None
-        if not isinstance(pid, int):
+        if not isinstance(pid, int) or pid <= 0 or not (item.flags() & Qt.ItemFlag.ItemIsDragEnabled):
             return
         from PySide6.QtCore import QMimeData
         mime = QMimeData()
@@ -929,13 +1002,30 @@ class _DeviceTree(QTreeWidget):
         drag.exec(Qt.DropAction.CopyAction)
 
 
+def _footprints_overlap(dx, dy, first, second, tolerance):
+    """安装板 Y 轴向上，画布旋转角按顺时针计算。"""
+    w, h, angle = first
+    ow, oh, other_angle = second
+    if min(w, h, ow, oh) <= 0:
+        return False
+    for axis in (angle, angle+90, other_angle, other_angle+90):
+        rad = math.radians(axis)
+        distance = abs(dx * math.cos(rad) - dy * math.sin(rad))
+        a, b = math.radians(angle-axis), math.radians(other_angle-axis)
+        extent = (abs(w*math.cos(a)) + abs(h*math.sin(a))
+                  + abs(ow*math.cos(b)) + abs(oh*math.sin(b))) / 2
+        if distance >= extent - tolerance:
+            return False
+    return True
+
+
 class LayoutCanvas(QGraphicsView):
     """按 mm 坐标工作的画布；缩放只改变显示变换，不参与任何计算。"""
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
         self.window_ref = window
-        self.default_text_style = default_name_style("layout")
+        self.default_text_style = default_name_style("layout", db=getattr(window, "db", None))
         self.scene_ref = QGraphicsScene(self)
         self.setScene(self.scene_ref)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -964,7 +1054,7 @@ class LayoutCanvas(QGraphicsView):
         self._pan_moved = False
         # C7：标注模式（与自定义孔位绘制的标注同一套几何）
         self.dim_mode = False
-        self.dimension_size = default_dimension_size()
+        self.dimension_size = default_dimension_size(db=getattr(window, "db", None))
         self.dim_kind = "linear"
         self.dims = []
         self._anno_a = None
@@ -978,7 +1068,7 @@ class LayoutCanvas(QGraphicsView):
 
     # ----- 板面 -----
     def refresh_dimension_style(self):
-        self.dimension_size = default_dimension_size()
+        self.dimension_size = default_dimension_size(db=getattr(self.window_ref, "db", None))
         self.viewport().update()
 
     def set_board(self, w, h):
@@ -1301,7 +1391,7 @@ class LayoutCanvas(QGraphicsView):
         if not self.snap_on:
             return x, y, lines
         ignored = set(ignore_items or ())
-        others = [it for it in self.items if it is not item and it not in ignored]
+        others = [it for it in self.items if it is not item and it not in ignored and not it.ghost_face]
         x_anchors = [(x, "left"), (x + bw / 2.0, "center"), (x + bw, "right")]
         y_anchors = [(y, "bottom"), (y + bh / 2.0, "center"), (y + bh, "top")]
         x_targets = [0.0, self.board_w / 2.0, self.board_w]
@@ -1466,11 +1556,11 @@ class LayoutCanvas(QGraphicsView):
         self._clear_align_lines()
         self._group_drag = None
 
-    def overlap_hit(self, x, y, bw, bh, exclude=None, exclude_items=()):
+    def overlap_hit(self, x, y, bw, bh, exclude=None, exclude_items=(), footprint=None):
         """A2：落位碰撞检测；导轨 / 线槽 / 固定端子 / 文字备注允许互相叠放。"""
         ignored = set(exclude_items or ())
         for it in self.items:
-            if it is exclude or it in ignored:
+            if it.ghost_face or it is exclude or it in ignored:
                 continue
             if it.kind in ("rail35", "duct", "note", "fixterm"):
                 # A3：固定端子允许与其它元件重叠，不参与碰撞检测
@@ -1481,7 +1571,13 @@ class LayoutCanvas(QGraphicsView):
             tol = 0.2
             if (x < ox + obw - tol and ox < x + bw - tol
                     and y < oy + obh - tol and oy < y + bh - tol):
-                return it
+                # 包围盒相交只作初筛，旋转矩形还要沿两者的局部轴检查。
+                shape = ((*exclude.unrotated_box(), exclude.total_rotation()) if exclude
+                         else footprint or (bw, bh, 0))
+                other = (*it.unrotated_box(), it.total_rotation())
+                if _footprints_overlap(x + bw/2 - ox - obw/2, y + bh/2 - oy - obh/2,
+                                       shape, other, tol):
+                    return it
         return None
 
     def commit_item(self, item, warn=False):
@@ -1519,6 +1615,12 @@ class LayoutCanvas(QGraphicsView):
     def item_menu(self, item, screen_pos):
         menu = QMenu(self)
         act_prop = menu.addAction("属性…")
+        db = self.window_ref.db
+        did = item.rec.get("device_id")
+        sync = None
+        if (did and db.device_attachment_id(did, "__stp_mesh__")
+                and db.layout_model_target(did)):
+            sync = menu.addAction(i18n.tr("同步三维到通用库零部件"))
         act_rename = menu.addAction("改名…")
         act_rot = menu.addAction("旋转角度…")
         act_lock = menu.addAction("解锁位置" if item.rec.get("locked")
@@ -1534,7 +1636,13 @@ class LayoutCanvas(QGraphicsView):
         chosen = menu.exec(screen_pos)
         if chosen is None:
             return
-        if chosen is act_prop:
+        if chosen is sync:
+            with db.conn:
+                updated = db.sync_layout_model(did)
+            if updated:
+                self.window_ref.layout_model_changed.emit(did)
+                self.window_ref.show_status("已同步三维到关联的通用库零部件")
+        elif chosen is act_prop:
             self.window_ref.edit_item(item)
         elif chosen is act_rename:
             self.window_ref.rename_item(item)
@@ -1695,6 +1803,9 @@ class LayoutCanvas(QGraphicsView):
         try:
             part_id = int(bytes(event.mimeData().data(PART_MIME)).decode())
         except (ValueError, TypeError):
+            return
+        if part_id <= 0:
+            event.ignore()
             return
         event.acceptProposedAction()
         self.window_ref.drop_part(part_id, pos)
@@ -2058,7 +2169,7 @@ def part_layout_suffix(db, part):
     """柜内零部件在树上的尺寸提示；返回 (后缀, 是否可拖入)。"""
     if part.get("category") == "cabinet_connector":
         model = str(part.get("device_name") or "").strip()
-        return ("  (%s)" % model if model else ""), True
+        return ("  (%s)" % model if model else ""), False
     device_id = part.get("device_id")
     dev = _device_for_layout(db, device_id) if device_id else None
     if dev is None:
@@ -2129,7 +2240,9 @@ def _fill_part_tree(tree, db, parts, placed_ids=None):
             it.setToolTip(0, "拖入柜内安装板放置")
         else:
             it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
-            it.setToolTip(0, "该零部件未关联设备型号，无法取得布局图与宽高")
+            it.setToolTip(0, i18n.tr("柜子插头仅供查看，不能拖入布局图")
+                          if part.get("category") == "cabinet_connector" else
+                          i18n.tr("该零部件未关联设备型号，无法取得布局图与宽高"))
         return it
 
     for _key, label, rows in part_category_groups(parts):
@@ -2223,6 +2336,7 @@ class CabinetLayoutWindow(QWidget):
     """柜内布局独立窗口。"""
 
     settings_requested = Signal()
+    layout_model_changed = Signal(int)
 
     def __init__(self, db, cabinet_id=None, parent=None):
         super().__init__(parent)
@@ -2543,6 +2657,7 @@ class CabinetLayoutWindow(QWidget):
     def refresh_devices(self, *, graphics_changed=False):
         """只列当前柜子的柜内零部件（不混入设备库普通元件）。"""
         if graphics_changed:
+            getattr(self.db, "_mesh_cache", {}).clear()
             self._pm_cache.clear()
             self._pm_revision += 1
         cid = self.current_cabinet_id
@@ -2676,7 +2791,7 @@ class CabinetLayoutWindow(QWidget):
         self.preview.set_scene(build_scene(
             self.db, self.store, self.current_cabinet_id,
             show_dims=False, show_hole_text=False, show_labels=False,
-            hole_preview_tolerance=0.15, layout_preview=True))
+            hole_preview_tolerance=0.15, mesh_decimation=600))
         conf = self.store.face_config(self.current_cabinet_id,
                                       self.current_face) or {}
         has_panel = (bool(conf.get("has_panel"))
@@ -2786,19 +2901,20 @@ class CabinetLayoutWindow(QWidget):
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
         try:
-            pages = self.export_pdf_to(path, faces=faces)
+            with ExportProgress(self, "导出柜内布局 PDF") as progress:
+                pages = self.export_pdf_to(path, faces=faces, progress=progress)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "导出柜内布局 PDF", export_error_message(exc, path))
             return
         self.show_status("已导出 %d 页柜内布局 PDF：%s" % (pages, path))
 
-    def export_pdf_to(self, path, *, all_faces=False, faces=None):
+    def export_pdf_to(self, path, *, all_faces=False, faces=None, progress=None):
         cab, faces = self._export_faces(all_faces, faces)
         if not faces:
             return 0
         check_export_target(path)
         writer = QPdfWriter(str(path))
-        self._render_export_strip(writer, cab, faces)
+        self._render_export_strip(writer, cab, faces, progress=progress)
         return 1
 
     def _export_canvas(self, cab, face, w_px, h_px):
@@ -2860,7 +2976,7 @@ class CabinetLayoutWindow(QWidget):
         view.drawForeground(painter, QRectF(0, 0, bw, bh))
         painter.restore()
 
-    def _render_export_strip(self, writer, cab, faces, *, dxf=False):
+    def _render_export_strip(self, writer, cab, faces, *, dxf=False, progress=None):
         """One sheet, top-aligned faces, all at the original board scale."""
         from .layout_projection import LAYOUT_VECTOR_TAG
 
@@ -2901,7 +3017,10 @@ class CabinetLayoutWindow(QWidget):
                           (ink.red(), ink.green(), ink.blue())))
 
         try:
-            for face, x0, bw, bh in panels:
+            for index, (face, x0, bw, bh) in enumerate(panels):
+                if progress:
+                    progress.stage(5 + (60 if dxf else 90) * index // len(panels),
+                                   f"正在绘制布局图 {index + 1}/{len(panels)}…")
                 vw, vh = bw * scale, bh * scale
                 view, _, _ = self._export_canvas(cab, face, round(vw), round(vh))
                 view.dxf_text_sink = write_text
@@ -2951,7 +3070,8 @@ class CabinetLayoutWindow(QWidget):
         if not path.lower().endswith(".dxf"):
             path += ".dxf"
         try:
-            images = self.export_dxf_to(path, faces=faces)
+            with ExportProgress(self, "导出柜内布局 DXF") as progress:
+                images = self.export_dxf_to(path, faces=faces, progress=progress)
         except (OSError, RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, i18n.tr("导出 DXF"), export_error_message(exc, path))
             return
@@ -2960,7 +3080,7 @@ class CabinetLayoutWindow(QWidget):
                 self, i18n.tr("导出 DXF"),
                 i18n.tr("移动 DXF 时请同时移动同名的图片文件夹。"))
 
-    def export_dxf_to(self, path, *, faces=None, all_faces=False):
+    def export_dxf_to(self, path, *, faces=None, all_faces=False, progress=None):
         from .cabinet_dxf import write_layout_dxf
 
         cab, faces = self._export_faces(all_faces, faces)
@@ -2970,8 +3090,17 @@ class CabinetLayoutWindow(QWidget):
         buffer = QBuffer()
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
         writer = QPdfWriter(buffer)
-        height, boards, footprints, texts = self._render_export_strip(writer, cab, faces, dxf=True)
-        return write_layout_dxf(path, bytes(buffer.data()), height, boards, footprints, texts)
+        height, boards, footprints, texts = self._render_export_strip(
+            writer, cab, faces, dxf=True, progress=progress)
+        pdf = bytes(buffer.data())
+
+        def write():
+            return write_layout_dxf(path, pdf, height, boards, footprints, texts)
+
+        if progress:
+            progress.stage(70, "正在写入布局 DXF 与图片…")
+            return progress.write(write)
+        return write()
 
     def _place_preview(self):
         box = getattr(self, "preview_box", None)
@@ -3019,7 +3148,9 @@ class CabinetLayoutWindow(QWidget):
                 continue
             device = self.db.get_device_full(device_id) or {}
             mesh_id = self.db.device_attachment_id(device_id, STP_MESH_PREFIX)
-            _, mesh = self.db.get_attachment(mesh_id) if mesh_id is not None else (None, None)
+            mesh_name, mesh = self.db.get_attachment(mesh_id) if mesh_id is not None else (None, None)
+            if mesh_name == "__stp_mesh__box.json":
+                mesh = None
             _, preview = self.db.get_attachment(aid)
             models[device_id] = (mesh, preview, float(device.get("layout_w") or 0),
                                  float(device.get("layout_h") or 0))
@@ -3050,8 +3181,8 @@ class CabinetLayoutWindow(QWidget):
     # ----- 放置 -----
     def drop_part(self, part_id, scene_pos):
         """柜内零部件拖入：解析所属设备后放置。"""
-        if part_id < 0:
-            return self._drop_cabinet_connector(part_id, scene_pos)
+        if part_id <= 0:
+            return None
         part = self.db.get_project_part(part_id)
         if part is None:
             self.show_status("零部件不存在，可能已被删除。", warn=True)
@@ -3067,64 +3198,13 @@ class CabinetLayoutWindow(QWidget):
                                 default_qty=max(1, int(part.get("quantity") or 1)),
                                 part_id=part_id)
 
-    def _drop_cabinet_connector(self, part_id, scene_pos):
-        cid = self.current_cabinet_id
-        part = next((part for part in self.db.list_cabinet_drawing_parts(cid)
-                     if part["id"] == part_id), None)
-        if part is None:
-            return None
-        for rec in self.store.layout_items_all(cid):
-            if rec.get("part_id") == part_id:
-                self.jump_to_item(rec.get("face"), rec["id"])
-                return None
-        if any(hole.get("part_id") == part_id for hole in self.store.all_holes(cid)):
-            self.show_status(i18n.tr("该插头已关联开孔图中的孔位。"), warn=True)
-            return None
-        if self.canvas.board_w <= 0 or self.canvas.board_h <= 0:
-            self.show_status(i18n.tr("当前面没有安装板，无法放置。"), warn=True)
-            return None
-        dialog = QDialog(self)
-        dialog.setWindowTitle(i18n.tr("柜子插头布局尺寸"))
-        form = QFormLayout(dialog)
-        form.addRow(QLabel(part["name"]))
-        sizes = []
-        for label, limit, empty in (
-                ("宽度", self.canvas.board_w, "请输入尺寸"),
-                ("高度", self.canvas.board_h, "请输入尺寸"),
-                ("深度", 5000, "仅绘制轮廓")):
-            spin = QDoubleSpinBox(dialog)
-            spin.setRange(0, limit)
-            spin.setSpecialValueText(i18n.tr(empty))
-            spin.setSuffix(" mm")
-            form.addRow(i18n.tr(label), spin)
-            sizes.append(spin)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
-                                   QDialogButtonBox.StandardButton.Cancel)
-        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(False)
-        for spin in sizes[:2]:
-            spin.valueChanged.connect(lambda: ok.setEnabled(all(s.value() > 0 for s in sizes[:2])))
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return None
-        width, height, depth = (spin.value() for spin in sizes)
-        outline = [[0, 0], [width, 0], [width, height], [0, height]]
-        item = self._create_shape("draw", part["name"], width, height,
-                                  x=scene_pos.x(), y=self.canvas.board_h - scene_pos.y() - height,
-                                  points=outline, length=depth, part_id=part_id)
-        if item is not None:
-            QTimer.singleShot(0, self.refresh_devices)
-        return item
-
     def drop_device(self, device_id, scene_pos, label=None, default_qty=1,
                     part_id=0):
         dev = _device_for_layout(self.db, device_id)
         if dev is None:
             return None
         conf = self._face_conf()
-        err = placement_error(dev, conf)
+        err = placement_error(dev, conf, check_size=False)
         if err:
             QMessageBox.warning(self, "柜内布局", err)
             self.show_status(err, warn=True)
@@ -3147,6 +3227,18 @@ class CabinetLayoutWindow(QWidget):
                 self.show_status(msg, warn=True)
                 self.jump_to_item(rec.get("face"), rec.get("id"))
                 return None
+        from .cabinet_3d import _stp_mesh
+        model = None
+        if _stp_mesh(self.db, device_id, max_faces=600) is None and not (
+                float(dev.get("layout_d") or 0) > 0 and min(device_layout_dims(dev)) > 0):
+            model = _choose_layout_model(self, dev)
+            if model:
+                w, h, depth = model[0]
+                dev = dict(dev, layout_w=w, layout_h=h, layout_d=depth)
+        err = placement_error(dev, conf)
+        if err:
+            QMessageBox.warning(self, "柜内布局", err)
+            return None
         pm = device_layout_pixmap(self.db, device_id, self._pm_cache)
         is_term = dev.get("category") == "terminal"
         quantity, single_w, single_h = 1, 0.0, 0.0
@@ -3162,15 +3254,15 @@ class CabinetLayoutWindow(QWidget):
         text = label or dev.get("name") or ""
         w, h = device_layout_dims(dev)
         if is_term:
-            bw, bh = terminal_total_width(quantity, single_w), single_h
-            uw, uh = bw, bh
+            uw, uh = terminal_total_width(quantity, single_w), single_h
         else:
-            bw, bh = rotated_size(w, h, 0)
             uw, uh = w, h
+        rotation = float(dev.get("layout_rot") or 0)
+        bw, bh = rotated_size(uw, uh, rotation)
         x = scene_pos.x()
         y = self.canvas.board_h - scene_pos.y() - bh
         nx, ny, clamped = self.canvas._clamp(x, y, bw, bh)
-        hit = self.canvas.overlap_hit(nx, ny, bw, bh)
+        hit = self.canvas.overlap_hit(nx, ny, bw, bh, footprint=(uw, uh, rotation))
         if hit is not None:
             msg = ("与「%s」重叠：零部件之间不允许重叠，请换一个位置。"
                    % (hit.rec.get("label") or "零部件"))
@@ -3182,8 +3274,14 @@ class CabinetLayoutWindow(QWidget):
             nx, ny, rotation=0, quantity=quantity,
             single_w=single_w if is_term else w,
             single_h=single_h if is_term else h,
-            label=text, part_id=part_id)
+            label=text, part_id=part_id, model=model)
         rec = self.store.layout_item(self.current_cabinet_id, item_id)
+        if model:
+            self._pm_cache.clear()
+            self._pm_revision += 1
+            dev = _device_for_layout(self.db, rec["device_id"])
+            pm = device_layout_pixmap(self.db, rec["device_id"], self._pm_cache)
+            self.layout_model_changed.emit(rec["device_id"])
         item = self.canvas.add_item(rec, dev, pm)
         # A6：新放置的对象单独选中，不叠加原有选择
         self.canvas.scene_ref.clearSelection()
@@ -3715,7 +3813,7 @@ class CabinetLayoutWindow(QWidget):
 
     # ----- 编辑 -----
     def refresh_name_styles(self):
-        self.canvas.default_text_style = default_name_style("layout")
+        self.canvas.default_text_style = default_name_style("layout", db=self.db)
         for item in self.canvas.items:
             item.refresh_from_record()
 

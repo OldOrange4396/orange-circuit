@@ -22,6 +22,8 @@ def stp_layout_image(db, device_id):
     if aid is None:
         return None
     _name, blob = db.get_attachment(aid)
+    if _name == "__stp_mesh__box.json" and db.device_attachment_id(device_id, "__cabinet_layout__"):
+        return None
     dev = db.get_device_full(device_id) or {}
     width, height = float(dev.get("layout_w") or 0), float(dev.get("layout_h") or 0)
     preview_id = db.device_attachment_id(device_id, "__cabinet_layout__")

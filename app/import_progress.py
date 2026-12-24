@@ -136,6 +136,23 @@ class ImportProgress(QDialog):
         self._update_progress(value, message)
         QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
+    def run_stage(self, operation, *, report=True):
+        """在后台线程执行耗时阶段（不重置当前进度条数值），保持界面响应。"""
+        if report:
+            self.bar.setRange(0, 100)
+        worker = _ImportWorker(operation, report)
+        loop = QEventLoop()
+        worker.progressed.connect(self._update_progress)
+        worker.finished.connect(loop.quit)
+        if not self.isVisible():
+            self.show()
+        worker.start()
+        loop.exec()
+        worker.wait()
+        if worker.error is not None:
+            raise worker.error
+        return worker.result
+
     def run(self, message, operation, *, report=False):
         self.message.setText(i18n.tr(message))
         self.bar.setRange(0, 100 if report else 0)
@@ -156,3 +173,26 @@ class ImportProgress(QDialog):
 def run_import(parent, title, message, operation, *, report=False):
     with ImportProgress(parent, title) as progress:
         return progress.run(message, operation, report=report)
+
+
+class ExportProgress(ImportProgress):
+    """One modal progress bar per export, including multi-file exports."""
+
+    def __enter__(self):
+        self.show()
+        self.stage(0, "正在准备导出…")
+        return self
+
+    def stage(self, value, message):
+        self.report_gui_stage(value, i18n.tr(message))
+
+    def write(self, operation):
+        """Only pass file work that needs no widgets or database connection."""
+        return self.run_stage(operation, report=False)
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is None:
+                self.stage(100, "导出完成")
+        finally:
+            super().__exit__(exc_type, exc, traceback)

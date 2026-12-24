@@ -71,8 +71,12 @@ class CabinetDepthBuffer:
         if self.faces is not None:
             self.faces[top:bottom, left:right][visible] = face
 
-    def fill_face_triangles(self, triangles, face_ids):
+    def fill_face_triangles(self, triangles, face_ids, *, hardware=False):
         """Rasterize tessellated faces and store their visible face IDs."""
+        if hardware and self.faces is not None and len(triangles) >= 512:
+            from .cabinet_gpu import rasterize
+            if rasterize(self, triangles, face_ids):
+                return
         xy = triangles[:, :, :2]
         low = np.maximum(0, np.floor(xy.min(axis=1))).astype(int)
         high = np.minimum((self.width, self.height), np.ceil(xy.max(axis=1))).astype(int)
@@ -99,6 +103,28 @@ class CabinetDepthBuffer:
             np.minimum.at(depth_buffer, pixels, depth)
             visible = depth == depth_buffer[pixels]
             owners[pixels[visible]] = face_ids[ids[visible]]
+
+    def stroke_mesh_contours(self, owners, normals, scale):
+        """Ink only visible silhouettes, part boundaries and sharp creases."""
+        # Compare neighbouring visible faces. Never draw the diagonal between
+        # coplanar triangles or an edge hidden behind a closer cabinet panel.
+        for axis in (0, 1):
+            ids = self.faces.swapaxes(0, axis)
+            depth = self.depth.swapaxes(0, axis)
+            pixels = self.pixels.swapaxes(0, axis)
+            y, x = np.nonzero(ids[:-1] != ids[1:])
+            a, b = ids[y, x], ids[y + 1, x]
+            za, zb = depth[y, x], depth[y + 1, x]
+            near = za <= zb
+            visible = np.where(near, a, b) >= 0
+            outline = visible & ((a < 0) | (b < 0) | (owners[a] != owners[b]))
+            row = y + (~near)
+            pixels[row[outline], x[outline]] = (12, 14, 16)
+            inner = np.flatnonzero(visible & ~outline)
+            dot = np.einsum("ij,ij->i", normals[a[inner]], normals[b[inner]])
+            crease = inner[(np.abs(dot) < 0.60) |
+                           (np.abs(za[inner] - zb[inner]) * scale > 4.0)]
+            pixels[row[crease], x[crease]] = (58, 65, 70)
 
     def stroke_face_edges(self, segments, color, tolerance):
         """Draw visible outline samples in batches, keeping depth tests per pixel."""

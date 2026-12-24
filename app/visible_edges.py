@@ -53,7 +53,7 @@ def _borders_projection(start, end, origin, step, owner):
 def mesh_visible_edges(mesh, resolution=1000):
     import numpy as np
     vertices = np.array(mesh["verts"], dtype=float, copy=True)
-    direction = installation_view_sign(mesh, vertices)
+    direction = mesh.get("preview_direction") or installation_view_sign(mesh, vertices)
     # 局部 W 可能朝向安装板，不能固定从 W 最大的一侧看。
     # 切到相反观察侧时，同时换算画面左右方向，底面仍保持朝下。
     vertices[:, 0] *= direction

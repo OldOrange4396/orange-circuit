@@ -617,9 +617,12 @@ class ComponentFindDialog(QDialog):
             matched_child = False
             for c in (part.get("connectors") or []):
                 cid = c.get("id")
-                ctext = str(c.get("model") or cid)
+                plug_no = str(c.get("plug_no") or "").strip()
+                model = str(c.get("model") or "").strip()
+                ctext = plug_no or model or str(cid)
                 c_occs = self._conn_occs(pid, cid)
-                c_hit = part_hit or (kw and kw in ctext.lower())
+                c_hit = part_hit or bool(kw and any(
+                    kw in value.lower() for value in (ctext, model, str(c.get("model_wire") or ""))))
                 conn = QTreeWidgetItem(
                     [i18n.trf("插头: {text}", text=ctext),
                      (self._occ_page_text(c_occs[0]) if c_occs else

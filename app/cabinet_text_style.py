@@ -15,6 +15,22 @@ DIMENSION_SIZE_DEFAULT = 8.0
 DIMENSION_SIZE_KEY = "cabinet_text/dimension_size"
 DIMENSION_SNAP_SIZE_KEY = "ui/hole_dim_snap_size"
 DIMENSION_SNAP_SIZE_RANGE = (4, 30)
+DEFAULT_FONT = "Microsoft YaHei"
+DEFAULT_NAME_SIZE = 7.0
+DEFAULT_NAME_COLOR = "#00796b"
+NAME_STYLE_KINDS = ("hole", "layout")
+
+
+def _project_setting(db, key):
+    if db is None:
+        return None
+    getter = getattr(db, "get_setting", None)
+    if getter is None:
+        return None
+    try:
+        return getter(key)
+    except Exception:
+        return None
 
 
 def dimension_snap_size():
@@ -22,7 +38,15 @@ def dimension_snap_size():
     return max(DIMENSION_SNAP_SIZE_RANGE[0], min(DIMENSION_SNAP_SIZE_RANGE[1], size))
 
 
-def default_dimension_size():
+def default_dimension_size(db=None):
+    raw = _project_setting(db, DIMENSION_SIZE_KEY)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            size = float(raw)
+            if 5 <= size <= 96:
+                return size
+        except (TypeError, ValueError):
+            pass
     try:
         size = QSettings().value(DIMENSION_SIZE_KEY, DIMENSION_SIZE_DEFAULT, type=float)
     except (TypeError, ValueError):
@@ -30,21 +54,72 @@ def default_dimension_size():
     return size if 5 <= size <= 96 else DIMENSION_SIZE_DEFAULT
 
 
-def default_name_style(kind, *, linked=False):
+def save_default_dimension_size(size, db=None):
+    val = float(size)
+    QSettings().setValue(DIMENSION_SIZE_KEY, val)
+    if db is not None and hasattr(db, "set_setting"):
+        db.set_setting(DIMENSION_SIZE_KEY, f"{val:g}")
+
+
+def default_name_style(kind, *, linked=False, db=None):
     settings = QSettings()
     prefix = f"cabinet_text/{kind}/"
-    return {
-        "font": settings.value(prefix + "font", "Microsoft YaHei", type=str),
-        "size": settings.value(prefix + "size", 14.0 if kind == "hole" else 7.0, type=float),
-        "color": settings.value(
-            prefix + "color", "#c62828" if linked else "#00796b", type=str),
-    }
+
+    font = _project_setting(db, prefix + "font")
+    if not font or not str(font).strip():
+        font = settings.value(prefix + "font", DEFAULT_FONT, type=str) or DEFAULT_FONT
+    else:
+        font = str(font)
+
+    size = None
+    raw_size = _project_setting(db, prefix + "size")
+    if raw_size is not None and str(raw_size).strip() != "":
+        try:
+            parsed = float(raw_size)
+            if 1 <= parsed <= 96:
+                size = parsed
+        except (TypeError, ValueError):
+            pass
+    if size is None:
+        try:
+            parsed = settings.value(prefix + "size", DEFAULT_NAME_SIZE, type=float)
+            size = parsed if 1 <= parsed <= 96 else DEFAULT_NAME_SIZE
+        except (TypeError, ValueError):
+            size = DEFAULT_NAME_SIZE
+
+    color = _project_setting(db, prefix + "color")
+    if not color or not str(color).strip():
+        color = settings.value(prefix + "color", DEFAULT_NAME_COLOR, type=str) or DEFAULT_NAME_COLOR
+    else:
+        color = str(color)
+
+    return {"font": font, "size": size, "color": color}
 
 
-def save_default_name_style(kind, style):
+def save_default_name_style(kind, style, db=None):
     settings = QSettings()
     for field, value in style.items():
-        settings.setValue(f"cabinet_text/{kind}/{field}", value)
+        key = f"cabinet_text/{kind}/{field}"
+        settings.setValue(key, value)
+        if db is not None and hasattr(db, "set_setting"):
+            db.set_setting(key, f"{value:g}" if isinstance(value, float) else str(value))
+
+
+def persist_project_text_styles(db):
+    """把当前生效的默认文字样式补写进工程文件（已有键值不覆盖），保证跨电脑打开与导出一致。"""
+    if db is None or not hasattr(db, "set_setting"):
+        return
+    for kind in NAME_STYLE_KINDS:
+        prefix = f"cabinet_text/{kind}/"
+        effective = default_name_style(kind, db=db)
+        for field, value in effective.items():
+            key = prefix + field
+            existing = _project_setting(db, key)
+            if existing is None or str(existing).strip() == "":
+                db.set_setting(key, f"{value:g}" if isinstance(value, float) else str(value))
+    existing_dim = _project_setting(db, DIMENSION_SIZE_KEY)
+    if existing_dim is None or str(existing_dim).strip() == "":
+        db.set_setting(DIMENSION_SIZE_KEY, f"{default_dimension_size(db=db):g}")
 
 
 def name_style(record, default):

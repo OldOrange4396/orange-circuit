@@ -283,7 +283,6 @@ if (Test-Path $cfgPath) {
         db_path         = ""
         upload_dir      = "uploads"
         log_dir         = "logs"
-        max_upload_mb   = 120
         session_minutes = 720
         https           = [ordered]@{ enabled = $false; cert = "certs/server.crt"; key = "certs/server.key" }
         smtp            = [ordered]@{ host = ""; port = 465; ssl = $true; user = ""; password = ""; sender = ""; sender_name = "设备库共享中心" }

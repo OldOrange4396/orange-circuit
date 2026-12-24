@@ -269,7 +269,7 @@ def _render_split_image(device, max_w, max_h):
     return out
 
 
-def render_device_image(device, max_w, max_h, connector_id=None, pins_shown=None):
+def render_device_image(device, max_w, max_h, connector_id=None, pins_shown=None, *, part_name=None):
     """把设备渲染成等比缩放的 QImage（白底、抗锯齿），失败返回 None。"""
     category = str((device or {}).get("category") or "")
     variant = resolve_variant(category, (device or {}).get("symbol_variant"))
@@ -281,7 +281,7 @@ def render_device_image(device, max_w, max_h, connector_id=None, pins_shown=None
             return split
     dev = _prepare_device(device)
     part = {
-        "name": device.get("name") or "",
+        "name": (device.get("name") or "") if part_name is None else part_name,
         "kind": ("cabinet" if device.get("category") == "cabinet"
                  and connector_id is None else "device"),
     }

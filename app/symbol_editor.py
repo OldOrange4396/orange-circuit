@@ -585,6 +585,24 @@ class _DxfItem(_RectItem):
         return data
 
     def mouseDoubleClickEvent(self, event):
+        if self._data.get("manual"):
+            from .manual_dxf import edit_drawing
+            from .dxf_symbol import decode_path
+            event.accept()
+            data = edit_drawing(event.widget(), state=self._data["manual"])
+            if data:
+                r = self.rect()
+                # 以原图比例为准，单条水平线/垂直线增加图元后也保持可见。
+                scale = max(r.width(), r.height()) / max(self._data["source_w"], self._data["source_h"])
+                rect = QRectF(0, 0, data["source_w"]*scale, data["source_h"]*scale)
+                rect.moveCenter(r.center())
+                self.setRect(rect)
+                self._data.update(data)
+                self._path = decode_path(data["commands"])
+                self._fills = [decode_path(c) for c in data["fills"]]
+                self.update()
+                self.scene().mark_dirty()
+            return
         from .dxf_symbol import text_font
         r = self.rect()
         p = QPointF((event.pos().x()-r.x())*self._data["source_w"]/r.width(),
@@ -2086,18 +2104,6 @@ def _editor_icon(kind):
         p.setFont(f)
         p.setPen(QPen(col, 1.4))
         p.drawText(QRectF(1, 0, 16, 18), Qt.AlignmentFlag.AlignCenter, "A")
-    elif kind == "number":
-        # 序号：点位圆点 + “1”
-        p.setPen(QPen(col, 1.0))
-        p.setBrush(QBrush(col))
-        p.drawEllipse(QPointF(5.6, 6.2), 3.4, 3.4)
-        f = QFont()
-        f.setPointSizeF(7)
-        f.setBold(True)
-        p.setFont(f)
-        p.setPen(QPen(col))
-        p.drawText(QRectF(8.5, 4.5, 8, 11),
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "1")
     elif kind == "rotate":
         # 顺时针旋转箭头
         p.drawArc(QRectF(3, 3, 12, 12), 60 * 16, 270 * 16)
@@ -2109,6 +2115,13 @@ def _editor_icon(kind):
         tri.lineTo(11.2, 7.0)
         tri.closeSubpath()
         p.drawPath(tri)
+    elif kind == "pencil":
+        p.drawPolygon([QPointF(2, 16), QPointF(4, 10), QPointF(12, 2),
+                       QPointF(16, 6), QPointF(8, 14)])
+        p.drawLine(QPointF(4, 10), QPointF(8, 14))
+        p.drawLine(QPointF(6, 12), QPointF(14, 4))
+        p.setBrush(QBrush(col))
+        p.drawPolygon([QPointF(2, 16), QPointF(3, 13), QPointF(5, 15)])
     elif kind == "png":
         # 图片：外框 + 山 + 太阳
         p.drawRect(QRectF(2.5, 3.5, 13, 11))
@@ -2403,12 +2416,9 @@ class SymbolEditorDialog(QDialog):
                 "不含定义时就是普通文字"))
         b_label.clicked.connect(self._add_label)
 
-        # 序号：把选中引脚的序号加回来（按引脚名字自动生成；删除序号即隐藏）
-        b_number = _tool_btn(
-            "number", i18n.tr("序号：显示选中引脚的序号（按引脚名字自动生成）"))
-        b_number.clicked.connect(self._add_pin_number)
-
         # 导入图形：与其它绘图工具同一排的图标按钮，支持多种格式
+        b_draw = _tool_btn("pencil", i18n.tr("绘图（保存到 DXF / 手动绘制，双击可修改当前副本）"))
+        b_draw.clicked.connect(self._draw_graphic)
         b_import = _tool_btn(
             "png", i18n.tr("导入图形：支持 PNG/JPG/BMP/GIF/WEBP/SVG 图片与 DXF 线条"))
         b_import.clicked.connect(lambda: self._import_graphic())
@@ -2461,7 +2471,7 @@ class SymbolEditorDialog(QDialog):
         b_del.clicked.connect(self._delete_selected)
 
         # 引脚由插头与引脚定义自动生成，不再提供“引脚热点”工具
-        self._tool_btns = [b_select, b_rect, b_ellipse, b_line2, b_label, b_number,
+        self._tool_btns = [b_select, b_draw, b_rect, b_ellipse, b_line2, b_label,
                            b_import, b_import_gallery, b_rot, b_mirror_h, b_mirror_v,
                            self.b_undo, self.b_redo, self.b_copy, self.b_paste]
         if b_apply is not None:
@@ -4051,26 +4061,6 @@ class SymbolEditorDialog(QDialog):
         dialog.finished.connect(finish)
         dialog.open()
 
-    def _add_pin_number(self):
-        """添加序号：把选中引脚的序号显示出来（文字按引脚名字自动生成）。"""
-        dots = [it for it in self.scene.selectedItems() if isinstance(it, _PinDot)]
-        if len(dots) != 1:
-            dots = [it for it in self.scene.items() if isinstance(it, _PinDot)]
-        if not dots:
-            QMessageBox.information(self, i18n.tr("添加序号"),
-                                    i18n.tr("当前画布还没有引脚点位。"))
-            return
-        if len(dots) > 1:
-            QMessageBox.information(
-                self, i18n.tr("添加序号"),
-                i18n.tr("请先在画布中选中一个引脚点位，再点“序号”。"))
-            return
-        dot = dots[0]
-        dot.set_show_label(True)
-        dot.setSelected(True)
-        self.scene.mark_dirty()
-        self._sync_pin_list()
-
     def _populate_unify_targets(self, menu):
         menu.clear()
         current = self.tab_bar.currentIndex()
@@ -4303,6 +4293,15 @@ class SymbolEditorDialog(QDialog):
             QMessageBox.warning(self, i18n.tr("导入 DXF"),
                                 i18n.trf("读取失败：{err}", err=exc))
             return
+        self._place_dxf(data)
+
+    def _draw_graphic(self):
+        from .manual_dxf import edit_drawing
+        data = edit_drawing(self)
+        if data:
+            self._place_dxf(data)
+
+    def _place_dxf(self, data):
         scale = min(self.w_spin.value()*0.7/data["source_w"],
                     self.h_spin.value()*0.7/data["source_h"])
         data.update(w=data["source_w"]*scale, h=data["source_h"]*scale)

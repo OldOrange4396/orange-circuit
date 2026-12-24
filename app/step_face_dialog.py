@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGridLayout
                                QHBoxLayout, QLabel, QPushButton, QToolButton,
                                QVBoxLayout, QWidget)
 
-from .cabinet_3d import pan_camera, rotate_camera, view_gesture_settings
+from .cabinet_3d import STEP_LIGHT, STEP_SHADOW, pan_camera, rotate_camera, view_gesture_settings
 from .cabinet_depth import CabinetDepthBuffer
 from .preview_render import PreviewRender
 
@@ -135,8 +135,8 @@ def raster_step_surfaces(face_count, surfaces, origin, eye, right, up, scale, wi
     buffer = CabinetDepthBuffer(width, height, (0, 0, 0), track_faces=True)
     # 最后一行对应背景。由可见面索引着色，悬停和选面无需重新算深度。
     palette = np.full((face_count + 1, 3), (247, 249, 250), dtype=np.uint8)
-    palette[surfaces.indices] = (236, 239, 241)
-    palette[surfaces.indices[facing > 0]] = (207, 216, 220)
+    palette[surfaces.indices] = STEP_LIGHT
+    palette[surfaces.indices[facing > 0]] = STEP_SHADOW
     points = projected.tolist()
     normals = surfaces.normals.tolist()
     for row, loops in surfaces.planes:
@@ -398,8 +398,8 @@ class StepFaceDialog(QDialog):
         self.simplify_model = QCheckBox("精简模型外形")
         self.simplify_model.setChecked(True)
         self.simplify_model.setToolTip(
-            "勾选后轻量整理外形。取消勾选后保留细节，不按面数简化。"
-            "两种方式都会去掉 STEP 中明确标记的封闭内腔。")
+            "勾选后精简图库模型的曲边，若体积变大则保留原件。取消勾选可保留原始细节。"
+            "不会改写原始文件。")
         lay.addWidget(self.simplify_model)
         self.lbl_info = QLabel("尚未选择安装面 / 底面。")
         lay.addWidget(self.lbl_info)

@@ -113,6 +113,7 @@ EN_MAP = {
     "高 ": "H ",
     "引脚定义": "Pin Definition",
     "针脚号": "Pin No.",
+    "引脚序号": "Pin No.",
     "添加引脚": "Add Pin",
     "删除引脚": "Delete Pin",
     "可按住 Ctrl / Shift 多选引脚后一次删除":

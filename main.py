@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QScrollArea
 
 from app import i18n
 from app.default_settings import apply_bundled_defaults
+from app.file_assoc import extract_project_path_from_argv, register_windows_file_association
 from app.logo import logo_icon
 from app.main_window import MainWindow
 
@@ -50,11 +51,18 @@ def main():
     font.setPointSize(font_size)
     app.setFont(font)
 
+    # 打包版首次/路径变动时自动写入当前用户 .ocdb 文件关联（双击/拖到图标打开）
+    register_windows_file_association()
+    initial_project = extract_project_path_from_argv(sys.argv)
+
     win = MainWindow()
     win.show()
     if i18n.lang() == i18n.LANG_EN:
         # 首屏即为英文（事件过滤器在 Show 时也会处理，这里显式调用更稳）
         i18n.apply_tree(win)
+
+    if initial_project:
+        QTimer.singleShot(0, lambda p=initial_project: win.open_project_path(p))
 
     # 启动 4 秒后安静检查更新：发现新版本才提示，断网/异常不打扰
     QTimer.singleShot(4000, win._startup_update_check)

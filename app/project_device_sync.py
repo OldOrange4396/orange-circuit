@@ -69,74 +69,21 @@ def make_device_library_pages(trees, sync, splitter_key):
 
 def confirm_called_device_sync(parent, db, *, on_open=False):
     title = i18n.tr("同步通用库调用零部件")
-    changed = False
-    declined = set()
-    added = []
-    while True:
+    try:
         plan = db.called_device_sync_plan()
-        automatic = [entry for entry in plan if not entry.requires_confirmation] if on_open else []
-        if automatic:
-            entries = automatic
-        else:
-            if added:
-                _show_automatic_additions(parent, title, added)
-                added.clear()
-            entry = next((entry for entry in plan if entry.requires_confirmation
-                          and entry.device_id not in declined), None)
-            if entry is None:
-                if not on_open and not changed and not declined:
-                    QMessageBox.information(parent, title, i18n.tr("没有待处理的重复零部件。"))
-                return changed
-            if not _confirm_duplicate(parent, title, entry):
-                declined.add(entry.device_id)
-                continue
-            entries = [entry]
-        try:
-            db.sync_called_devices(entries, gallery())
-        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
-            QMessageBox.warning(parent, title, i18n.trf("同步失败：{error}", error=exc))
-            return changed
-        changed = True
-        if automatic:
-            added.extend(entry for entry in automatic if entry.target is None)
-
-
-def _show_automatic_additions(parent, title, entries):
-    lines = [f"{entry.new_name} ({entry.part_number})" if entry.part_number else entry.new_name
-             for entry in entries]
-    notice = QMessageBox(
-        QMessageBox.Icon.Information, title,
-        i18n.trf("已自动添加 {n} 个零部件到通用设备库。", n=len(entries)),
-        QMessageBox.StandardButton.Ok, parent)
-    notice.setObjectName("calledDeviceAutomaticAdditions")
-    notice.setInformativeText("\n".join(lines[:6]))
-    if len(lines) > 6:
-        notice.setDetailedText("\n".join(lines))
-    notice.exec()
-
-
-def _confirm_duplicate(parent, title, entry):
-    question = i18n.trf(
-        "本机通用设备库已有名称为「{name}」、物料型号为「{model}」的零部件，定义内容不同。",
-        name=entry.project_name, model=entry.part_number or "—")
-    prompt = QMessageBox(QMessageBox.Icon.Question, title, question,
-        QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, parent)
-    prompt.setObjectName("calledDeviceSyncChoice")
-    prompt.setDefaultButton(QMessageBox.StandardButton.Cancel)
-    prompt.setEscapeButton(QMessageBox.StandardButton.Cancel)
-    prompt.button(QMessageBox.StandardButton.Ok).setText(i18n.tr("同步进通用设备库"))
-    prompt.button(QMessageBox.StandardButton.Cancel).setText(i18n.tr("不同步进通用设备库"))
-    while prompt.exec() == QMessageBox.StandardButton.Ok:
-        confirm = QMessageBox(
-            QMessageBox.Icon.Question, i18n.tr("确认同步通用库零部件"),
-            i18n.trf("同步后，通用设备库中的零部件名称将为「{name}」。是否确认？",
-                     name=entry.new_name),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, parent)
-        confirm.setObjectName("calledDeviceSyncConfirmation")
-        confirm.button(QMessageBox.StandardButton.Yes).setText(i18n.tr("是"))
-        confirm.button(QMessageBox.StandardButton.No).setText(i18n.tr("否"))
-        confirm.setDefaultButton(QMessageBox.StandardButton.No)
-        confirm.setEscapeButton(QMessageBox.StandardButton.No)
-        if confirm.exec() == QMessageBox.StandardButton.Yes:
-            return True
-    return False
+        if not plan:
+            if not on_open:
+                QMessageBox.information(parent, title, "没有待同步的零部件。")
+            return False
+        db.sync_called_devices(plan, gallery())
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
+        QMessageBox.warning(parent, title, i18n.trf("同步失败：{error}", error=exc))
+        return False
+    added = sum(entry.target is None for entry in plan)
+    conflicts = sum(entry.is_conflict for entry in plan)
+    message = f"已同步 {len(plan)} 个零部件，新增 {added} 个，其中同名同物料号冲突 {conflicts} 个。"
+    if on_open:
+        parent.statusBar().showMessage(message, 7000)
+    else:
+        QMessageBox.information(parent, title, message)
+    return True

@@ -1,6 +1,8 @@
 """线束图默认参数：用 QSettings 持久化，设置窗口与线束图窗口共用。"""
 from PySide6.QtCore import QSettings
 
+from .theme import WIRE_LABEL_BLUE
+
 NUM_DEFAULTS = {
     "image_w": 320,        # 插头图示块默认宽
     "image_h": 170,        # 插头图示块默认高
@@ -213,7 +215,7 @@ ANNOTATION_LABELS = {
     "length": "长度标注",
 }
 ANNOTATION_DEFAULTS = {
-    "bundle": {"font": "Microsoft YaHei", "pt": 9.5, "color": "#000000"},
+    "bundle": {"font": "Microsoft YaHei", "pt": 9.5, "color": WIRE_LABEL_BLUE},
     "conn": {"font": "Microsoft YaHei", "pt": 9.0, "color": "#d32f2f"},
     "length": {"font": "Microsoft YaHei", "pt": 8.5, "color": "#000000"},
 }

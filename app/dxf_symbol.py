@@ -43,7 +43,7 @@ def encode_path(path):
     return commands
 
 
-def read_dxf(path):
+def read_dxf(path=None, *, doc=None):
     import ezdxf
     from ezdxf.addons.drawing import Frontend, RenderContext, recorder
     from ezdxf.addons.drawing.config import Configuration, TextPolicy
@@ -52,7 +52,8 @@ def read_dxf(path):
     from ezdxf.fonts.fonts import FontMeasurements
     from ezdxf.math import Vec3
 
-    doc = ezdxf.readfile(path)
+    if doc is None:
+        doc = ezdxf.readfile(path)
     context = RenderContext(doc)
     backend = recorder.Recorder()
     Frontend(context, backend, Configuration(text_policy=TextPolicy.IGNORE)).draw_layout(
@@ -145,7 +146,9 @@ def read_dxf(path):
             b = matrix.transform_direction(Vec3(0, 1, 0))
             k = height/metrics.fm.capHeight()
             transform = QTransform(a.x*k, -a.y*k, -b.x*k, b.y*k, origin.x, -origin.y)
-            r = transform.mapRect(metrics.fm.boundingRect(value))
+            # 某些替代字体的字形边界异常大，使用实际排版宽度和行高。
+            r = transform.mapRect(QRectF(0, -metrics.fm.ascent(),
+                                         metrics.fm.horizontalAdvance(value), metrics.fm.height()))
             bounds = r if bounds is None else bounds.united(r)
             texts.append({"text": value, **font_data,
                           "matrix": [transform.m11(), transform.m12(), transform.m21(),
@@ -157,7 +160,9 @@ def read_dxf(path):
     for text in texts:
         text["matrix"][4] -= bounds.x()
         text["matrix"][5] -= bounds.y()
-    return {"type": "dxf", "commands": encode_path(geometry), "texts": texts,
+    from .manual_dxf import drawing_state
+    state = drawing_state(doc)
+    return {**({"manual": state} if state else {}), "type": "dxf", "commands": encode_path(geometry), "texts": texts,
             "fills": [encode_path(filled) for filled in fills],
             "source_w": max(bounds.width(), 0.001), "source_h": max(bounds.height(), 0.001),
             "line_width": DEFAULT_DXF_LINE_WIDTH, "stroke": "#212121"}

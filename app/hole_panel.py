@@ -50,7 +50,7 @@ from .custom_hole_dialog import (CustomHoleDialog, dimension_layout,
 from .gallery import record_import, type_of_name
 from .project_filenames import project_filename, project_import_location
 from .gallery_ui import pick_gallery_files
-from .import_progress import run_import
+from .import_progress import ExportProgress, run_import
 from .text_format import TextFormatButtons, apply_text_format, text_format
 
 MIN_MARGIN = 10.0
@@ -1994,14 +1994,14 @@ def view_face_point(view, pt):
     return (view["x0"] + x, view["y0"] + y)
 
 
-def assembly_face_dims(dims, holes, pw, ph, margin=0.0):
+def assembly_face_dims(dims, holes, pw, ph, margin=0.0, *, db=None):
     """数据库标注意义 → 可直接绘制的线段 / 文字（面内坐标）。
 
     margin 为柜门边框宽度：柜面边参照可开孔区域的内沿，与画布一致。
     """
     by_id = {h.get("id"): h for h in holes}
     m = max(0.0, float(margin or 0))
-    default_size = default_dimension_size()
+    default_size = default_dimension_size(db=db)
     out = []
     for dim in dims or []:
         axis = dim.get("axis") or "x"
@@ -2263,7 +2263,7 @@ def _dxf_hole_entities(w, view, hole):
                 _dxf_text_at(w, "DIM", p, line, 2.5, centered=True)
 
 
-def export_assembly_dxf(path, views, total_w, total_h):
+def export_assembly_dxf(path, views, total_w, total_h, *, db=None, progress=None):
     """六视图整体工程图 DXF（PANEL 视图框 / HOLES 孔 / DIM 标注 / TEXT 文字）。"""
     w = _DxfWriter()
     w.add(0, "SECTION"); w.add(2, "HEADER")
@@ -2281,14 +2281,16 @@ def export_assembly_dxf(path, views, total_w, total_h):
     w.add(0, "ENDTAB"); w.add(0, "ENDSEC")
     w.add(0, "SECTION"); w.add(2, "ENTITIES")
     texts = []
-    defaults = {linked: default_name_style("hole", linked=linked) for linked in (False, True)}
+    defaults = {linked: default_name_style("hole", linked=linked, db=db) for linked in (False, True)}
 
     def record_text(layer, text, baseline, font, color, scale=1.0, angle=0.0):
         if text.strip():
             texts.append((layer, text, (baseline.x(), total_h - baseline.y()),
                           QFontMetricsF(font).capHeight() * scale, angle, font.family(), color))
 
-    for view in views:
+    for index, view in enumerate(views):
+        if progress:
+            progress.stage(10 + 65 * index // len(views), f"正在绘制孔位图 {index + 1}/{len(views)}…")
         x0, y0, vw, vh = view["x0"], view["y0"], view["w"], view["h"]
         rr = float(view.get("rounded_r") or 0)
         if view.get("no_outline"):
@@ -2342,15 +2344,20 @@ def export_assembly_dxf(path, views, total_w, total_h):
                 for row, line in enumerate(str(hole.get("label") or "").split("\n")):
                     point = item.pos() + transform.map(QPointF(0, fm.ascent() + row * fm.lineSpacing()))
                     record_text("TEXT", line, point, font, QColor(text_meta(hole)["color"]), angle=angle)
-        for dim in assembly_face_dims(view["dims"], view["holes"], vw, vh, df):
+        for dim in assembly_face_dims(view["dims"], view["holes"], vw, vh, df, db=db):
             _dxf_dim_entities(w, view, dim)
     w.add(0, "ENDSEC"); w.add(0, "EOF")
     from .cabinet_dxf import save_cutout_dxf
 
-    save_cutout_dxf(path, w.text(), _dxf_decode_str, texts)
+    source = w.text()
+    if progress:
+        progress.stage(80, "正在写入孔位 DXF…")
+        progress.write(lambda: save_cutout_dxf(path, source, _dxf_decode_str, texts))
+    else:
+        save_cutout_dxf(path, source, _dxf_decode_str, texts)
 
 
-def export_assembly_pdf(path, views, total_w, total_h):
+def export_assembly_pdf(path, views, total_w, total_h, *, db=None, progress=None):
     """六视图整体工程图 PDF（矢量，白底，内置中文字体）。"""
     import pymupdf as fitz
 
@@ -2359,7 +2366,7 @@ def export_assembly_pdf(path, views, total_w, total_h):
     page = doc.new_page(width=max(1.0, total_w * scale),
                         height=max(1.0, total_h * scale))
     labels = QGraphicsScene()
-    defaults = {linked: default_name_style("hole", linked=linked) for linked in (False, True)}
+    defaults = {linked: default_name_style("hole", linked=linked, db=db) for linked in (False, True)}
 
     def X(x):
         return float(x) * scale
@@ -2398,7 +2405,9 @@ def export_assembly_pdf(path, views, total_w, total_h):
             kwargs.pop("rotate", None)
             page.insert_text((x, y), text, **kwargs)
 
-    for view in views:
+    for index, view in enumerate(views):
+        if progress:
+            progress.stage(10 + 65 * index // len(views), f"正在绘制孔位图 {index + 1}/{len(views)}…")
         x0, y0, vw, vh = view["x0"], view["y0"], view["w"], view["h"]
         rr = float(view.get("rounded_r") or 0)
         if view.get("no_outline"):
@@ -2491,7 +2500,7 @@ def export_assembly_pdf(path, views, total_w, total_h):
                             line, 2.5, color=TEXT_GREEN,
                             center=True)
         # 线性 / 对齐 / 半径标注
-        for dim in assembly_face_dims(view["dims"], view["holes"], vw, vh, df):
+        for dim in assembly_face_dims(view["dims"], view["holes"], vw, vh, df, db=db):
             color = (0.0, 0.47, 0.42)
             height = 2.8 * float(dim["size"]) / DIMENSION_SIZE_DEFAULT
             lines, (point, text, angle) = _assembly_dim_geometry(view, dim)
@@ -2515,6 +2524,8 @@ def export_assembly_pdf(path, views, total_w, total_h):
             buffer.close()
         with fitz.open(stream=bytes(data), filetype="pdf") as overlay:
             page.show_pdf_page(page.rect, overlay, 0, keep_proportion=False)
+    if progress:
+        progress.stage(90, "正在保存孔位 PDF…")
     doc.save(path)
     doc.close()
 
@@ -2870,7 +2881,8 @@ class HoleCanvas(QGraphicsView):
         self.dim_snap_size = dimension_snap_size()
         self.dim_kind = "linear"     # 标注类型：线性 / 对齐
         self.selected_dim = None     # 选中的标注下标（Delete 删除）
-        self.dim_style = {"font": "Microsoft YaHei", "size": default_dimension_size(),
+        self.dim_style = {"font": "Microsoft YaHei",
+                          "size": default_dimension_size(db=getattr(window, "db", None)),
                           "color": "#00796b"}   # 新标注默认字体 / 字号 / 颜色
         self._drag_dim = None         # 正在拖动摆放的标注下标
         self._drag_dim_start = None   # (起始板面坐标, 起始 offset)
@@ -2902,7 +2914,7 @@ class HoleCanvas(QGraphicsView):
         pass
 
     def refresh_dimension_style(self):
-        self.dim_style["size"] = default_dimension_size()
+        self.dim_style["size"] = default_dimension_size(db=getattr(self.window_ref, "db", None))
         self.dim_snap_size = dimension_snap_size()
         self.hover_anchor = None
         self.viewport().update()
@@ -4044,7 +4056,8 @@ class HoleCanvas(QGraphicsView):
         if not show:
             return
         # 孔名称显示在孔的上方，孔自带尺寸标注显示在孔的下方（不显示孔边距）
-        defaults = {linked: default_name_style("hole", linked=linked)
+        db = getattr(self.window_ref, "db", None)
+        defaults = {linked: default_name_style("hole", linked=linked, db=db)
                     for linked in (False, True)}
         for idx, hole in annotated_holes(holes):
             name, dim_text = hole_annotation_text(hole, idx)
@@ -4236,8 +4249,9 @@ class HolePropertyDialog(QDialog):
             row.addWidget(self.ed_dimension_label, 1)
             row.addWidget(reset)
             form.addRow(i18n.tr("DXF 尺寸显示文字"), row)
+        db = getattr(getattr(getattr(item, "canvas_ref", None), "window_ref", None), "db", None)
         self.name_style = NameStyleEditor(
-            default_name_style("hole", linked=bool(item.rec.get("part_text"))), self,
+            default_name_style("hole", linked=bool(item.rec.get("part_text")), db=db), self,
             override=item.rec.get("name_style") or "")
         form.addRow(i18n.tr("孔位备注文字样式"), self.name_style)
         self.size_values = {key: getattr(self, "sp_" + key).value()
@@ -4597,7 +4611,9 @@ class HoleWindow(QWidget):
         self.b_cab = _text_btn("柜体尺寸", "修改柜体外尺寸…")
         self.b_shell = _text_btn("柜壳设置", "开门 / 底座 / 边缘边框…")
         self.b_3d = _text_btn("三维预览", "打开三维预览窗口…")
-        for wgt in (self.b_cab, self.b_shell, self.b_3d):
+        self.b_clear_3d = _text_btn("清除三维", "清除当前柜体外形尺寸，保留孔位和布局")
+        self.b_clear_3d.clicked.connect(self._clear_cabinet_3d)
+        for wgt in (self.b_cab, self.b_clear_3d, self.b_shell, self.b_3d):
             bar.addWidget(wgt)
         bar.addSpacing(12)
         bar.addStretch(1)
@@ -5216,8 +5232,10 @@ class HoleWindow(QWidget):
             return
         try:
             check_export_target(path)
-            write_custom_shape_dxf(path, shape["name"], shape["w"], shape["h"],
-                                   shape["points"])
+            with ExportProgress(self, "导出自定义孔") as progress:
+                progress.stage(30, "正在写入自定义孔 DXF…")
+                progress.write(lambda: write_custom_shape_dxf(
+                    path, shape["name"], shape["w"], shape["h"], shape["points"]))
         except OSError as exc:
             QMessageBox.warning(self, "导出自定义孔", export_error_message(exc, path))
             return
@@ -5341,6 +5359,17 @@ class HoleWindow(QWidget):
         if self._win3d is not None and self._win3d.cabinet_id == self.current_cabinet_id:
             self._highlight_preview_face(self._win3d.view, orient=True)
         self.reload()
+
+    def _clear_cabinet_3d(self):
+        cab = self._cab()
+        if not cab or not any(cab.get(k) for k in ("w", "h", "d")):
+            return
+        if QMessageBox.question(self, "清除三维",
+                "清除「%s」的柜体宽、高、深？孔位和布局数据会保留，重新填写尺寸后可查看。"
+                % cab["name"], QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.store.set_cabinet_size(self.current_cabinet_id, 0, 0, 0)
+        self.refresh_cabinets()
 
     def _edit_cabinet(self):
         """只能对已有柜体填写 / 修正尺寸，不再新建柜体。"""
@@ -6547,7 +6576,7 @@ class HoleWindow(QWidget):
         sp_size.setRange(5, 96)
         sp_size.setDecimals(1)
         sp_size.setSingleStep(0.5)
-        sp_size.setValue(float(style.get("size") or default_dimension_size()))
+        sp_size.setValue(float(style.get("size") or default_dimension_size(db=self.db)))
         form.addRow("字号", sp_size)
         color = QColor(style.get("color") or "#00796b")
         btn_color = QPushButton(color.name(), dlg)
@@ -7146,12 +7175,13 @@ class HoleWindow(QWidget):
             return False
         if not path.lower().endswith(".dxf"):
             path += ".dxf"
-        self._sync_before_export()
-        views, total_w, total_h = build_assembly_views(
-            self.store, self.current_cabinet_id)
         try:
             check_export_target(path)
-            export_assembly_dxf(path, views, total_w, total_h)
+            with ExportProgress(self, "导出孔位图 DXF") as progress:
+                progress.stage(5, "正在整理孔位与标注…")
+                self._sync_before_export()
+                views, total_w, total_h = build_assembly_views(self.store, self.current_cabinet_id)
+                export_assembly_dxf(path, views, total_w, total_h, db=self.db, progress=progress)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "导出 DXF", export_error_message(exc, path))
             return False
@@ -7166,12 +7196,13 @@ class HoleWindow(QWidget):
             "PDF (*.pdf)")
         if not path:
             return False
-        self._sync_before_export()
-        views, total_w, total_h = build_assembly_views(
-            self.store, self.current_cabinet_id)
         try:
             check_export_target(path)
-            export_assembly_pdf(path, views, total_w, total_h)
+            with ExportProgress(self, "导出孔位图 PDF") as progress:
+                progress.stage(5, "正在整理孔位与标注…")
+                self._sync_before_export()
+                views, total_w, total_h = build_assembly_views(self.store, self.current_cabinet_id)
+                export_assembly_pdf(path, views, total_w, total_h, db=self.db, progress=progress)
         except (OSError, RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, "导出 PDF", export_error_message(exc, path))
             return False

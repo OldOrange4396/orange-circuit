@@ -1,6 +1,6 @@
 """电控柜示意级三维预览（独立模块，不改 harness_window）。
 
-轻量实现：纯 QPainter 软件投影 + 画家算法，不引入 OpenGL / VTK / WebEngine，
+QPainter 投影和标注，大批量三角面优先使用硬件深度缓冲，
 低配电脑也能流畅显示“几十到一两百个零件”级别的示意模型。
 
 世界坐标（单位 mm）
@@ -17,7 +17,7 @@ import sys
 import time
 from functools import lru_cache
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QPainter,
                            QPainterPath, QPen, QPolygonF)
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -35,16 +35,15 @@ from .cabinet_store import (ALL_FACE_NAMES, CabinetStore, DEFAULT_PANEL_T,
                             rotated_size, shell_frame_faces,
                             terminal_total_width)
 from . import theme
-from .step_io import (_cluster_tris, _rdp_closed, loads_mesh, mesh_from_faces,
+from .step_io import (_rdp_closed, loads_mesh, mesh_from_faces,
                       parse_step)
 from .text_format import apply_text_format, text_format
 from .project_filenames import project_filename
 from .export_target import check_export_target, export_error_message
 
 STP_MESH_PREFIX = "__stp_mesh__"
-_STP_CACHE = {}
-_MESH_PREVIEW_CACHE = {}
-PREVIEW_MESH_FACES = 1200             # 大窗口保留真实外形，仅限制每件三角面数
+PREVIEW_MESH_FACES = 3600
+PREVIEW_FACE_BUDGET = 18000
 FIXTERM_STP = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "assets", "fixterm.stp")
 
@@ -73,7 +72,9 @@ def fixterm_layout_lines():
 
 
 # ---------- 调色板 ----------
-COL_SHELL = (0xcf, 0xd8, 0xdc)
+STEP_LIGHT = (236, 239, 241)
+STEP_SHADOW = (207, 216, 220)
+COL_SHELL = STEP_SHADOW
 COL_DOOR = (0xb0, 0xbe, 0xc5)
 COL_COVER = (0xc5, 0xca, 0xe9)
 COL_BASE = (0x8d, 0x6e, 0x63)
@@ -1160,64 +1161,43 @@ def _add_door(scene, mode, W, H, D, shell, holes=None, bw=None, bh=None,
 
 
 def _preview_mesh(mesh, max_faces=PREVIEW_MESH_FACES):
-    """按目标三角面数聚类减面，保留 STP 的真实外形与深度台阶。"""
-    if not mesh:
-        return None
-    faces = mesh.get("faces") or []
-    verts = mesh.get("verts") or []
-    if len(faces) <= max_faces:
-        return mesh
-    cache_key = (id(mesh), int(max_faces))
-    cached = _MESH_PREVIEW_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    raw = []
-    for ids in faces:
-        try:
-            tri = [verts[int(index)] for index in ids[:3]]
-        except (TypeError, ValueError, IndexError):
-            continue
-        if len(tri) == 3:
-            raw.append(tri)
-    if not raw:
-        return mesh
-    size = mesh.get("size") or [1.0, 1.0, 1.0]
-    try:
-        diagonal = math.sqrt(sum(float(value or 0) ** 2 for value in size))
-    except (TypeError, ValueError):
-        diagonal = 1.0
-    cell = max(0.01, diagonal * 0.0005)
-    limit = max(cell, diagonal * 0.12)
-    preview_verts, preview_faces = verts, faces
-    while True:
-        preview_verts, preview_faces = _cluster_tris(raw, cell)
-        if len(preview_faces) <= max_faces or cell >= limit:
-            break
-        cell = min(limit, cell * 1.45)
-    out = {
-        "verts": preview_verts,
-        "faces": preview_faces,
-        "size": list(size),
-        "w_install": mesh.get("w_install", 0.0),
-    }
-    _MESH_PREVIEW_CACHE[cache_key] = out
-    return out
+    from .step_io import reduce_mesh
+    return reduce_mesh(mesh, max_faces)
+
+
+@lru_cache(maxsize=8)
+def _fixterm_preview(max_faces):
+    return _preview_mesh(fixterm_mesh(), max_faces)
 
 
 def _stp_mesh(db, device_id, max_faces=None):
-    """取设备导入 STP 时保存的网格（按附件 id 缓存）。"""
+    """按数据库连接、附件和预览精度缓存，预览不长期占用完整模型内存。"""
     if not device_id:
         return None
     try:
         aid = db.device_attachment_id(device_id, STP_MESH_PREFIX)
         if not aid:
             return None
-        mesh = _STP_CACHE.get(aid)
+        connection = getattr(db, "conn", None)
+        if getattr(db, "_mesh_connection", None) is not connection or not hasattr(db, "_mesh_cache"):
+            db._mesh_connection = connection
+            db._mesh_cache = {}
+        cache = db._mesh_cache
+        key = (aid, max_faces)
+        if key in cache:
+            cache[key] = cache.pop(key)
+            return cache[key]
+        mesh = cache.get((aid, None))
         if mesh is None:
             _fn, blob = db.get_attachment(aid)
             mesh = loads_mesh(blob)
-            _STP_CACHE[aid] = mesh
-        return _preview_mesh(mesh, max_faces) if max_faces and mesh and not mesh.get("exterior_faces") else mesh
+        if max_faces and mesh:
+            mesh = _preview_mesh(mesh, max_faces)
+        if len(cache) >= 48:
+            cache.pop(next(iter(cache)))
+        if mesh is not None:
+            cache[key] = mesh
+        return mesh
     except (AttributeError, TypeError, ValueError):
         return None
 
@@ -1308,7 +1288,7 @@ def _add_stp_part(scene, mesh, face, ix, iy, iw, ih, W, H, D, shell, n, zoff,
     winst = float(mesh.get("w_install") or 0.0)
     winst = max(0.0, min(vd, winst)) if vd > 1e-6 else 0.0
     from .visible_edges import installation_view_sign
-    direction = installation_view_sign(mesh, pts)
+    direction = mesh.get("preview_direction") or installation_view_sign(mesh, pts)
     depth = 10.0
     if vd > 1e-6:
         depth = vd if preserve_depth else max(1.0, vd * (dsx + sy) / 2.0)
@@ -1375,9 +1355,7 @@ def _add_stp_part(scene, mesh, face, ix, iy, iw, ih, W, H, D, shell, n, zoff,
 
     world, wfracs = zip(*(place(v) if v is not None else (None, 0.0) for v in good_verts))
 
-    # A3/B1：按面做耳切三角化（凹多边形用首点扇形会切出互相重叠的长三角，
-    # 渲染就是一堆乱飞的尖刺）；面数过多时优先保留面积大的，避免拖慢投影。
-    tris = []
+    # 预览已在 reduce_mesh 中按顶点归并。不能再按面积删小面，否则实体会开洞。
     for ids in faces:
         try:
             idx = [int(i) for i in ids]
@@ -1401,13 +1379,8 @@ def _add_stp_part(scene, mesh, face, ix, iy, iw, ih, W, H, D, shell, n, zoff,
             color = COL_PART
             if detail_color is not None and f >= detail_from:
                 color = detail_color
-            tris.append((area, p0, pa, pb, color))
-    if len(tris) > 4000:
-        tris.sort(key=lambda t: -t[0])
-        tris = tris[:4000]
-    for _area, p0, pa, pb, color in tris:
-        pts = [p0, pa, pb]
-        scene.add_quad(pts, color, _quad_normal(pts), face, mesh=mesh_key, body=body)
+            pts = [p0, pa, pb]
+            scene.add_quad(pts, color, _quad_normal(pts), face, mesh=mesh_key, body=body)
 
     return depth
 
@@ -1619,7 +1592,7 @@ def _device_outline(db, device_id, iw, ih):
     return out
 
 
-def _item_footprint(db, item):
+def _item_footprint(db, item, devices=None):
     """柜内布局项的二维占位尺寸（与 LayoutItem.unrotated_box 完全一致）。"""
     kind = item.get("kind") or "device"
     length = float(item.get("length") or 0)
@@ -1640,7 +1613,12 @@ def _item_footprint(db, item):
         return FIXTERM_W * qty, FIXTERM_H, dev
     did = item.get("device_id")
     if did:
-        dev = db.get_device_full(did) or {}
+        if devices is None:
+            dev = db.get_device_full(did) or {}
+        else:
+            if did not in devices:
+                devices[did] = db.get_device_full(did) or {}
+            dev = devices[did]
     if (dev.get("category") == "terminal") or (not dev and sw > 0):
         single_w = sw or float(dev.get("layout_w") or 0) or 12.0
         single_h = sh or float(dev.get("layout_h") or 0) or 43.137
@@ -1878,8 +1856,17 @@ def _add_layout_items(scene, db, store, cabinet_id, face, W, H, D, shell, zoff,
     因此必须加上面板偏移 (ox, oy)，元件才会真正落在安装板表面上。
     """
     n = face_normal(face)
-    for item in store.layout_items(cabinet_id, face):
-        iw, ih, dev = _item_footprint(db, item)
+    items = list(store.layout_items(cabinet_id, face))
+    if mesh_decimation:
+        count = sum(max(1, int(item.get("quantity") or 1)) for item in items
+                    if item.get("device_id") or item.get("kind") == "fixterm")
+        # 分档复用同型号预览，零部件越多时单件预算越低。
+        budget = PREVIEW_FACE_BUDGET // max(1, count)
+        mesh_decimation = min(mesh_decimation, next(
+            n for n in (3600, 2400, 1200, 600, 300, 160) if n <= max(160, budget)))
+    devices = {}
+    for item in items:
+        iw, ih, dev = _item_footprint(db, item, devices)
         ix = float(item.get("x") or 0) + ox
         iy = float(item.get("y") or 0) + oy
         kind = item.get("kind") or "device"
@@ -1911,7 +1898,8 @@ def _add_layout_items(scene, db, store, cabinet_id, face, W, H, D, shell, zoff,
                       rot=rot)
             continue
         if kind == "fixterm" and iw > 0 and ih > 0:
-            mesh = None if preview else fixterm_mesh()
+            mesh = None if preview else (
+                _fixterm_preview(mesh_decimation) if mesh_decimation else fixterm_mesh())
             if not mesh:
                 corners = _rot_rect(ix, iy, iw, ih, rot)
                 _face_prism(scene, face, corners, FIXTERM_D, COL_PART,
@@ -1964,7 +1952,7 @@ def _add_layout_items(scene, db, store, cabinet_id, face, W, H, D, shell, zoff,
         else:
             depth = 0.0
             try:
-                depth = float(db.device_layout_depth(item.get("device_id")) or 0)
+                depth = float(dev.get("layout_d") or 0) if dev else 0.0
             except (AttributeError, TypeError, ValueError):
                 depth = 0.0
             if depth <= 0:
@@ -2589,9 +2577,13 @@ def _project(p, eye, right, up, fwd, scale, cx, cy):
 
 def _shade(color, normal):
     light = _norm((-0.35, -0.55, 0.75))
-    k = 0.56 + 0.44 * abs(_dot(normal, light))
-    if color in (COL_RAIL, COL_DUCT):
-        k = 0.75 + 0.25 * k
+    facing = abs(_dot(normal, light))
+    if color in (COL_SHELL, COL_DOOR, COL_COVER, COL_BASE, COL_FRAME, COL_DOOR_FRAME,
+                 COL_PANEL, COL_PART, COL_RAIL, COL_DUCT, COL_FIXTERM_DETAIL):
+        offset = -10 if color in (COL_FIXTERM_DETAIL, COL_DOOR_FRAME, COL_RAIL) else 0
+        return QColor(*(round(a + (b - a) * facing) + offset
+                        for a, b in zip(STEP_SHADOW, STEP_LIGHT)))
+    k = 0.56 + 0.44 * facing
     return QColor(min(255, int(color[0] * k)),
                   min(255, int(color[1] * k)),
                   min(255, int(color[2] * k)))
@@ -2987,34 +2979,55 @@ def _split_patch(outline, holes, max_len=60.0):
     return out
 
 
-def _draw_depth_scene(painter, drawables, width, height, background, fwd, scale):
+def _draw_depth_scene(painter, drawables, width, height, background, scale):
     from .cabinet_depth import CabinetDepthBuffer
 
-    buffer = CabinetDepthBuffer(width, height, QColor(background).getRgb()[:3])
+    import numpy as np
+    track = any(item.get("mesh") for item in drawables)
+    buffer = CabinetDepthBuffer(width, height, QColor(background).getRgb()[:3], track_faces=track)
+    mesh_ids, owners, normals, triangle_ids = {}, [], [], []
+    triangles, colors = [], []
     edges = []
     for item in drawables:
         outline, holes = (item["data"], []) if item["kind"] == "q" else item["data"]
         color, normal = item["color"], item["normal"]
         mesh_patch = item.get("mesh") and item["kind"] == "p"
         fill = _shade(color, normal)
-        if mesh_patch and color == COL_PART:
-            fill = QColor("#cfd8dc" if _dot(normal, fwd) < 0 else "#eceff1")
         rgb = fill.getRgb()[:3]
+        face_id = -1
+        if item.get("mesh"):
+            key = item["mesh"]
+            face_id = len(owners)
+            owners.append(mesh_ids.setdefault(key, len(mesh_ids)))
+            normals.append(normal)
+            colors.append(rgb)
+        if item.get("mesh") and not mesh_patch and len(outline) == 3:
+            triangles.append(outline)
+            triangle_ids.append(face_id)
+            continue
         loops = [outline, *holes]
         surfaces = item.get("depth_triangles")
         if surfaces:
             for triangle in surfaces:
-                buffer.fill([triangle], _fit_depth_plane(triangle), rgb)
+                buffer.fill([triangle], _fit_depth_plane(triangle), rgb, face=face_id)
         else:
-            buffer.fill(loops, _fit_depth_plane(outline), rgb)
+            buffer.fill(loops, _fit_depth_plane(outline), rgb, face=face_id)
         if mesh_patch:
             edges.append((item["depth"], loops, (84, 110, 122)))
         elif not item.get("mesh"):
             edge = _edge_pen(color, item["hi"]).color().getRgb()[:3]
             edges.append((item["depth"], loops, edge))
+    if triangles:
+        # 批量光栅化，复用同一深度缓冲，避免每个小三角面分配一套像素数组。
+        buffer.fill_face_triangles(np.asarray(triangles), np.asarray(triangle_ids), hardware=True)
+        visible = buffer.faces >= 0
+        buffer.pixels[visible] = np.asarray(colors, dtype=np.uint8)[buffer.faces[visible]]
     for _, loops, color in sorted(edges, key=lambda entry: -entry[0]):
         for loop in loops:
             buffer.stroke(loop, color, 0.8 / scale)
+    if owners:
+        buffer.stroke_mesh_contours(np.asarray(owners), np.asarray(normals), scale)
+        buffer.faces = None
     image = QImage(buffer.pixels.tobytes(), buffer.width, buffer.height,
                    buffer.width * 3, QImage.Format.Format_RGB888)
     painter.drawImage(QPointF(0, 0), image)
@@ -3039,9 +3052,6 @@ def draw_scene(painter, scene, cam, width, height, cut=None, labels=True,
     # C1：正交投影的比例尺与距离无关，远近尺寸一致
     scale = focal / max(1.0, dist)
     cx, cy = width / 2.0, height / 2.0
-    use_depth_buffer = any(patch.get("mesh") for patch in scene.patches) or any(
-        quad.get("mesh") for quad in scene.quads)
-
     @lru_cache(maxsize=None)
     def project(point):
         return _project(point, eye, right, up, fwd, scale, cx, cy)
@@ -3114,7 +3124,7 @@ def draw_scene(painter, scene, cam, width, height, cut=None, labels=True,
             "color": hl_color if hi else patch["color"],
             "normal": patch["normal"], "hi": hi, "full": None,
             "face": face, "holes": holes_scr, "mesh": patch.get("mesh")})
-        if use_depth_buffer and patch.get("curved") and not holes:
+        if patch.get("curved") and not holes:
             triangles = patch.get("depth_triangles")
             if triangles is None:
                 from .step_io import _face_tris
@@ -3142,137 +3152,11 @@ def draw_scene(painter, scene, cam, width, height, cut=None, labels=True,
             continue
         dim_lines.append((a, b, ln, _mul(_add(p1, p2), 0.5)))
 
-    depth_buffer = None
-    if use_depth_buffer:
-        depth_buffer = _draw_depth_scene(painter, drawables, width, height, background, fwd, scale)
-        drawables = []
-
-    # A4：整片面片 + 精确深度判定。
-    # 正交投影下，任何一个平面片的屏幕深度 z 都是 (x, y) 的仿射函数
-    # z = a·x + b·y + c；据此对相交面片两两做精确比较并拓扑排序。
-    for d in drawables:
-        pts = d["data"] if d["kind"] == "q" else d["data"][0]
-        d["zmax"] = max(p[2] for p in pts)
-        if d.get("mesh"):
-            # B2：网格三角面不参与逐片精确排序 / 遮挡计算，省掉成对的
-            # QPainterPath 构造与最小二乘拟合，这是大网格卡顿的主因。
-            d["plane"] = None
-            d["bbox"] = None
-            continue
-        d["plane"] = _fit_depth_plane(pts)
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        d["bbox"] = QRectF(min(xs), min(ys), max(xs) - min(xs),
-                           max(ys) - min(ys))
-    drawables = _order_drawables_mixed(drawables)
-
-    # 文字 / 标注 / 尺寸线的遮挡剔除：投影点被更近的面片盖住时不画，
-    # 这样从柜外看不会透过柜门 / 柜壳看到柜内的尺寸与标签。
-    # 正交投影下直接在屏幕坐标插值深度，标注也遵守模型的遮挡。
-    occluders = []
-    for item in drawables:
-        if item.get("mesh"):
-            continue        # B2：网格三角面不做遮挡体，避免上千次形状判断
-        if item["kind"] == "q":
-            scr = item["data"]
-            shape = QPainterPath()
-            shape.addPolygon(QPolygonF([QPointF(p[0], p[1]) for p in scr]))
-        elif item["kind"] == "p":
-            scr, holes = item["data"]
-            shape = QPainterPath()
-            shape.setFillRule(Qt.FillRule.OddEvenFill)
-            shape.addPolygon(QPolygonF([QPointF(p[0], p[1]) for p in scr]))
-            for hole in holes:
-                shape.addPolygon(QPolygonF([QPointF(p[0], p[1]) for p in hole]))
-        else:
-            continue
-        plane = _inv_depth_plane(scr)
-        if plane is None:
-            continue
-        occluders.append((shape, plane, shape.boundingRect()))
+    # 机柜大板与孔壁相交时没有可靠的整面绘制顺序。所有视图统一逐像素遮挡。
+    depth_buffer = _draw_depth_scene(painter, drawables, width, height, background, scale)
 
     def _occluded(pt, depth):
-        if depth_buffer is not None:
-            return depth_buffer.occluded(pt.x(), pt.y(), depth)
-        for shape, plane, bbox in occluders:
-            if not bbox.contains(pt):
-                continue
-            if not shape.contains(pt):
-                continue
-            a, b, c, x0, y0 = plane
-            w = a * (pt.x() - x0) + b * (pt.y() - y0) + c
-            if w < depth - 0.5:
-                return True
-        return False
-
-    # B2：三角面成千上万，每片都新建 QColor/QBrush 很费；光照系数量化成
-    # 1/32 档后缓存画刷，同一零件里大量同向面可复用。
-    light_dir = _norm((-0.35, -0.55, 0.75))
-    brush_cache = {}
-    pen_cache = {}
-
-    def mesh_brush(color, normal):
-        k = int(round((0.56 + 0.44 * abs(_dot(normal, light_dir))) * 32.0))
-        key = (color, k)
-        brush = brush_cache.get(key)
-        if brush is None:
-            f = k / 32.0
-            brush = QBrush(QColor(min(255, int(color[0] * f)),
-                                  min(255, int(color[1] * f)),
-                                  min(255, int(color[2] * f))))
-            brush_cache[key] = brush
-        return brush
-
-    def mesh_pen(color, normal):
-        """A1-2：网格三角面用与填充同色的细描边封住抗锯齿缝。
-
-        根因：上千个三角面逐个填充时，相邻三角形的抗锯齿边缘各占
-        ~50% 覆盖，交界处留下亚像素级半透明细缝，上千条缝叠加后整个
-        零件看起来像“透明实体”，能透到后面的安装板。描边宽度 1px
-        覆盖住这些缝，同色叠加不会改变颜色，实体恢复完全不透明。
-        """
-        brush = mesh_brush(color, normal)
-        key = brush.color().rgb()
-        pen = pen_cache.get(key)
-        if pen is None:
-            pen = QPen(brush.color(), 1.0)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            pen_cache[key] = pen
-        return pen
-
-    for item in drawables:
-        kind = item["kind"]
-        data = item["data"]
-        color = item["color"]
-        extra = item["normal"]
-        hi = item["hi"]
-        if kind == "q":
-            poly = QPolygonF([QPointF(p[0], p[1]) for p in data])
-            if item.get("mesh"):
-                # A1-2：网格三角面必须是不透明实体（画刷 + 同色描边，无 alpha）
-                painter.setBrush(mesh_brush(color, extra))
-                painter.setPen(mesh_pen(color, extra))
-            else:
-                painter.setBrush(QBrush(_shade(color, extra)))
-                painter.setPen(_edge_pen(color, hi))
-            painter.drawPolygon(poly)
-        elif kind == "p":
-            outline, holes = data
-            path = QPainterPath()
-            path.setFillRule(Qt.FillRule.OddEvenFill)
-            path.addPolygon(QPolygonF([QPointF(p[0], p[1]) for p in outline]))
-            for hole in holes:
-                path.addPolygon(QPolygonF([QPointF(p[0], p[1]) for p in hole]))
-            if item.get("mesh"):
-                fill = (QColor("#cfd8dc") if _dot(extra, fwd) < 0 else QColor("#eceff1")) \
-                    if color == COL_PART else _shade(color, extra)
-                painter.setBrush(fill)
-                painter.setPen(QPen(QColor("#546e7a"), 0.65))
-            else:
-                painter.setBrush(QBrush(_shade(color, extra)))
-                painter.setPen(QPen(QColor("#78909c"), 0.7))
-            # A2：孔是真实空洞，不再用深色块填充（透过去能看到后面的结构）
-            painter.drawPath(path)
+        return depth_buffer.occluded(pt.x(), pt.y(), depth)
 
     # 尺寸线单独一遍：画在所有面之上，避免被大块门板四边形按平均深度覆盖；
     # 用所在面法线剔除背向观察者的面，背面标注不会透过柜体显示。
@@ -3478,6 +3362,10 @@ class Cabinet3DView(QWidget):
         self.highlight = None
         self.hl_color = COL_HILITE
         self._cache_frame = cache_frame
+        self.motion_scene = None
+        self._zoom_idle = QTimer(self)
+        self._zoom_idle.setSingleShot(True)
+        self._zoom_idle.timeout.connect(self.update)
         self._frame_key = None
         self._frame = None
         self._last = None
@@ -3487,8 +3375,18 @@ class Cabinet3DView(QWidget):
         self.setMouseTracking(True)
 
     def set_scene(self, scene):
+        if len(scene.quads) >= 512:
+            from .cabinet_gpu import warm_up
+            warm_up()
+        self.motion_scene = None
         self.scene = scene
         self.update()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            from .cabinet_gpu import description
+            self.setToolTip("大批量三角面渲染设备  " + description())
+        return super().event(event)
 
     def set_cut(self, cut):
         self.cut = cut
@@ -3558,7 +3456,7 @@ class Cabinet3DView(QWidget):
         ratio = self.devicePixelRatioF()
         key = (self.scene, vars(self.cam).copy(), self.width(), self.height(),
                ratio, self.cut, self.show_labels, self.highlight, self.hl_color,
-               theme_key, self._drag_mode)
+               theme_key, self._drag_mode, self._zoom_idle.isActive())
         if key != self._frame_key:
             frame = QImage(math.ceil(self.width() * ratio),
                            math.ceil(self.height() * ratio),
@@ -3576,7 +3474,9 @@ class Cabinet3DView(QWidget):
     def _paint_scene(self, painter, theme_key):
         background = theme.palette(theme_key)["input"] if theme.is_dark(theme_key) else "#f2f5f8"
         width, height = self.width(), self.height()
-        if self._drag_mode == "rotate" and min(width, height) >= 320:
+        moving = self._drag_mode is not None or self._zoom_idle.isActive()
+        display = self.motion_scene if moving and self.motion_scene is not None else self.scene
+        if moving and min(width, height) >= 320:
             render_w, render_h = round(width * 0.7), round(height * 0.7)
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -3584,7 +3484,7 @@ class Cabinet3DView(QWidget):
         else:
             render_w, render_h = width, height
         try:
-            draw_scene(painter, self.scene, self.cam, render_w, render_h,
+            draw_scene(painter, display, self.cam, render_w, render_h,
                        cut=self.cut, labels=self.show_labels,
                        highlight=self.highlight, hl_color=self.hl_color, background=background)
         finally:
@@ -3637,6 +3537,8 @@ class Cabinet3DView(QWidget):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
+        if self.motion_scene is not None:
+            self._zoom_idle.start(160)
         factor = 1.12 if event.angleDelta().y() > 0 else 1 / 1.12
         self.cam.zoom = max(0.25, min(6.0, self.cam.zoom * factor))
         self.update()
@@ -3779,6 +3681,9 @@ class Cabinet3DWindow(QWidget):
         # 大三维与右上角小预览共用同一套软件投影。大窗口也需要帧缓存，
         # 否则静止窗口每次重绘都会重新做投影、深度排序和文字遮挡计算。
         self.view = Cabinet3DView(self, cache_frame=True)
+        self._door_idle = QTimer(self)
+        self._door_idle.setSingleShot(True)
+        self._door_idle.timeout.connect(self.reload)
         self.view_controls = self.view.add_axial_controls()
         self.status = QLabel("左键拖动旋转 · 滚轮缩放 · 剖切可看内部 · 门开启角度可查干涉")
         self.status.setStyleSheet("padding:4px;color:palette(mid);")
@@ -3840,36 +3745,18 @@ class Cabinet3DWindow(QWidget):
         self.reload()
 
     def reload(self):
+        self._door_idle.stop()
         if self.cabinet_id is None:
             self.view.set_scene(Scene())
             self.status.setText("当前工程没有柜体。")
             return
-        if self.only_face:
-            scene = build_face_scene(self.db, self.store, self.cabinet_id,
-                                     self.only_face, cut_holes=True,
-                                     show_dims=self.annotations,
-                                     show_hole_text=self.annotations,
-                                     hole_preview_tolerance=(
-                                         0.15 if self.fast_preview else 0.0),
-                                     mesh_decimation=(
-                                         PREVIEW_MESH_FACES
-                                         if self.fast_preview else 0))
-        else:
-            scene = build_scene(self.db, self.store, self.cabinet_id,
-                                door_open=self.sl_door.value(),
-                                show_dims=self.annotations,
-                                show_hole_text=self.annotations,
-                                show_labels=self.annotations,
-                                include_parts=self.include_parts,
-                                cut_holes=True,
-                                hole_preview_tolerance=(
-                                    0.15 if (self.fast_preview
-                                             or not self.include_parts)
-                                    else 0.0),
-                                mesh_decimation=(
-                                    PREVIEW_MESH_FACES
-                                    if self.fast_preview else 0))
+        scene = self._build_scene(self.fast_preview)
         self.view.set_scene(scene)
+        if self.include_parts and len(scene.quads) > 12000:
+            light = self._build_scene(True, motion=True)
+            light.bounds = scene.bounds
+            if len(light.quads) < len(scene.quads):
+                self.view.motion_scene = light
         self._apply_cut()
         cab = self.db.get_cabinet(self.cabinet_id) or {}
         shell = self.store.shell_config(self.cabinet_id)
@@ -3886,26 +3773,29 @@ class Cabinet3DWindow(QWidget):
                DOOR_MODE_NAMES.get(shell.get("door_mode"), "无门"),
                len(scene.quads) + len(scene.patches)))
 
+    def _build_scene(self, fast, *, motion=False):
+        options = dict(cut_holes=True, show_dims=self.annotations, layout_preview=motion,
+                       show_hole_text=self.annotations,
+                       hole_preview_tolerance=0.15 if fast else 0.0,
+                       mesh_decimation=PREVIEW_MESH_FACES if fast else 0)
+        if self.only_face:
+            return build_face_scene(self.db, self.store, self.cabinet_id, self.only_face, **options)
+        if not self.include_parts and not fast:
+            options["hole_preview_tolerance"] = 0.15
+        return build_scene(self.db, self.store, self.cabinet_id,
+                           door_open=self.sl_door.value(), show_labels=self.annotations,
+                           include_parts=self.include_parts, **options)
+
     def _on_door(self, value):
         self.lbl_door.setText("%d°" % int(value))
         if self.cabinet_id is None or self.only_face:
             return
-        scene = build_scene(self.db, self.store, self.cabinet_id,
-                            door_open=value,
-                            show_dims=self.annotations,
-                            show_hole_text=self.annotations,
-                            show_labels=self.annotations,
-                            include_parts=self.include_parts,
-                            cut_holes=True,
-                            hole_preview_tolerance=(
-                                0.15 if (self.fast_preview
-                                         or not self.include_parts)
-                                else 0.0),
-                            mesh_decimation=(
-                                PREVIEW_MESH_FACES
-                                if self.fast_preview else 0))
-        self.view.set_scene(scene)
-        self._apply_cut()
+        if self.view.motion_scene is not None or self._door_idle.isActive():
+            self._door_idle.start(180)
+            self.view.set_scene(self._build_scene(True, motion=True))
+            self._apply_cut()
+        else:
+            self.reload()
 
     def _on_cut(self, *_):
         self._apply_cut()
@@ -4014,13 +3904,15 @@ class Cabinet3DWindow(QWidget):
         if not path.lower().endswith((".stp", ".step")):
             path += ".stp"
         try:
-            from .import_progress import run_import
+            from .import_progress import ExportProgress
 
             check_export_target(path, replace=True)
-            scene = self.view.scene
-            faces, lines, approximated, has_surfaces = run_import(
-                self, i18n.tr("导出 STEP"), i18n.tr("正在生成柜内布局 STEP…"),
-                lambda: export_step(path, scene))
+            with ExportProgress(self, "导出 STEP") as progress:
+                progress.stage(5, "正在准备三维实体…")
+                scene = self._build_scene(False) if self.fast_preview or self._door_idle.isActive() else self.view.scene
+                progress.stage(35, "正在生成柜内布局 STEP…")
+                faces, lines, approximated, has_surfaces = progress.write(
+                    lambda: export_step(path, scene))
         except (OSError, ValueError) as exc:
             self.status.setText(export_error_message(exc, path))
             return False

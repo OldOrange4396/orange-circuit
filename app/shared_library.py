@@ -19,7 +19,10 @@ import http.client
 import json
 import os
 import re
+import sqlite3
 import ssl
+from contextlib import closing
+from pathlib import Path
 import tempfile
 import time
 import urllib.error
@@ -29,11 +32,11 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from . import APP_WEBSITE, category_icons, category_presentation, i18n, theme
 from .branch_tree import BranchTree, iter_tree_items
-from .db import global_library_path, library_payload_from_sqlite
+from .db import Database, global_library_path, library_payload_from_sqlite
 
-from PySide6.QtCore import (QBuffer, QByteArray, QSettings, QSize, Qt, QThread,
+from PySide6.QtCore import (QSettings, QSize, Qt, QThread,
                             QTimer, QUrl, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage, QPainter,
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter,
                            QPainterPath, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog,
@@ -51,10 +54,6 @@ SETTINGS_CRED_KEY = "devlib/cred_enc"      # DPAPI 加密后的账号密码
 SETTINGS_AUTO_KEY = "devlib/auto_login"    # 是否记住密码并自动登录
 SETTINGS_GEOM_KEY = "devlib/dialog_geometry"  # 记住窗口上次大小/位置
 SETTINGS_SPLIT_KEY = "devlib/split_sizes"     # 卡片区/零件表上下分隔位置
-MAX_ATTACHMENT_MB = 5                      # 单个零部件附件上限（服务端配置可覆盖）
-LAYOUT_ATT_PREFIX = "__cabinet_layout__"   # 与 device_dialog 保持一致的柜内布局图前缀
-STP_MESH_PREFIX = "__stp_mesh__"           # STP 网格附件前缀
-LAYOUT_GEOM_PREFIX = "__layout_geom__"     # 手绘轮廓附件前缀
 CARD_COLUMNS = 4                           # 自适应列数的初始值（窗口变宽后自动增加）
 CARD_COLUMNS_MIN = 2                       # 最窄时至少 2 列
 CARD_COLUMNS_MAX = 6                       # 足够宽时最多 6 列
@@ -69,7 +68,6 @@ DEFAULT_SHARE_URL = APP_WEBSITE
 # 域名连不上（DNS 解析不到 / TLS 失败 / 超时）时的备用地址，只用于本次运行内的自动重试
 FALLBACK_SHARE_URL = "http://118.89.24.62:8765"
 ALL_CATEGORIES_KEY = "\x00all"             # cat_list「全部」项标识；未分类用空字符串区分
-MAX_UPLOAD_BYTES = 120 * 1024 * 1024       # 与服务端默认 max_upload_mb=120 一致
 AVATAR_MAX_BYTES = 2 * 1024 * 1024         # 与服务端一致
 AVATAR_SIZE = 256
 
@@ -356,169 +354,64 @@ def merge_oclib_files(paths, dest):
     return dest
 
 
-def b64_size(text):
-    """base64 文本对应的原始字节数（用于上传前的本地预检）。"""
-    return len(str(text or "")) * 3 // 4
+def _gallery_step(name):
+    return name.startswith(Database.GALLERY_LAYOUT_PREFIX) and name.lower().endswith((".stp", ".step"))
 
 
-def mb_text(num_bytes):
-    num_bytes = float(num_bytes or 0)
-    if num_bytes < 1048576.0:
-        return "%.1fKB" % (num_bytes / 1024.0)
-    return "%.1fMB" % (num_bytes / 1048576.0)
+def _pack_gallery_step(raw):
+    # Existing gzip sources must never be wrapped twice.
+    if not isinstance(raw, bytes) or not raw.lstrip().startswith(b"ISO-10303-21"):
+        return None
+    packed = gzip.compress(raw, 6, mtime=0)
+    return packed if len(packed) < len(raw) else None
 
 
-def attachment_title(filename):
-    """附件的人话名称：柜内布局图 / STP 网格 / 手绘轮廓 / 普通附件。"""
-    name = str(filename or "")
-    if name.startswith(LAYOUT_ATT_PREFIX):
-        return "柜内布局图"
-    if name.startswith(STP_MESH_PREFIX):
-        return "STP 网格"
-    if name.startswith(LAYOUT_GEOM_PREFIX):
-        return "手绘轮廓"
-    return "附件「%s」" % (name or "未命名附件")
+def _prepare_whole_upload(path, folder):
+    """Snapshot committed data (including WAL) and pack legacy internal STEP sources only."""
+    target = Path(tempfile.mkdtemp(dir=folder)) / Path(path).name
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(target)) as db:
+        src.backup(db)
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA journal_mode=DELETE")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
+            candidates = db.execute(
+                "SELECT id, filename FROM attachments WHERE instr(filename,?)=1 AND substr(data,1,12)=?",
+                (Database.GALLERY_LAYOUT_PREFIX, b"ISO-10303-21")).fetchall()
+            with db:
+                for aid, name in candidates:
+                    if not _gallery_step(name):
+                        continue
+                    raw = db.execute("SELECT data FROM attachments WHERE id=?", (aid,)).fetchone()[0]
+                    packed = _pack_gallery_step(raw)
+                    if packed:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                                      "AND tbl_name='attachments' COLLATE NOCASE").fetchone():
+                            raise ValueError("附件表含有触发器，无法安全压缩上传副本。")
+                        db.execute("UPDATE attachments SET data=? WHERE id=?", (packed, aid))
+        if db.total_changes or db.execute("PRAGMA freelist_count").fetchone()[0]:
+            db.execute("VACUUM")
+    return str(target), library_payload_from_sqlite(target.read_bytes())
 
 
-def attachment_offender(devices, limit_bytes):
-    """返回第一个超限附件提示（点名是哪个附件、多大、上限多少）；没有返回空串。"""
-    for dev in devices or []:
-        if not isinstance(dev, dict):
+def optimize_library_payload(payload):
+    """Losslessly pack legacy STEP sources. Keep all other uploads intact."""
+    changed = False
+    for device in payload.get("devices") or []:
+        if not isinstance(device, dict):
             continue
-        dev_name = str(dev.get("name") or "").strip() or "未命名零部件"
-        for att in dev.get("attachments") or []:
-            if not isinstance(att, dict):
-                continue
-            fname = str(att.get("filename") or "")
-            b64 = att.get("data_b64")
-            size = b64_size(b64)
-            if size <= limit_bytes:
-                continue
-            # base64 估算会因补位略大于原始字节，超过时按真实长度复核
-            try:
-                size = len(base64.b64decode(str(b64 or "")))
-            except Exception:
-                pass
-            if size > limit_bytes:
-                return ("零部件「%s」的%s %s，超过 %gMB 上限，请压缩或替换后再上传"
-                        % (dev_name, attachment_title(fname), mb_text(size),
-                           limit_bytes / 1048576.0))
-    return ""
-
-
-def _encode_image(image, limit_bytes):
-    """把 QImage 压到 limit_bytes 内：先 PNG，再逐级缩小 + JPEG；失败返回 b""。"""
-    for scale in (1.0, 0.85, 0.7, 0.55, 0.4, 0.28, 0.18):
-        img = image
-        if scale != 1.0:
-            w = max(1, int(image.width() * scale))
-            h = max(1, int(image.height() * scale))
-            img = image.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio,
-                               Qt.TransformationMode.SmoothTransformation)
-        for fmt, quality in (("PNG", -1), ("JPG", 88), ("JPG", 76)):
-            data = QByteArray()
-            buf = QBuffer(data)
-            buf.open(QBuffer.OpenModeFlag.WriteOnly)
-            ok = img.save(buf, fmt, quality)
-            buf.close()
-            out = bytes(data) if ok else b""
-            if out and len(out) <= limit_bytes:
-                return out
-    return b""
-
-
-def _compress_b64_image(b64, limit_bytes):
-    """解码 -> 压缩 -> 重新 base64；无法压缩到上限内返回 ("", 原始大小)。"""
-    try:
-        blob = base64.b64decode(str(b64 or ""))
-    except Exception:
-        return "", 0
-    image = QImage()
-    if not image.loadFromData(blob):
-        return "", len(blob)
-    out = _encode_image(image, limit_bytes)
-    if not out:
-        return "", len(blob)
-    return base64.b64encode(out).decode("ascii"), len(blob)
-
-
-def _compress_b64_blob(b64, limit_bytes):
-    """文本类附件（STP 网格 / 手绘轮廓 JSON）gzip 后重新 base64。
-
-    压完仍超过上限返回空串（由调用方给出明确提示）。
-    """
-    try:
-        blob = base64.b64decode(str(b64 or ""))
-    except Exception:
-        return ""
-    if not blob:
-        return ""
-    packed = gzip.compress(blob, 9)
-    if len(packed) < len(blob) and len(packed) <= limit_bytes:
-        return base64.b64encode(packed).decode("ascii")
-    return ""
-
-
-def optimize_library_payload(payload, limit_mb):
-    """上传前处理所有超限资源。
-
-    插头图片 / 柜内布局图先压缩；STP 网格与手绘轮廓 JSON 先 gzip。
-    压不进上限的普通附件直接点名报错（附件名 + 实际大小 + 5MB 上限）。
-    返回 (payload, 压缩提示列表, 错误提示)；错误提示非空时不应继续上传。
-    """
-    limit_bytes = int(float(limit_mb or MAX_ATTACHMENT_MB) * 1024 * 1024)
-    notes, error = [], ""
-    for dev in payload.get("devices") or []:
-        if not isinstance(dev, dict):
-            continue
-        dev_name = str(dev.get("name") or "").strip() or "未命名零部件"
-        for conn in dev.get("connectors") or []:
-            if not isinstance(conn, dict):
-                continue
-            raw = conn.get("image_b64")
-            if not raw or b64_size(raw) <= limit_bytes:
-                continue
-            new_b64, old_size = _compress_b64_image(raw, limit_bytes)
-            if not new_b64:
-                return payload, notes, (
-                    "零部件「%s」的插头图片 %s，压缩后仍超过 %gMB 上限，请替换后再上传"
-                    % (dev_name, mb_text(old_size), limit_bytes / 1048576.0))
-            conn["image_b64"] = new_b64
-            notes.append("零部件「%s」的插头图片 %s → %s（已压缩）"
-                         % (dev_name, mb_text(old_size), mb_text(b64_size(new_b64))))
-        for att in dev.get("attachments") or []:
-            if not isinstance(att, dict):
-                continue
-            fname = str(att.get("filename") or "")
-            raw = att.get("data_b64")
-            if not raw or b64_size(raw) <= limit_bytes:
+        for att in device.get("attachments") or []:
+            if not isinstance(att, dict) or not _gallery_step(str(att.get("filename") or "")):
                 continue
             try:
-                old_size = len(base64.b64decode(str(raw)))
-            except Exception:
-                old_size = b64_size(raw)
-            title = attachment_title(fname)
-            if fname.startswith(LAYOUT_ATT_PREFIX):
-                new_b64, _old = _compress_b64_image(raw, limit_bytes)
-            elif (fname.startswith(STP_MESH_PREFIX)
-                  or fname.startswith(LAYOUT_GEOM_PREFIX)):
-                new_b64 = _compress_b64_blob(raw, limit_bytes)
-            else:
-                new_b64 = ""
-            if not new_b64:
-                return payload, notes, (
-                    "零部件「%s」的%s %s，超过 %gMB 上限，压缩后仍放不进，"
-                    "请精简或替换后再上传"
-                    % (dev_name, title, mb_text(old_size),
-                       limit_bytes / 1048576.0))
-            att["data_b64"] = new_b64
-            notes.append("零部件「%s」的%s %s → %s（已压缩）"
-                         % (dev_name, title, mb_text(old_size),
-                            mb_text(b64_size(new_b64))))
-        bad = attachment_offender([dev], limit_bytes)
-        if bad:
-            return payload, notes, bad
-    return payload, notes, error
+                blob = base64.b64decode(att.get("data_b64") or "")
+            except (ValueError, TypeError):
+                continue
+            packed = _pack_gallery_step(blob)
+            if packed:
+                att["data_b64"] = base64.b64encode(packed).decode("ascii")
+                changed = True
+    return changed
 
 
 @lru_cache(maxsize=2)
@@ -530,9 +423,28 @@ def _shared_ssl_context(insecure):
     return context
 
 
-class SharedClient:
-    """纯 Python 网络层：不依赖 Qt，便于单独测试。"""
+def _upload_body(metadata, size, read):
+    """Stream the existing JSON format without buffering a full Base64 copy."""
+    prefix = json.dumps(metadata, ensure_ascii=False).encode("utf-8")[:-1] + b',"data_b64":"'
+    suffix = b'"}'
 
+    def chunks():
+        yield prefix
+        remaining = size
+        while remaining:
+            # All non-final blocks must contain a multiple of three bytes.
+            length = min(192 * 1024, remaining)
+            block = read(length)
+            if len(block) != length:
+                raise OSError("上传期间文件长度发生变化")
+            remaining -= length
+            yield base64.b64encode(block)
+        yield suffix
+
+    return len(prefix) + 4 * ((size + 2) // 3) + len(suffix), chunks()
+
+
+class SharedClient:
     def __init__(self, base_url, sid="", insecure=False, timeout=20):
         self.base_url = normalize_url(base_url)
         if not self.base_url:
@@ -544,8 +456,6 @@ class SharedClient:
         self.user = ""
         # 服务端下发的「类型键→中文名」映射，客户端与服务端共用同一份
         self.categories = {}
-        # 单个零部件附件上限（/api/config 下发，未取到时用默认 5MB）
-        self.max_attachment_mb = MAX_ATTACHMENT_MB
         # 本机系统代理偶尔会错误处理本站 TLS。首次失败后，本次客户端实例改用直连。
         self._bypass_system_proxy = False
 
@@ -623,7 +533,7 @@ class SharedClient:
         if status == 403:
             return ShareError(msg or "没有权限执行该操作。", status, "http")
         if status == 413:
-            return ShareError("文件超过服务器允许的大小（默认 120MB）。", status, "http")
+            return ShareError("服务器或反向代理拒绝了此大小的上传请求。", status, "http")
         if status == 404:
             return ShareError(msg or "设备库或零部件不存在，可能已被删除。", status, "http")
         if status >= 500:
@@ -794,28 +704,7 @@ class SharedClient:
 
         mode="whole"：服务端按原始字节保存，不重排、不合并（整库上传）。
         """
-        try:
-            size = os.path.getsize(path)
-        except OSError as exc:
-            raise ShareError("读取文件失败：%s" % exc)
-        if size > MAX_UPLOAD_BYTES:
-            raise ShareError("文件 %.2fMB 超过上限 %dMB。"
-                             % (size / 1048576.0, MAX_UPLOAD_BYTES // 1048576), 413, "http")
-        with open(path, "rb") as f:
-            raw = f.read()
-        # 客户端兜底：直接上传现成 .oclib 时也按附件上限预检，避免传到一半才失败
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except Exception:
-            parsed = None
-        if isinstance(parsed, dict):
-            offender = attachment_offender(
-                parsed.get("devices") or [],
-                int(float(self.max_attachment_mb or MAX_ATTACHMENT_MB) * 1024 * 1024))
-            if offender:
-                raise ShareError(offender, 413, "http")
-        payload = {"name": os.path.basename(path),
-                   "data_b64": base64.b64encode(raw).decode("ascii")}
+        payload = {"name": os.path.basename(path)}
         if mode:
             payload["mode"] = str(mode)
         if note:
@@ -833,7 +722,6 @@ class SharedClient:
                  "small": _b64(item.get("small")),
                  "large": _b64(item.get("large"))}
                 for i, item in enumerate(previews)]
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         parts = urlsplit(self.base_url)
         host = parts.hostname
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -843,20 +731,21 @@ class SharedClient:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=120)
         try:
-            conn.putrequest("POST", base_path + "/api/upload")
-            conn.putheader("Content-Type", "application/json")
-            conn.putheader("Content-Length", str(len(body)))
-            conn.putheader("User-Agent", "OrangeCircuit-Desktop/1.0")
-            if self.sid:
-                conn.putheader("Cookie", "ocl_sid=" + self.sid)
-            conn.endheaders()
-            sent, total = 0, len(body)
-            step = 256 * 1024
-            while sent < total:
-                conn.send(body[sent:sent + step])
-                sent += step
-                if progress:
-                    progress(min(100, int(sent * 100 / total)))
+            with open(path, "rb") as source:
+                total, chunks = _upload_body(payload, os.fstat(source.fileno()).st_size, source.read)
+                conn.putrequest("POST", base_path + "/api/upload")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(total))
+                conn.putheader("User-Agent", "OrangeCircuit-Desktop/1.0")
+                if self.sid:
+                    conn.putheader("Cookie", "ocl_sid=" + self.sid)
+                conn.endheaders()
+                sent = 0
+                for chunk in chunks:
+                    conn.send(chunk)
+                    sent += len(chunk)
+                    if progress:
+                        progress(sent * 100 // total)
             resp = conn.getresponse()
             raw_resp = resp.read()
             if resp.status != 200:
@@ -1972,7 +1861,6 @@ class SharedLibraryDialog(QDialog):
         self._avatar_url = ""
         self._avatar_checked = False
         self._register_open = False
-        self._max_attachment_mb = MAX_ATTACHMENT_MB
         self._dpapi = dpapi_available()
         # 登录态来自进程内共享会话（与「共享图库（在线）」同一份）
         self._sid = SESSION.sid
@@ -2382,7 +2270,7 @@ class SharedLibraryDialog(QDialog):
         actions = QHBoxLayout()
         self.btn_upload_whole = QPushButton("上传整个本地库…")
         self.btn_upload_whole.setToolTip(
-            "把本地通用设备库 .ocdb 整份原样上传（含全部附件与图片）")
+            "整库上传（含全部附件与图片，旧版三维源文件自动无损压缩）")
         self.btn_upload_local = QPushButton("从本地设备库上传…")
         self.btn_upload = QPushButton("上传 .ocdb / .oclib 文件…")
         self.btn_retry = QPushButton("重试失败项")
@@ -2518,14 +2406,6 @@ class SharedLibraryDialog(QDialog):
     def _on_site_config(self, data):
         data = data or {}
         self._register_open = bool(data.get("register_open"))
-        try:
-            value = float(data.get("max_attachment_mb") or MAX_ATTACHMENT_MB)
-            if value > 0:
-                self._max_attachment_mb = value
-        except (TypeError, ValueError):
-            self._max_attachment_mb = MAX_ATTACHMENT_MB
-        if self.client is not None:
-            self.client.max_attachment_mb = self._max_attachment_mb
         self._apply_auth_state()
 
     def _enter_guest(self, reason=""):
@@ -2772,7 +2652,6 @@ class SharedLibraryDialog(QDialog):
         target = FALLBACK_SHARE_URL if self._using_fallback else self._url
         if self.client is None or self.client.base_url != normalize_url(target):
             self.client = SharedClient(target, sid=self._sid)
-            self.client.max_attachment_mb = self._max_attachment_mb
         return True
 
     def _update_net_hint(self):
@@ -2799,7 +2678,6 @@ class SharedLibraryDialog(QDialog):
         self.client = SharedClient(FALLBACK_SHARE_URL,
                                    sid=self._sid or (old.sid if old else ""),
                                    insecure=bool(old.insecure) if old else False)
-        self.client.max_attachment_mb = self._max_attachment_mb
         self._update_net_hint()
 
     def _try_fallback(self, worker, exc):
@@ -3822,16 +3700,7 @@ class SharedLibraryDialog(QDialog):
         if not payload.get("devices"):
             QMessageBox.warning(self, "从本地设备库上传", "所选零部件没有可导出的内容。")
             return
-        payload, notes, err = optimize_library_payload(
-            payload, self._max_attachment_mb)
-        if err:
-            QMessageBox.warning(self, "共享设备库", err)
-            return
-        if notes:
-            QMessageBox.information(
-                self, "共享设备库",
-                "以下内容超过 %gMB，已压缩后随库上传：\n%s"
-                % (self._max_attachment_mb, "\n".join(notes)))
+        optimize_library_payload(payload)
         name = safe_filename(dlg.result_name)
         if not name.lower().endswith(".oclib"):
             name += ".oclib"
@@ -3839,12 +3708,6 @@ class SharedLibraryDialog(QDialog):
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-            if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-                QMessageBox.warning(self, "共享设备库",
-                                    "打包后 %.2fMB，超过 %dMB 上限，请减少勾选的零部件。"
-                                    % (os.path.getsize(path) / 1048576.0,
-                                       MAX_UPLOAD_BYTES // 1048576))
-                return
         except OSError as exc:
             QMessageBox.warning(self, "从本地设备库上传", "写入临时文件失败：%s" % exc)
             return
@@ -3855,33 +3718,17 @@ class SharedLibraryDialog(QDialog):
                            library_name=dlg.result_library_name,
                            note=dlg.result_note)
 
-    def _whole_attachment_offender(self, devices):
-        """整库原样上传的附件预检：原样上传无法压缩，超限直接点名拦下。"""
-        limit = int(float(self._max_attachment_mb or MAX_ATTACHMENT_MB) * 1048576)
-        for dev in devices or []:
-            if not isinstance(dev, dict):
-                continue
-            dev_name = str(dev.get("name") or "").strip() or "未命名零部件"
-            for att in dev.get("attachments") or []:
-                if not isinstance(att, dict):
-                    continue
-                fname = str(att.get("filename") or "").strip() or "附件"
-                size = b64_size(att.get("data_b64"))
-                if size <= limit:
-                    continue
-                try:
-                    size = len(base64.b64decode(str(att.get("data_b64") or "")))
-                except Exception:
-                    pass
-                if size > limit:
-                    return ("零部件「%s」的%s %s，超过 %gMB 上限；"
-                            "整库原样上传不能压缩，请先在本地库替换或删除该附件。"
-                            % (dev_name, attachment_title(fname), mb_text(size),
-                               limit / 1048576.0))
-        return ""
+    def _prepare_whole(self, path):
+        from .import_progress import run_import
+
+        # Keep snapshots for retries until the dialog is released.
+        if not hasattr(self, "_upload_snapshots"):
+            self._upload_snapshots = tempfile.TemporaryDirectory(prefix="oc_upload_")
+        folder = self._upload_snapshots.name
+        return run_import(self, "共享设备库", "正在检查设备库并无损压缩三维源文件…",
+                          lambda: _prepare_whole_upload(path, folder))
 
     def _choose_upload_whole(self):
-        """上传整个本地库：直接读 .ocdb 原始字节，原样上传，不重新拼装。"""
         if self.db is None or not self._ensure_client():
             return
         path = global_library_path()
@@ -3890,30 +3737,14 @@ class SharedLibraryDialog(QDialog):
                                 "没有找到本地通用设备库文件：\n%s" % path)
             return
         try:
+            path, payload = self._prepare_whole(path)
             size = os.path.getsize(path)
-        except OSError as exc:
-            QMessageBox.warning(self, "上传整个本地库", "读取文件失败：%s" % exc)
-            return
-        if size > MAX_UPLOAD_BYTES:
-            QMessageBox.warning(
-                self, "上传整个本地库",
-                "本地库 %.2fMB，超过 %dMB 上限，请先精简附件。"
-                % (size / 1048576.0, MAX_UPLOAD_BYTES // 1048576))
-            return
-        try:
-            with open(path, "rb") as f:
-                raw = f.read()
-            payload = library_payload_from_sqlite(raw)
         except Exception as exc:
             QMessageBox.warning(self, "上传整个本地库", "解析本地库失败：%s" % exc)
             return
         devices = payload.get("devices") or []
         if not devices:
             QMessageBox.warning(self, "上传整个本地库", "本地库里没有零部件。")
-            return
-        offender = self._whole_attachment_offender(devices)
-        if offender:
-            QMessageBox.warning(self, "共享设备库", offender)
             return
         opts = _UploadOptionsDialog(self._my_library_name(), self)
         if opts.exec() != QDialog.DialogCode.Accepted:
@@ -3924,7 +3755,7 @@ class SharedLibraryDialog(QDialog):
         self._upload_batch(
             [path], previews_map={path: previews if previews else None},
             library_name=library_name, note=note, modes={path: "whole"})
-        self.status.setText("正在原样上传本地库（%d 个零部件，%.2fMB）…"
+        self.status.setText("正在上传本地库（%d 个零部件，%.2fMB）…"
                             % (len(devices), size / 1048576.0))
 
     def _choose_upload(self):
@@ -3933,21 +3764,6 @@ class SharedLibraryDialog(QDialog):
             i18n.tr("设备库文件 (*.oclib *.ocdb);;所有文件 (*)"))
         if not paths:
             return
-        ok_paths, too_big = [], []
-        for p in paths:
-            try:
-                if os.path.getsize(p) > MAX_UPLOAD_BYTES:
-                    too_big.append(os.path.basename(p))
-                    continue
-            except OSError:
-                too_big.append(os.path.basename(p))
-                continue
-            ok_paths.append(p)
-        if too_big:
-            QMessageBox.warning(self, "共享设备库",
-                                "以下文件超过 120MB，已跳过：\n" + "\n".join(too_big))
-        if not ok_paths:
-            return
         opts = _UploadOptionsDialog(self._my_library_name(), self)
         if opts.exec() != QDialog.DialogCode.Accepted:
             return
@@ -3955,25 +3771,23 @@ class SharedLibraryDialog(QDialog):
         previews_map = {}
         modes = {}
         send_paths = []
-        for p in ok_paths:
+        for p in paths:
             try:
                 with open(p, "rb") as f:
-                    raw = f.read()
+                    header = f.read(16)
+                    sqlite_file = header == b"SQLite format 3\x00"
+                    if not sqlite_file:
+                        raw = header + f.read()
             except OSError:
                 continue
-            if raw[:16] == b"SQLite format 3\x00":
-                # .ocdb 整库：原样上传，字节不做任何重排
+            if sqlite_file:
                 try:
-                    data = library_payload_from_sqlite(raw)
-                except ValueError as exc:
+                    p, data = self._prepare_whole(p)
+                except (OSError, ValueError, sqlite3.Error) as exc:
                     QMessageBox.warning(self, os.path.basename(p), str(exc))
                     continue
                 devices = list(data.get("devices") or [])
                 if not devices:
-                    continue
-                offender = self._whole_attachment_offender(devices)
-                if offender:
-                    QMessageBox.warning(self, os.path.basename(p), offender)
                     continue
                 previews = self._generate_previews(devices, "上传 .ocdb 文件")
                 if previews:
@@ -3990,18 +3804,8 @@ class SharedLibraryDialog(QDialog):
             devices = list(data.get("devices") or [])
             if not devices:
                 continue
-            # 上传前预检附件体积；插头图/布局图超限会先尝试压缩
-            data, notes, err = optimize_library_payload(data, self._max_attachment_mb)
-            if err:
-                QMessageBox.warning(self, os.path.basename(p), err)
-                continue
             upload_path = p
-            if notes:
-                QMessageBox.information(
-                    self, "共享设备库",
-                    "%s：以下内容超过 %gMB，已压缩后随库上传：\n%s"
-                    % (os.path.basename(p), self._max_attachment_mb,
-                       "\n".join(notes)))
+            if optimize_library_payload(data):
                 try:
                     opt_dir = os.path.join(self._temp_dir(), "_opt")
                     os.makedirs(opt_dir, exist_ok=True)

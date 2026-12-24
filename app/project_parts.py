@@ -2,7 +2,7 @@
 import os
 
 from PySide6.QtCore import QEvent, QSize, QSettings, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QBitmap, QColor, QIcon, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
@@ -13,7 +13,9 @@ from . import category_icons, i18n, theme
 from .branch_tree import BranchTree, iter_tree_items
 from .canvas import DEFAULT_DIVIDER_COLOR, color_to_str, pick_color_alpha
 from .db import (MOUNT_NAMES, CATEGORIES, connector_remark_key, decode_point_remarks, point_remark_key,
-                 supports_connector_remarks, supports_point_remarks, terminal_pin_label, terminal_sequence)
+                 resolve_variant, supports_connector_remarks, supports_point_remarks, terminal_pin_label,
+                 terminal_sequence, uses_pin_level_symbols)
+from .device_preview import render_device_image
 from .device_dialog import (NewDeviceDialog, fill_device_tree, last_device_scope,
                             remember_device_scope)
 from .layout_state import remember_splitter
@@ -298,12 +300,105 @@ class _PointRemarkEditor(QFrame):
                 if key in active_keys and text.strip()}
 
 
+def _symbol_targets(device):
+    """Local selection preview follows placement order, without the upload thumbnail limit."""
+    if not device:
+        return
+    connectors = device.get("connectors") or []
+    if uses_pin_level_symbols(device):
+        for conn in connectors:
+            pins = conn.get("pins")
+            if pins:
+                pin = pins[0]
+                label = str(pin.get("number") or pin.get("name") or "1")
+                yield i18n.tr("首个点位") + " · " + label, conn["id"], [pin["id"]]
+                return
+    elif resolve_variant(device.get("category"), device.get("symbol_variant")) == "split":
+        for index, conn in enumerate(connectors, 1):
+            label = str(conn.get("plug_no") or conn.get("model") or index)
+            yield i18n.tr("插头") + " · " + label, conn["id"], None
+    else:
+        yield i18n.tr("单体符号"), connectors[0]["id"] if len(connectors) == 1 else None, None
+
+
+class _SymbolTile(QWidget):
+    def __init__(self, device, target):
+        super().__init__()
+        self.device = device
+        self.label, self.connector, self.pins = target
+        self.setToolTip(self.label)
+        self.setMinimumWidth(138)
+        self._image = None
+
+    def paintEvent(self, event):
+        # Render only visible connectors and reuse the image while resizing.
+        if self.device and self._image is None:
+            from . import canvas
+            dark = canvas.DARK_CANVAS
+            try:
+                canvas.DARK_CANVAS = False
+                image = render_device_image(self.device, 960, 600, self.connector, self.pins,
+                                            part_name="")
+                if image and not image.isNull():
+                    mask = image.createMaskFromColor(0xffffffff, Qt.MaskMode.MaskInColor)
+                    bounds = QRegion(QBitmap.fromImage(mask)).boundingRect()
+                    if not bounds.isEmpty():
+                        self._image = image.copy(bounds.adjusted(-8, -8, 8, 8) & image.rect())
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+                # A malformed library symbol must not prevent selecting another part.
+                self._image = None
+            finally:
+                canvas.DARK_CANVAS = dark
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), Qt.GlobalColor.white)
+        painter.setPen(QColor("#435367"))
+        center = Qt.AlignmentFlag.AlignCenter
+        if not self._image or self._image.isNull():
+            painter.drawText(self.rect(), center, self.label if not self.device else i18n.tr("暂无符号"))
+            return
+        caption = self.rect()
+        caption.setHeight(self.fontMetrics().height() + 6)
+        painter.drawText(caption, center, self.fontMetrics().elidedText(
+            self.label, Qt.TextElideMode.ElideRight, self.width() - 8))
+        area = self.rect().adjusted(4, caption.height(), -4, -4)
+        size = self._image.size().scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = self.rect()
+        target.setSize(size)
+        target.moveCenter(area.center())
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(target, self._image)
+
+
+class _PartSymbolPreview(QScrollArea):
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName(i18n.tr("符号预览"))
+        self.setWidgetResizable(True)
+        self.setMinimumHeight(110)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def set_device(self, device):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
+        for target in _symbol_targets(device):
+            layout.addWidget(_SymbolTile(device, target), 1)
+        if not layout.count():
+            label = i18n.tr("暂无点位或插头") if device else i18n.tr("选择零部件查看符号")
+            layout.addWidget(_SymbolTile(None, (label, None, None)))
+        self.setWidget(row)
+        self.horizontalScrollBar().setValue(0)
+
+
 class PartDialog(QDialog):
     """新建/编辑项目零部件：先归属某个柜子的柜内/柜外，再关联设备或引用另一个柜子。
 
     零部件只关联整个设备；设备的插头由设备库定义并自动生成，
     在元件列表中作为零部件的子节点展示，拖动插头子节点即可单独放置。
     """
+
+    edit_device_requested = Signal(int)
 
     def __init__(self, db, part=None, default_cabinet_id=None, default_mounting="cabinet",
                  preset_device_id=None, suggest_category=None, parent=None,
@@ -384,12 +479,21 @@ class PartDialog(QDialog):
         self.b_new_dev = QPushButton(i18n.tr("新建设备…"))
         self.b_new_dev.setToolTip(i18n.tr("新建设备时可选择添加到通用设备库（跨项目共享）或当前项目设备库"))
         self.b_new_dev.clicked.connect(self._new_device)
+        self.b_edit_dev = QPushButton(i18n.tr("修改零部件…"))
+        self.b_edit_dev.setVisible(part is not None)
+        self.b_edit_dev.clicked.connect(self._edit_selected_device)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         # 来源库：通过标签页选择通用 / 项目设备库。
-        sel = part.get("device_id") if part else preset_device_id
+        sel = self.db.device_definition_edit_target(part.get("device_id")) if part else preset_device_id
+        self._initial_device = sel
+        self._source_reselected = False
         init_scope = self.db.device_scope(sel) if sel else last_device_scope("project")
         self.scope_tabs = _ScopeTabs(init_scope)
+        self.device_search = QLineEdit()
+        self.device_search.setPlaceholderText(i18n.tr("搜索零部件名称或物料号"))
+        self.device_search.setClearButtonEnabled(True)
+        self.device_search.textChanged.connect(self._search_devices)
         self._reload_devices(sel)
         self.lbl_dev_cat = QLabel("")
 
@@ -406,6 +510,7 @@ class PartDialog(QDialog):
         dev_row.setContentsMargins(0, 0, 0, 0)
         dev_row.setSpacing(8)
         dev_row.addWidget(self.scope_tabs, 1)
+        dev_row.addWidget(self.b_edit_dev)
         dev_row.addWidget(self.b_new_dev)
 
         info = QGroupBox(i18n.tr("元件信息"))
@@ -416,7 +521,17 @@ class PartDialog(QDialog):
         source = QGroupBox(i18n.tr("元件来源库"))
         source_layout = QVBoxLayout(source)
         source_layout.addLayout(dev_row)
-        source_layout.addWidget(self.tree, 1)
+        source_layout.addWidget(self.device_search)
+        self.symbol_preview = _PartSymbolPreview()
+        preview_box = QGroupBox(i18n.tr("符号预览"))
+        QVBoxLayout(preview_box).addWidget(self.symbol_preview)
+        browser = QSplitter(Qt.Orientation.Vertical)
+        browser.setChildrenCollapsible(False)
+        browser.addWidget(self.tree)
+        browser.addWidget(preview_box)
+        browser.setSizes([310, 200])
+        remember_splitter(browser, "ui/part_symbol_split")
+        source_layout.addWidget(browser, 1)
         source_layout.addWidget(self.lbl_dev_cat)
 
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -435,6 +550,8 @@ class PartDialog(QDialog):
         self.cb_mount.currentIndexChanged.connect(lambda *_: self._refresh_folders())
         self.scope_tabs.currentChanged.connect(self._on_scope_changed)
         self.tree.itemSelectionChanged.connect(self._sync_preview)
+        self.tree.itemClicked.connect(self._confirm_source_selection)
+        self.tree.itemActivated.connect(self._confirm_source_selection)
         self._sync_preview()
 
     def _fill_cabinets(self, select_id):
@@ -482,12 +599,17 @@ class PartDialog(QDialog):
                                          mounting=self.cb_mount.currentData())
         self._refresh_folders(fid)
 
+    def _search_devices(self, text):
+        self._reload_devices()
+        self._sync_preview()
+
     def _reload_devices(self, select_id=None):
         """按“来源库”重新填充设备树（项目库/通用库分开列出）。"""
         if not hasattr(self, "scope_tabs"):
             return
         scope = self.scope_tabs.scope()
-        devices = self.db.list_devices("", scope=scope)
+        query = self.device_search.text().strip()
+        devices = self.db.list_devices(query, scope=scope)
         if self.part is None:
             # 端子类设备只用于“新建端子排”，不能作为普通零部件关联；
             # 编辑已有零部件时保留完整列表，避免历史端子引用无法打开
@@ -497,10 +619,11 @@ class PartDialog(QDialog):
             if any(d.get("id") == cur for d in devices):
                 select_id = cur
         if select_id is None and self.part is not None:
-            pid = self.part.get("device_id")
-            if any(d.get("id") == pid for d in devices):
-                select_id = pid
-        fill_device_tree(self.tree, devices, select_id, scope=scope)
+            available = {d["id"] for d in devices}
+            select_id = next((did for did in (self._initial_device, self.part.get("device_id"))
+                              if did in available), None)
+        fill_device_tree(self.tree, devices, select_id, scope=scope,
+                         expand=bool(query), hide_empty=bool(query))
 
     def _on_scope_changed(self, *_):
         """切换来源库：记住这次选择（下次新建默认沿用），并重新列出该库型号。"""
@@ -514,7 +637,24 @@ class PartDialog(QDialog):
     def _sync_preview(self):
         did = self.selected_device_id()
         dev = self.db.get_device_full(did) if did is not None else None
-        self.point_remarks.set_device(did, self.db.expand_terminal_block(self.part, dev))
+        # setText 会重置 modified，手动填写后切换型号则保留用户的名称。
+        if self.part is None and dev and (not self.ed_name.isModified()
+                                          or not self.ed_name.text().strip()):
+            self.ed_name.setText(dev["name"])
+        self.symbol_preview.set_device(dev)
+        dev = self.db.expand_terminal_block(self.part, dev)
+        self.b_edit_dev.setEnabled(bool(dev))
+        remark_device_id = self._device_for_save()
+        remark_device = dev
+        if self.part and remark_device_id != did:
+            _, remark_device = self.db.get_part_context(self.part["id"])
+        if remark_device and self.part and remark_device_id not in self.point_remarks._drafts:
+            _, old = self.db.get_part_context(self.part["id"])
+            refs = self.db.device_pin_references(old, remark_device)
+            remarks = self.point_remarks._drafts.get(self.part.get("device_id"), {})
+            mapped = self.db._remap_snapshot_refs({"pin_remarks": remarks}, refs)
+            self.point_remarks._drafts[remark_device_id] = mapped["pin_remarks"]
+        self.point_remarks.set_device(remark_device_id, remark_device)
         if not dev:
             self.lbl_dev_cat.setText("")
             return
@@ -524,6 +664,25 @@ class PartDialog(QDialog):
             i18n.trf("已关联设备：{name}  {pn}    插头 {conns} 个 / 点位 {pins} 个（自动生成）",
                      name=dev['name'], pn=dev['part_number'],
                      conns=len(conns), pins=pins_n))
+
+    def _device_for_save(self):
+        selected = self.selected_device_id()
+        if self.part and selected == self._initial_device and not self._source_reselected:
+            return self.part.get("device_id")
+        return selected
+
+    def _confirm_source_selection(self, item, _column):
+        if item.data(0, Qt.ItemDataRole.UserRole) == self._initial_device and not self._source_reselected:
+            self._source_reselected = True
+            self._sync_preview()
+
+    def _edit_selected_device(self):
+        device_id = self.selected_device_id()
+        if device_id is None:
+            return
+        self.edit_device_requested.emit(device_id)
+        self._reload_devices(device_id)
+        self._sync_preview()
 
     def _new_device(self):
         """新建设备型号：选择归属库，点击“添加至设备库”后立即刷新设备树。"""
@@ -563,6 +722,12 @@ class PartDialog(QDialog):
                     self, i18n.tr("元件重名"),
                     i18n.trf("工程中已存在元件标识“{name}”，请更换名称。", name=name))
                 return
+        if self.part and self._device_for_save() != self.part.get("device_id"):
+            notice = QMessageBox(QMessageBox.Icon.Information, i18n.tr("更换零部件"),
+                                 i18n.tr("更换元件对应的零部件后，原有点位连接将断开，请重新连接。"),
+                                 parent=self)
+            notice.addButton(i18n.tr("确认"), QMessageBox.ButtonRole.AcceptRole)
+            notice.exec()
         remember_device_scope(self.scope_tabs.scope())
         self.accept()
 
@@ -578,18 +743,21 @@ class PartDialog(QDialog):
         「类型」与「引用柜子」两行已从对话框移除：数据库字段保留，
         这里统一写入默认值（普通设备零部件、无柜子引用）。
         """
+        device_id = self._device_for_save()
+        original_connector = (self.part.get("connector_id")
+                              if self.part and device_id == self.part.get("device_id") else None)
         return {
             "name": self.ed_name.text().strip(),
             "kind": "device",
             "cabinet_id": (self.db.get_none_cabinet_id() if self._no_cabinet
                            else self.cb_cabinet.currentData()),
             "mounting": "cabinet" if self._no_cabinet else self.cb_mount.currentData(),
-            "device_id": self.selected_device_id(),
+            "device_id": device_id,
             "link_cabinet_id": None,
             "remark": self.ed_remark.toPlainText(),
             "pin_remarks": self.point_remarks.values(),
             "text_color": self.text_color.value(),
-            "connector_id": None,
+            "connector_id": original_connector,
             "part_folder_id": self.cb_folder.currentData(),
         }
 
@@ -607,7 +775,7 @@ class TerminalPartDialog(QDialog):
         self.db = db
         self._default_folder_id = default_folder_id
         self.setWindowTitle(i18n.tr("新建端子排"))
-        self.resize(540, 725)
+        self.resize(740, 725)
         form = QFormLayout(self)
         self.device_tree = BranchTree()
         self.device_tree.setHeaderHidden(True)
@@ -654,7 +822,12 @@ class TerminalPartDialog(QDialog):
         folder_w.setLayout(folder_row)
 
         form.addRow("端子排名称:", self.ed_name)
-        form.addRow("端子型号（设备库）:", self.device_tree)
+        self.symbol_preview = _PartSymbolPreview()
+        self.symbol_preview.setMinimumWidth(155)
+        models = QHBoxLayout()
+        models.addWidget(self.device_tree, 2)
+        models.addWidget(self.symbol_preview, 1)
+        form.addRow("端子型号（设备库）:", models)
         form.addRow("端子数量:", self.sp_count)
         form.addRow("所属柜子:", self.cb_cabinet)
         self.lbl_mount = QLabel("位置:")
@@ -717,8 +890,8 @@ class TerminalPartDialog(QDialog):
         return data if isinstance(data, int) else None
 
     def eventFilter(self, watched, event):
-        if (watched is self.device_tree.viewport()
-                and event.type() == QEvent.Type.MouseButtonPress
+        if (event.type() == QEvent.Type.MouseButtonPress
+                and watched is self.device_tree.viewport()
                 and event.button() == Qt.MouseButton.LeftButton):
             item = self.device_tree.itemAt(event.position().toPoint())
             if item is None or not (item.flags() & Qt.ItemFlag.ItemIsSelectable):
@@ -728,6 +901,9 @@ class TerminalPartDialog(QDialog):
     def _sync_layers(self):
         did = self._selected_device_id()
         full = (self.db.get_device_full(did) or {}) if did is not None else {}
+        if getattr(self, "_preview_id", -1) != did:
+            self.symbol_preview.set_device(full)
+            self._preview_id = did
         connectors = full.get("connectors") or []
         self.point_remarks.set_device(
             did, self.db.expand_terminal_block({"quantity": self.sp_count.value()}, full))

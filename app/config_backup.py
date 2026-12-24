@@ -239,12 +239,18 @@ def _merge_stats(total, part):
 
 
 # ---------- 导出 ----------
-def export_backup(db, path, cabinet_store=None):
+def export_backup(db, path, cabinet_store=None, *, report=None, run_bg=None):
     """把当前全部配置打包成 .ozip；返回 manifest 字典。"""
     if db is None:
         raise ValueError("当前没有可导出的工程数据库。")
+    if report:
+        report(10, "正在整理通用设备库…")
     global_payload = db.export_library_payload(scopes=("global",))
+    if report:
+        report(35, "正在整理项目设备库…")
     project_payload = db.export_library_payload(scopes=("project",))
+    if report:
+        report(60, "正在整理设置与孔模板…")
     settings_payload = settings_snapshot()
     holes_payload = hole_templates_payload(db, cabinet_store)
     manifest = {
@@ -260,30 +266,39 @@ def export_backup(db, path, cabinet_store=None):
         "hole_template_count": len(holes_payload.get("shapes") or []),
         "includes": [SETTINGS_NAME, DEVICES_GLOBAL, DEVICES_PROJECT, HOLES_NAME],
     }
-    tmp = str(path) + ".tmp"
-    try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(MANIFEST_NAME,
-                        json.dumps(manifest, ensure_ascii=False, indent=1))
-            zf.writestr(SETTINGS_NAME,
-                        json.dumps(settings_payload, ensure_ascii=False,
-                                   separators=(",", ":")))
-            zf.writestr(DEVICES_GLOBAL,
-                        json.dumps(global_payload, ensure_ascii=False,
-                                   separators=(",", ":")))
-            zf.writestr(DEVICES_PROJECT,
-                        json.dumps(project_payload, ensure_ascii=False,
-                                   separators=(",", ":")))
-            zf.writestr(HOLES_NAME,
-                        json.dumps(holes_payload, ensure_ascii=False,
-                                   separators=(",", ":")))
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+
+    def write():
+        tmp = str(path) + ".tmp"
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(MANIFEST_NAME,
+                            json.dumps(manifest, ensure_ascii=False, indent=1))
+                zf.writestr(SETTINGS_NAME,
+                            json.dumps(settings_payload, ensure_ascii=False,
+                                       separators=(",", ":")))
+                zf.writestr(DEVICES_GLOBAL,
+                            json.dumps(global_payload, ensure_ascii=False,
+                                       separators=(",", ":")))
+                zf.writestr(DEVICES_PROJECT,
+                            json.dumps(project_payload, ensure_ascii=False,
+                                       separators=(",", ":")))
+                zf.writestr(HOLES_NAME,
+                            json.dumps(holes_payload, ensure_ascii=False,
+                                       separators=(",", ":")))
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    if report:
+        report(75, "正在压缩配置包…")
+    if run_bg:
+        run_bg(write)
+    else:
+        write()
     return manifest
 
 
